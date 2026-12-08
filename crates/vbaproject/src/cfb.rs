@@ -277,6 +277,7 @@ impl Cfb {
 const SECTOR: usize = 512;
 const MINI_SECTOR: usize = 64;
 const FATSECT: u32 = 0xFFFF_FFFD;
+const DIFSECT: u32 = 0xFFFF_FFFC;
 
 struct Node {
     name: String,
@@ -511,16 +512,33 @@ impl CfbBuilder {
         let dir_start = alloc(&dir);
 
         let per = SECTOR / 4;
+        let difat_for = |n_fat: usize| n_fat.saturating_sub(109).div_ceil(per - 1);
         let mut n_fat = 1;
-        while (fat.len() + n_fat).div_ceil(per) > n_fat {
+        while (fat.len() + n_fat + difat_for(n_fat)).div_ceil(per) > n_fat {
             n_fat += 1;
         }
-        if n_fat > 109 {
-            return Err(bad("project too large (over 109 FAT sectors)"));
-        }
+        let n_difat = difat_for(n_fat);
         let first_fat = fat.len() as u32;
         fat.extend(std::iter::repeat_n(FATSECT, n_fat));
+        let first_difat = fat.len() as u32;
+        fat.extend(std::iter::repeat_n(DIFSECT, n_difat));
         fat.resize(n_fat * per, FREESECT);
+        let mut difat: Vec<u32> = Vec::with_capacity(n_difat * per);
+        for d in 0..n_difat {
+            let from = 109 + d * (per - 1);
+            for i in from..from + per - 1 {
+                difat.push(if i < n_fat {
+                    first_fat + i as u32
+                } else {
+                    FREESECT
+                });
+            }
+            difat.push(if d + 1 < n_difat {
+                first_difat + d as u32 + 1
+            } else {
+                ENDOFCHAIN
+            });
+        }
 
         let mut out = vec![0u8; SECTOR];
         out[..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
@@ -539,7 +557,12 @@ impl CfbBuilder {
         };
         out[0x3C..0x40].copy_from_slice(&mf_start.to_le_bytes());
         out[0x40..0x44].copy_from_slice(&mf_n.to_le_bytes());
-        out[0x44..0x48].copy_from_slice(&ENDOFCHAIN.to_le_bytes());
+        if n_difat == 0 {
+            out[0x44..0x48].copy_from_slice(&ENDOFCHAIN.to_le_bytes());
+        } else {
+            out[0x44..0x48].copy_from_slice(&first_difat.to_le_bytes());
+            out[0x48..0x4C].copy_from_slice(&(n_difat as u32).to_le_bytes());
+        }
         for i in 0..109 {
             let v = if i < n_fat {
                 first_fat + i as u32
@@ -550,6 +573,7 @@ impl CfbBuilder {
         }
         out.extend_from_slice(&body);
         out.extend(fat.iter().flat_map(|v| v.to_le_bytes()));
+        out.extend(difat.iter().flat_map(|v| v.to_le_bytes()));
         Ok(out)
     }
 }
@@ -586,6 +610,22 @@ mod tests {
             );
         }
         assert!(cfb.read_stream("VBA/nothing").is_err());
+    }
+
+    #[test]
+    fn streams_past_109_fat_sectors_use_difat_sectors() {
+        for n in [9_000_000usize, 17_000_000] {
+            let mut b = CfbBuilder::new();
+            b.add_stream("Workbook", pattern(n, 3));
+            b.add_stream("Small", pattern(100, 5));
+            let bytes = b.finish().unwrap();
+            assert_eq!(bytes.len() % 512, 0);
+            let n_difat = u32::from_le_bytes(bytes[0x48..0x4C].try_into().unwrap());
+            assert_eq!(n_difat, if n < 10_000_000 { 1 } else { 2 });
+            let cfb = Cfb::new(bytes).unwrap();
+            assert_eq!(cfb.read_stream("Workbook").unwrap(), pattern(n, 3));
+            assert_eq!(cfb.read_stream("Small").unwrap(), pattern(100, 5));
+        }
     }
 
     #[test]

@@ -47,8 +47,6 @@ fn reg(prog_id: &str, friendly: &str, behavior: u32) -> RegisteredAddin {
     }
 }
 
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn log_path() -> std::path::PathBuf {
     std::env::temp_dir().join("xlc_testaddin.log")
 }
@@ -104,12 +102,7 @@ fn obj(v: Variant) -> ObjectId {
     }
 }
 
-fn started() -> Option<(
-    Application<'static>,
-    usize,
-    std::sync::MutexGuard<'static, ()>,
-)> {
-    let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+fn started() -> Option<(Application<'static>, usize)> {
     if !fixture_present() {
         eprintln!("skipped: Xlc.TestAddin is not registered");
         return None;
@@ -123,12 +116,15 @@ fn started() -> Option<(
             reg("Xlc.TestAddin2", "Xlc Test Add-in 2", 3),
         ],
     )));
-    Some((app, base, guard))
+    Some((app, base))
 }
+
+static FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn startup_and_shutdown_follow_excel() {
-    let Some((mut app, base, _g)) = started() else {
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((mut app, base)) = started() else {
         return;
     };
     assert_eq!(
@@ -161,7 +157,8 @@ fn startup_and_shutdown_follow_excel() {
 
 #[test]
 fn collection_and_connect_follow_excel() {
-    let Some((mut app, _, _g)) = started() else {
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((mut app, _)) = started() else {
         return;
     };
     let root = app.handle();
@@ -233,7 +230,8 @@ fn collection_and_connect_follow_excel() {
 
 #[test]
 fn create_object_reaches_a_real_server() {
-    let Some((mut app, _, _g)) = started() else {
+    let _guard = FIXTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((mut app, _)) = started() else {
         return;
     };
     let book = app.add_workbook(xlcalc::Workbook::new());

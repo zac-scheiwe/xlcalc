@@ -1,0 +1,503 @@
+use super::{args, lazy, FnDef};
+use crate::eval::EvalCtx;
+use xlcalc_core::address::{col_to_letters, CellAddr, Rect};
+use xlcalc_core::{Value, XlError};
+use xlcalc_fnlib::types::{Area, Operand, Reference};
+use xlcalc_formula::formula::Node;
+
+pub const DEFS: &[FnDef] = &[
+    lazy("GET.CELL", 1, 2, get_cell),
+    lazy("EVALUATE", 1, 1, evaluate),
+];
+
+fn get_cell(ctx: &mut EvalCtx, args: &[Node]) -> Operand {
+    let tv = ctx.eval(&args[0]);
+    let tv = ctx.deref(tv);
+    let target = match args.get(1).map_or(Operand::Missing, |n| ctx.eval(n)) {
+        Operand::Missing => {
+            let s = ctx.wb.model.active_sheet();
+            let (r, c) = ctx.wb.model.active_cell_of(s);
+            CellAddr::new(s, r, c)
+        }
+        Operand::Ref(r) => match r.areas().first() {
+            Some(a) => CellAddr::new(a.sheet, a.rect.r0, a.rect.c0),
+            None => return Operand::err(XlError::VALUE),
+        },
+        Operand::Val(Value::Error(e)) => return Operand::err(e),
+        _ => return Operand::err(XlError::VALUE),
+    };
+
+    if let Value::Array(a) = &tv {
+        let data = a
+            .data
+            .iter()
+            .map(|e| get_cell_type(ctx, e, target))
+            .collect();
+        return Operand::Val(Value::Array(std::sync::Arc::new(xlcalc_core::Array::new(
+            a.rows, a.cols, data,
+        ))));
+    }
+    Operand::Val(get_cell_type(ctx, &tv, target))
+}
+
+fn get_cell_type(ctx: &mut EvalCtx, tv: &Value, target: CellAddr) -> Value {
+    let t = match tv {
+        Value::Error(e) => return Value::Error(*e),
+        v => match ctx.to_number(v) {
+            Ok(n) => n.trunc(),
+            Err(e) => return Value::Error(e),
+        },
+    };
+    let wb = ctx.wb;
+
+    let v = if matches!(t as i64, 1..=3) {
+        Value::Blank
+    } else {
+        ctx.cell_value(target.sheet, target.row, target.col)
+    };
+    let text_of = |v: &Value| -> String {
+        match v {
+            Value::Number(n) => xlcalc_core::number::format_general(*n),
+            Value::Text(s) => s.to_string(),
+            Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+            Value::Error(e) => e.to_string(),
+            _ => String::new(),
+        }
+    };
+    match t as i64 {
+        1 if target.sheet == ctx.host.sheet => Value::from(format!(
+            "${}${}",
+            xlcalc_core::address::col_to_letters(target.col),
+            target.row + 1
+        )),
+        1 => Value::from(format!(
+            "[{}]{}!${}${}",
+            wb.model.doc().book_name(),
+            wb.model.sheet(target.sheet).map_or("", |s| s.name.as_str()),
+            xlcalc_core::address::col_to_letters(target.col),
+            target.row + 1
+        )),
+
+        32 | 62 => Value::from(format!(
+            "[{}]{}",
+            wb.model.doc().book_name(),
+            wb.model.sheet(target.sheet).map_or("", |s| s.name.as_str())
+        )),
+        66 => Value::from(wb.model.doc().book_name().to_string()),
+        2 => Value::Number(f64::from(target.row) + 1.0),
+        3 => Value::Number(f64::from(target.col) + 1.0),
+        4 => Value::Number(match v {
+            Value::Text(_) => 2.0,
+            Value::Bool(_) => 4.0,
+            Value::Error(_) => 16.0,
+            _ => 1.0,
+        }),
+        5 => match v {
+            Value::Blank => Value::Number(0.0),
+            v => v,
+        },
+        6 | 41 => Value::from(match wb.formula_text(target) {
+            Some(f) => f,
+            None => text_of(&v),
+        }),
+        7 => Value::from(wb.model.number_format(target)),
+
+        47 => Value::Bool(false),
+        46 => Value::Bool(
+            wb.model
+                .doc()
+                .note_at(target.sheet, target.row, target.col)
+                .is_some(),
+        ),
+
+        65 => Value::Bool(false),
+        48 => Value::Bool(wb.formula_text(target).is_some()),
+
+        49 => Value::Bool(wb.model.array_at(target).is_some()),
+        53 => Value::from(wb.display_text(target)),
+        52 => Value::from(match (&v, wb.model.apostrophe.get(&target)) {
+            (Value::Text(t), Some(a)) if a == t => "'",
+            _ => "",
+        }),
+
+        16 => Value::Array(std::sync::Arc::new(xlcalc_core::Array::new(
+            1,
+            2,
+            vec![
+                Value::Number(wb.model.column_width(target.sheet, target.col)),
+                Value::Bool(wb.model.cell_width(target.sheet, target.col).1),
+            ],
+        ))),
+        17 => Value::Number(wb.model.row_height(target.sheet, target.row)),
+        k => match appearance(wb, target, k) {
+            Some(v) => v,
+
+            None if (1..=66).contains(&k) => Value::Error(XlError::NA),
+            None => Value::Error(XlError::VALUE),
+        },
+    }
+}
+
+fn appearance(wb: crate::host::BookRef<'_>, at: CellAddr, t: i64) -> Option<Value> {
+    use xlcalc_core::style::{CellColor, Edge, Pattern, Underline};
+    let s = wb.model.cell_style(at);
+    let theme = &wb.model.doc().style_table().theme;
+
+    let index = |c: CellColor, font: bool| {
+        let from_rgb = || f64::from(theme.pcv_color_index(theme.rgb(c, 0)));
+        match c {
+            _ if c.is_auto() => 0.0,
+            CellColor::Indexed(i) if font => f64::from(i) - 7.0,
+            CellColor::Indexed(i) if (8..64).contains(&i) => f64::from(i) - 7.0,
+            CellColor::Indexed(_) => 0.0,
+            _ => from_rgb(),
+        }
+    };
+    let num = |n: f64| Some(Value::Number(n));
+
+    let line = |e: Edge| num(f64::from(s.borders.edge(e).line as u8));
+    let font = &s.font;
+    let solid = s.fill.pattern == Pattern::Solid;
+    match t {
+        8 => num(f64::from(s.alignment.horizontal as u8) + 1.0),
+        9 => line(Edge::Left),
+        10 => line(Edge::Right),
+        11 => line(Edge::Top),
+        12 => line(Edge::Bottom),
+        13 => num(f64::from(s.fill.pattern as u8)),
+        14 => Some(Value::Bool(s.locked)),
+        15 => Some(Value::Bool(s.formula_hidden)),
+        18 => Some(Value::from(font.name.to_string())),
+        19 => num(f64::from(font.size_twips) / 20.0),
+        20 => Some(Value::Bool(font.bold)),
+        21 => Some(Value::Bool(font.italic)),
+        22 => Some(Value::Bool(font.underline == Underline::Single)),
+        23 => Some(Value::Bool(font.strikethrough)),
+        24 => num(index(font.color, true)),
+
+        25 | 26 => Some(Value::Bool(false)),
+
+        27 => num(0.0),
+        28 => num(f64::from(wb.model.row_level(at.sheet, at.row))),
+        29 => num(1.0),
+        30 => Some(Value::Bool(
+            at.row > 0
+                && wb.model.row_level(at.sheet, at.row - 1) > wb.model.row_level(at.sheet, at.row),
+        )),
+        31 => Some(Value::Bool(false)),
+        33 => Some(Value::Bool(s.alignment.wrap)),
+        34..=37 => num(0.0),
+        38 => num(index(
+            if solid {
+                s.fill.color
+            } else {
+                s.fill.pattern_color
+            },
+            false,
+        )),
+        39 => num(if solid {
+            0.0
+        } else {
+            index(s.fill.color, false)
+        }),
+        40 => Some(Value::from(s.named.to_string())),
+        50 => num(f64::from(s.alignment.vertical as u8) + 1.0),
+        51 => num(match s.alignment.rotation {
+            0 => 0.0,
+            255 => 1.0,
+            90 => 2.0,
+            180 => 3.0,
+            _ => 4.0,
+        }),
+        57 => Some(Value::Bool(font.superscript)),
+        58 => Some(Value::from(
+            match (font.bold, font.italic) {
+                (false, false) => "Regular",
+                (true, false) => "Bold",
+                (false, true) => "Italic",
+                (true, true) => "Bold Italic",
+            }
+            .to_string(),
+        )),
+        59 => num(f64::from(font.underline as u8) + 1.0),
+        60 => Some(Value::Bool(font.subscript)),
+        63 if s.fill.pattern == Pattern::None => num(0.0),
+        63 => num(index(s.fill.color, false)),
+        64 => num(index(s.fill.pattern_color, false)),
+        _ => None,
+    }
+}
+
+fn evaluate(ctx: &mut EvalCtx, args: &[Node]) -> Operand {
+    let v = ctx.eval(&args[0]);
+    let v = ctx.deref(v);
+    let text = match v {
+        Value::Text(t) => t,
+        Value::Blank => return Operand::err(XlError::VALUE),
+        Value::Array(_) => return Operand::err(XlError::VALUE),
+        other => return Operand::Val(other),
+    };
+    let host = ctx.host;
+
+    let wb = ctx.wb;
+    let exists = |name: &str| wb.model.sheet_by_name(name).is_some();
+
+    if xlcalc_parser::reads_as_r1c1(text.trim()) {
+        return Operand::err(XlError::VALUE);
+    }
+    let Ok(ast) = xlcalc_parser::parse_with(&text, &exists) else {
+        return Operand::err(XlError::VALUE);
+    };
+    let Ok((f, _)) = wb
+        .model
+        .compile_expr_normalized(&ast, host, wb.compile_env())
+    else {
+        return Operand::err(XlError::VALUE);
+    };
+    let env = std::mem::take(&mut ctx.env);
+    let was = std::mem::replace(&mut ctx.in_evaluate, true);
+    let out = ctx.eval(&f.root);
+    ctx.in_evaluate = was;
+    ctx.env = env;
+    out
+}
+
+pub const REF_DEFS: &[FnDef] = &[
+    args("TEXTREF", 1, 2, "V", textref),
+    args("REFTEXT", 1, 2, "QV", reftext),
+    args("ABSREF", 2, 2, "VQ", absref),
+    args("RELREF", 2, 2, "Q", relref),
+    args("DEREF", 1, 1, "Q", deref_fn),
+    args("SELECTION", 0, 0, "V", selection),
+    args("ACTIVE.CELL", 0, 0, "V", active_cell),
+];
+
+fn flag(ctx: &mut EvalCtx, op: Option<&Operand>) -> Result<bool, XlError> {
+    match op {
+        None | Some(Operand::Missing) => Ok(false),
+        Some(op) => match ctx.deref(op.clone()) {
+            Value::Blank => Ok(false),
+            Value::Error(e) => Err(e),
+            v => xlcalc_fnlib::args::boolean(&v),
+        },
+    }
+}
+
+fn textref(ctx: &mut EvalCtx, ops: &[Operand]) -> Operand {
+    let t = match ctx.deref(ops[0].clone()) {
+        Value::Text(t) => t,
+        Value::Error(e) => return Operand::err(e),
+        _ => return Operand::err(XlError::VALUE),
+    };
+    let a1 = match flag(ctx, ops.get(1)) {
+        Ok(b) => b,
+        Err(e) => return Operand::err(e),
+    };
+    let (sheet, body) = match t.rsplit_once('!') {
+        Some((raw, body)) => {
+            let raw = raw
+                .strip_prefix('\'')
+                .and_then(|r| r.strip_suffix('\''))
+                .map_or_else(|| raw.to_string(), |r| r.replace("''", "'"));
+            let name = match raw.strip_prefix('[') {
+                Some(rest) => match rest.split_once(']') {
+                    Some((book, n))
+                        if book.eq_ignore_ascii_case(ctx.wb.model.doc().book_name()) =>
+                    {
+                        n.to_string()
+                    }
+                    _ => return Operand::err(XlError::REF),
+                },
+                None => raw,
+            };
+            match ctx.wb.model.sheet_by_name(&name) {
+                Some(s) => (s.id, body),
+                None => return Operand::err(XlError::REF),
+            }
+        }
+        None => (ctx.host.sheet, &*t),
+    };
+    let rect = if a1 {
+        if body.contains(['[', ']']) {
+            None
+        } else {
+            xlcalc_core::address::parse_a1_rect(&body.replace('$', ""))
+        }
+    } else {
+        super::lookup::parse_r1c1(body, ctx.host.row, ctx.host.col)
+    };
+    match rect {
+        Some(rect) => Operand::Ref(Reference::Area(Area { sheet, rect })),
+        None => Operand::err(XlError::REF),
+    }
+}
+
+fn sheet_prefix(ctx: &EvalCtx, sheet: xlcalc_core::address::SheetId) -> String {
+    if sheet == ctx.host.sheet {
+        return String::new();
+    }
+    let name = ctx
+        .wb
+        .model
+        .sheet(sheet)
+        .map(|s| s.name.to_string())
+        .unwrap_or_default();
+    let full = format!("[{}]{}", ctx.wb.model.doc().book_name(), name);
+    if xlcalc_parser::print::sheet_name_text(&name) == name {
+        format!("{full}!")
+    } else {
+        format!("'{}'!", full.replace('\'', "''"))
+    }
+}
+
+fn rect_text(r: &Rect, a1: bool) -> String {
+    let rows = r.is_full_rows() && !r.is_full_columns();
+    let cols = r.is_full_columns() && !r.is_full_rows();
+    let two = |x: String, y: String| if x == y { x } else { format!("{x}:{y}") };
+    if a1 {
+        let col = |c: u32| format!("${}", col_to_letters(c));
+        if rows {
+            format!("${}:${}", r.r0 + 1, r.r1 + 1)
+        } else if cols {
+            format!("{}:{}", col(r.c0), col(r.c1))
+        } else {
+            two(
+                format!("{}${}", col(r.c0), r.r0 + 1),
+                format!("{}${}", col(r.c1), r.r1 + 1),
+            )
+        }
+    } else if rows {
+        two(format!("R{}", r.r0 + 1), format!("R{}", r.r1 + 1))
+    } else if cols {
+        two(format!("C{}", r.c0 + 1), format!("C{}", r.c1 + 1))
+    } else {
+        two(
+            format!("R{}C{}", r.r0 + 1, r.c0 + 1),
+            format!("R{}C{}", r.r1 + 1, r.c1 + 1),
+        )
+    }
+}
+
+fn reftext(ctx: &mut EvalCtx, ops: &[Operand]) -> Operand {
+    let r = match &ops[0] {
+        Operand::Ref(r) => r,
+        Operand::Val(Value::Error(e)) => return Operand::err(*e),
+        _ => return Operand::err(XlError::VALUE),
+    };
+    let a1 = match flag(ctx, ops.get(1)) {
+        Ok(b) => b,
+        Err(e) => return Operand::err(e),
+    };
+    let text: Vec<String> = r
+        .areas()
+        .iter()
+        .map(|a| format!("{}{}", sheet_prefix(ctx, a.sheet), rect_text(&a.rect, a1)))
+        .collect();
+    Operand::Val(Value::Text(text.join(",").into()))
+}
+
+fn absref(ctx: &mut EvalCtx, ops: &[Operand]) -> Operand {
+    let t = match ctx.deref(ops[0].clone()) {
+        Value::Text(t) => t,
+        Value::Error(e) => return Operand::err(e),
+        _ => return Operand::err(XlError::VALUE),
+    };
+    let base = match &ops[1] {
+        Operand::Ref(r) => match r.areas().first() {
+            Some(a) => *a,
+            None => return Operand::err(XlError::REF),
+        },
+        Operand::Val(Value::Error(e)) => return Operand::err(*e),
+        _ => return Operand::err(XlError::VALUE),
+    };
+    match super::lookup::parse_r1c1(&t, base.rect.r0, base.rect.c0) {
+        Some(rect) => Operand::Ref(Reference::Area(Area {
+            sheet: base.sheet,
+            rect,
+        })),
+        None => Operand::err(XlError::VALUE),
+    }
+}
+
+fn relref(_: &mut EvalCtx, ops: &[Operand]) -> Operand {
+    let mut areas = [None, None];
+    for (slot, op) in areas.iter_mut().zip(ops) {
+        *slot = match op {
+            Operand::Ref(r) => r.areas().first().copied(),
+            Operand::Val(Value::Error(e)) => return Operand::err(*e),
+            _ => return Operand::err(XlError::VALUE),
+        };
+    }
+    let (Some(a), Some(b)) = (areas[0], areas[1]) else {
+        return Operand::err(XlError::REF);
+    };
+    if a.sheet != b.sheet {
+        return Operand::err(XlError::VALUE);
+    }
+    let part = |l: char, v: u32, base: u32| {
+        let d = i64::from(v) - i64::from(base);
+        if d == 0 {
+            l.to_string()
+        } else {
+            format!("{l}[{d}]")
+        }
+    };
+    let cell = |r: u32, c: u32| format!("{}{}", part('R', r, b.rect.r0), part('C', c, b.rect.c0));
+    let x = cell(a.rect.r0, a.rect.c0);
+    let text = if a.rect.is_cell() {
+        x
+    } else {
+        format!("{x}:{}", cell(a.rect.r1, a.rect.c1))
+    };
+    Operand::Val(Value::Text(text.into()))
+}
+
+fn deref_fn(ctx: &mut EvalCtx, ops: &[Operand]) -> Operand {
+    match &ops[0] {
+        Operand::Ref(_) => match crate::eval::refs::implicit_intersection(ctx, ops[0].clone()) {
+            Operand::Ref(r) if host_cell(&r, ctx.host) => {
+                let h = ctx.host;
+                let kept = ctx
+                    .xlm_cells
+                    .as_ref()
+                    .and_then(|c| c.get(&(h.sheet, h.row, h.col)).cloned());
+                match kept.unwrap_or_else(|| ctx.wb.value(h)) {
+                    Value::Blank => Operand::Val(Value::Bool(false)),
+                    v => Operand::Val(v),
+                }
+            }
+            Operand::Ref(r) => match ctx.deref(Operand::Ref(r)) {
+                Value::Blank => Operand::Val(Value::Number(0.0)),
+                v => Operand::Val(v),
+            },
+            o => o,
+        },
+        o => o.clone(),
+    }
+}
+
+fn selection(ctx: &mut EvalCtx, _: &[Operand]) -> Operand {
+    let s = ctx.wb.model.active_sheet();
+    let sel = ctx.wb.model.selection_of(s);
+    let mut areas: Vec<Area> = sel
+        .areas
+        .iter()
+        .map(|&rect| Area { sheet: s, rect })
+        .collect();
+    if areas.len() == 1 {
+        Operand::Ref(Reference::Area(areas.remove(0)))
+    } else {
+        Operand::Ref(Reference::Multi(areas.into()))
+    }
+}
+
+fn active_cell(ctx: &mut EvalCtx, _: &[Operand]) -> Operand {
+    let s = ctx.wb.model.active_sheet();
+    let (r, c) = ctx.wb.model.active_cell_of(s);
+    Operand::Ref(Reference::Area(Area::cell(s, r, c)))
+}
+
+fn host_cell(r: &Reference, host: CellAddr) -> bool {
+    matches!(r, Reference::Area(a) if a.sheet == host.sheet
+        && a.rect == Rect::new(host.row, host.col, host.row, host.col))
+}

@@ -1,5 +1,5 @@
-use xlcalc::drawing::{BagVal, Chart, Part};
-use xlcalc::CellAddr;
+use xlcalc_core::address::CellAddr;
+use xlcalc_model::drawing::{BagVal, Chart, Part};
 use xlcalc_variant::Variant;
 
 use crate::app::Application;
@@ -30,8 +30,8 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
+    let arith = (m + 9) % 12;
+    let doy = (153 * arith + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
 }
@@ -42,9 +42,9 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let arith = (5 * doy + 2) / 153;
+    let d = doy - (153 * arith + 2) / 5 + 1;
+    let m = if arith < 10 { arith + 3 } else { arith - 9 };
     (
         if m <= 2 {
             yoe + era * 400 + 1
@@ -145,14 +145,16 @@ impl Application<'_> {
         let s = c
             .series
             .iter()
-            .find(|s| matches!(*wb.resolve_part(&s.x), Part::Refs(_)) && !is_xy(s.chart_type))
+            .find(|s| {
+                matches!(*wb.read().resolve_part(&s.x), Part::Refs(_)) && !is_xy(s.chart_type)
+            })
             .or_else(|| c.series.iter().find(|s| !is_xy(s.chart_type)))
             .unwrap_or(&c.series[0]);
-        let first = match &*wb.resolve_part(&s.x) {
+        let first = match &*wb.read().resolve_part(&s.x) {
             Part::Refs(v) => v.first().map(|(sh, rc)| CellAddr::new(*sh, rc.r0, rc.c0)),
             _ => None,
         };
-        let vals = part_values(wb, &s.x);
+        let vals = part_values(wb.read(), &s.x);
 
         let nums: Option<Vec<f64>> = vals
             .iter()
@@ -162,15 +164,18 @@ impl Application<'_> {
                 _ => None,
             })
             .collect();
-        let code = first.map(|a| wb.number_format(a).to_string());
+        let code = first.map(|a| wb.model().number_format(a).to_string());
         let dated = code
             .as_deref()
-            .is_some_and(|f| xlcalc::NumberFormat::parse(f).is_ok_and(|f| f.is_date()));
+            .is_some_and(|f| xlcalc_numfmt::NumberFormat::parse(f).is_ok_and(|f| f.is_date()));
         let nums = match nums {
             Some(n) if !n.is_empty() && (dated || ct == 3) && n.iter().all(|x| *x >= 61.0) => n,
 
             ref n if ct == 3 => {
-                let count = part_values(wb, &s.values).len().max(vals.len()).max(1);
+                let count = part_values(wb.read(), &s.values)
+                    .len()
+                    .max(vals.len())
+                    .max(1);
                 let base = match c.bag.get("Axis1.BaseUnit") {
                     Some(BagVal::I(b)) => *b,
                     _ => 0,
@@ -202,10 +207,10 @@ impl Application<'_> {
             .iter()
             .filter(|s| s.axis_group == 1 && is_xy(s.chart_type))
         {
-            let v = part_values(wb, &x.x);
+            let v = part_values(wb.read(), &x.x);
             if v.is_empty() || v.iter().any(|v| matches!(v, Variant::Bstr(_))) {
                 let n = if v.is_empty() {
-                    part_values(wb, &x.values).len()
+                    part_values(wb.read(), &x.values).len()
                 } else {
                     v.len()
                 };
@@ -239,10 +244,14 @@ impl Application<'_> {
         .max(1);
         let fmt = |x: i64| -> String {
             code.as_deref()
-                .and_then(|f| xlcalc::NumberFormat::parse(f).ok())
+                .and_then(|f| xlcalc_numfmt::NumberFormat::parse(f).ok())
                 .and_then(|f| {
-                    f.format_number(x as f64, wb.locale(), xlcalc::DateSystem::D1900)
-                        .ok()
+                    f.format_number(
+                        x as f64,
+                        wb.model().locale(),
+                        xlcalc_core::datetime::DateSystem::D1900,
+                    )
+                    .ok()
                 })
                 .map_or_else(|| x.to_string(), |r| r.text)
         };
@@ -251,9 +260,9 @@ impl Application<'_> {
             Some(f) => f,
             None => {
                 let size = if bar {
-                    cat_text_h()
+                    cat_text_h(self.fonts())
                 } else {
-                    legend_text_emu(&fmt(2_552_679)).max(1)
+                    legend_text_emu(self.fonts(), &fmt(2_552_679)).max(1)
                 };
                 let n = (len / size).max(1);
                 let span = if area { nbins - 1 } else { nbins };
@@ -274,10 +283,10 @@ impl Application<'_> {
             Some(m) => m,
             None => {
                 let step = if bar {
-                    let fit = (len / cat_text_h()).max(1);
+                    let fit = (len / cat_text_h(self.fonts())).max(1);
                     (count - 1) / fit + 1
                 } else {
-                    label_plan(&labels, len, 0, true).step
+                    label_plan(self.fonts(), &labels, len, 0, true).step
                 };
 
                 (if scale == 0 && step > 2 {

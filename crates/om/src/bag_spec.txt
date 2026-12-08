@@ -19,14 +19,14 @@ AreaFill TextureOffsetY Fg80070057"This property can only be accessed on shapes 
 AreaFill TextureTile Fg80070057"This property can only be accessed on shapes with texture fill." Fp80070057"This property can only be accessed on shapes with texture fill."
 AreaFill TextureType i-2
 AreaFill TextureVerticalScale Fg80070057"This property can only be accessed on shapes with texture fill." Fp80070057"This property can only be accessed on shapes with texture fill."
-AreaFill Transparency d-2147483648.0 Fp80070057"The specified value is out of range."
+AreaFill Transparency d-2147483648.0
 AreaFill Type i-2
 AreaFill Visible i-1
 AreaLine BackColor oColorFormat
 AreaLine BeginArrowheadLength i2 Fp80070057"The specified value is out of range."
 AreaLine BeginArrowheadStyle i1 Fp80070057"The specified value is out of range."
 AreaLine BeginArrowheadWidth i2
-AreaLine DashStyle i1 Fp80070057"The specified value is out of range."
+AreaLine DashStyle i1
 AreaLine EndArrowheadLength i2 Fp80070057"The specified value is out of range."
 AreaLine EndArrowheadStyle i1 Fp80070057"The specified value is out of range."
 AreaLine EndArrowheadWidth i2 r1..2147483647 !80070057"The specified value is out of range."
@@ -34,7 +34,7 @@ AreaLine ForeColor oColorFormat
 AreaLine InsetPen i0 =
 AreaLine Pattern i-2
 AreaLine Style i1
-AreaLine Transparency d-2147483648.0 Fp80070057"The specified value is out of range."
+AreaLine Transparency d-2147483648.0
 AreaLine Visible i-1
 AreaLine Weight d1.0
 AutoCorrect AutoExpandListRange b1
@@ -351,7 +351,7 @@ Fill TextureOffsetY Fg80070057"This property can only be accessed on shapes with
 Fill TextureTile Fg80070057"This property can only be accessed on shapes with texture fill." Fp80070057"This property can only be accessed on shapes with texture fill."
 Fill TextureType i-2
 Fill TextureVerticalScale Fg80070057"This property can only be accessed on shapes with texture fill." Fp80070057"This property can only be accessed on shapes with texture fill."
-Fill Transparency d0.0 Fp80070057"The specified value is out of range." @chart:d-2147483648.0 @line:d1.0
+Fill Transparency d0.0 @chart:d-2147483648.0 @line:d1.0
 Fill Type i1 @chart:i-2 @line:i-2
 Fill Visible i-1 @line:i0
 Legend AutoScaleFont b0 =
@@ -369,20 +369,20 @@ Legend Shadow b0
 Legend Top d93.40204724409449 @pie:d84.36062992125984
 Legend Width d37.25456692913386 @line:d50.27007874015748 @pie:d39.88456692913386
 Line BackColor oColorFormat
-Line BeginArrowheadLength i2 Fp80070057"The specified value is out of range."
-Line BeginArrowheadStyle i1 Fp80070057"The specified value is out of range."
-Line BeginArrowheadWidth i2 Fp80070057"The specified value is out of range."
-Line DashStyle i1 r5..55 !80070057"The specified value is out of range."
-Line EndArrowheadLength i2 r1..32768 !80070057"The specified value is out of range."
-Line EndArrowheadStyle i1 Fp80070057"The specified value is out of range."
-Line EndArrowheadWidth i2 Fp80070057"The specified value is out of range."
+Line BeginArrowheadLength i2
+Line BeginArrowheadStyle i1
+Line BeginArrowheadWidth i2
+Line DashStyle i1
+Line EndArrowheadLength i2
+Line EndArrowheadStyle i1
+Line EndArrowheadWidth i2
 Line ForeColor oColorFormat
-Line InsetPen i0 K2
-Line Pattern i-2 r0..500 !80070057"The specified value is out of range."
-Line Style i1 Fp80070057"The specified value is out of range."
-Line Transparency d0.0 r-1000000000.0..127.5 !80070057"The specified value is out of range." @chart:d-2147483648.0
+Line InsetPen i0
+Line Pattern i-2
+Line Style i1
+Line Transparency d0.0 @chart:d-2147483648.0
 Line Visible i-1
-Line Weight d1.5 r-2072.5..50127.0 !80070057"The specified value is out of range." @chart:d1.0 @textbox:d0.75
+Line Weight d1.5 @chart:d1.0 @textbox:d0.75
 PlotArea Border oBorder
 PlotArea Fill oChartFillFormat
 PlotArea Format oChartFormat
@@ -453,16 +453,16 @@ Series Shadow b0
 Series Smooth = @line:b0 @xy:b0 @bubble:b0
 Series Type i3 r1..10 !80004005 @line:i4 @pie:i5 @xy:i-4169 @bar:i2 @bubble:i-4169
 Series ValueSortOrder Fg80004001 Fp80004001 r1..2 !80070057
-ShadowFormat Blur d5.0 r-1073741824.0..1000000000.0 !80070057"The specified value is out of range."
+ShadowFormat Blur d5.0
 ShadowFormat ForeColor oColorFormat
-ShadowFormat Obscured i0 K2 @chart:i-2
+ShadowFormat Obscured i0 @chart:i-2
 ShadowFormat OffsetX d2.079951763153076
-ShadowFormat OffsetY d2.079951763153076 r-1000000000.0..1073741823.625 !80070057"The specified value is out of range."
-ShadowFormat RotateWithShape i0 K1
-ShadowFormat Size d100.0 r-0.5..205.25 !80070057"The specified value is out of range."
+ShadowFormat OffsetY d2.079951763153076
+ShadowFormat RotateWithShape i0
+ShadowFormat Size d100.0
 ShadowFormat Style i-2
-ShadowFormat Transparency d-2147483648.0 r-0.5..5.0 !80070057"The specified value is out of range."
-ShadowFormat Type i-2 r9..43 !80070057"The specified value is out of range."
+ShadowFormat Transparency d-2147483648.0
+ShadowFormat Type i-2
 ShadowFormat Visible i0
 TableStyle BuiltIn b1
 TableStyle Name s"TableStyleMedium2"
@@ -491,5 +491,4 @@ TextFrame2 VerticalAnchor i1 Fp80070057"The specified value is out of range." @c
 TextFrame2 WarpFormat i0 r3..52 !80070057"The index into the specified collection is out of bounds." @chart:Fg80070057 @line:Fg80070057
 TextFrame2 WordArtformat i-2 Fp80070057"The specified value is out of range." @chart:Fg80004005 @line:Fg80004005
 TextFrame2 WordWrap i-1 r-2147483648..2147483647 !80070057"The specified value is out of range." @chart:Fg80070057 @line:Fg80070057
-ShadowFormat #mat Style=i2 Transparency=d0.0
 AreaLine #mat Transparency=d0.0

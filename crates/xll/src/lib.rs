@@ -1,6 +1,7 @@
 #![cfg(windows)]
 #![allow(clippy::missing_safety_doc)]
 
+mod abi_state;
 mod args;
 mod callback;
 mod callback_old;

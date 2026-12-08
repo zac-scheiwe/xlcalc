@@ -1,7 +1,8 @@
+use crate::bigparts::{Archive, BigParts};
 use crate::rawxml::{self, Tag};
 use std::collections::BTreeMap;
 use std::io::Read;
-use xlcalc::SheetId;
+use xlcalc_core::address::SheetId;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rel {
@@ -29,6 +30,8 @@ pub struct SourceSheet {
     pub rel_id: String,
 
     pub sheet_id: u32,
+
+    pub(crate) cells: Option<std::sync::Arc<crate::write::SourceCells>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -119,9 +122,13 @@ pub fn write_rels(rels: &[Rel]) -> Vec<u8> {
 
 impl Package {
     pub fn read(bytes: &[u8]) -> Result<Package, String> {
+        Package::read_all(bytes)
+    }
+
+    fn read_all(bytes: &[u8]) -> Result<Package, String> {
         let mut zip =
             zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
-        let mut pkg = Package::default();
+        let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
         for i in 0..zip.len() {
             let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
             if f.is_dir() {
@@ -132,10 +139,48 @@ impl Package {
                 .map_err(|e| e.to_string())?
                 .trim_start_matches('/')
                 .to_string();
-            let mut v = Vec::new();
+
+            let mut v = Vec::with_capacity(f.size().min(1 << 28) as usize);
             f.read_to_end(&mut v).map_err(|e| format!("{name}: {e}"))?;
-            pkg.parts.push((name, v));
+            parts.push((name, v));
         }
+        Package::from_parts(parts)
+    }
+
+    pub(crate) fn read_big(zip: &mut Archive, over: u64) -> Option<(Package, BigParts)> {
+        let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut big = BigParts::default();
+        for i in 0..zip.len() {
+            let mut f = zip.by_index(i).ok()?;
+            if f.is_dir() {
+                continue;
+            }
+            let name = f.name().ok()?.trim_start_matches('/').to_string();
+            let always = name.eq_ignore_ascii_case("[Content_Types].xml")
+                || name.eq_ignore_ascii_case("_rels/.rels");
+            if f.size() > over && !always {
+                big.add(name.clone(), i, parts.len(), f.size());
+                parts.push((name, Vec::new()));
+                continue;
+            }
+            let mut v = Vec::with_capacity(f.size().min(1 << 28) as usize);
+            f.read_to_end(&mut v).ok()?;
+            parts.push((name, v));
+        }
+        let pkg = Package::from_parts(parts).ok()?;
+        (!pkg.strict).then_some((pkg, big))
+    }
+
+    pub(crate) fn fill(&mut self, i: usize, bytes: Vec<u8>) {
+        self.parts[i].1 = bytes;
+        self.unprefix_part(i);
+    }
+
+    pub fn from_parts(parts: Vec<(String, Vec<u8>)>) -> Result<Package, String> {
+        let mut pkg = Package {
+            parts,
+            ..Package::default()
+        };
         if let Some(ct) = pkg.part("[Content_Types].xml") {
             let s = rawxml::split(ct)?;
             for k in &s.kids {
@@ -168,33 +213,36 @@ impl Package {
                 pkg.parts[i].1 = b;
             }
         }
-
         for i in 0..pkg.parts.len() {
-            let ns = match pkg.content_type(&pkg.parts[i].0) {
-                Some(t) if t.ends_with("extended-properties+xml") => rawxml::APP_NS,
-                Some(t)
-                    if t.contains("spreadsheetml.")
-                        && [
-                            "main+xml",
-                            "worksheet+xml",
-                            "sharedStrings+xml",
-                            "styles+xml",
-                            "table+xml",
-                            "sheetMetadata+xml",
-                            "calcChain+xml",
-                        ]
-                        .iter()
-                        .any(|e| t.ends_with(e)) =>
-                {
-                    rawxml::MAIN_NS
-                }
-                _ => continue,
-            };
-            if let Some(b) = rawxml::unprefix(&pkg.parts[i].1, ns) {
-                pkg.parts[i].1 = b;
-            }
+            pkg.unprefix_part(i);
         }
         Ok(pkg)
+    }
+
+    fn unprefix_part(&mut self, i: usize) {
+        let ns = match self.content_type(&self.parts[i].0) {
+            Some(t) if t.ends_with("extended-properties+xml") => rawxml::APP_NS,
+            Some(t)
+                if t.contains("spreadsheetml.")
+                    && [
+                        "main+xml",
+                        "worksheet+xml",
+                        "sharedStrings+xml",
+                        "styles+xml",
+                        "table+xml",
+                        "sheetMetadata+xml",
+                        "calcChain+xml",
+                    ]
+                    .iter()
+                    .any(|e| t.ends_with(e)) =>
+            {
+                rawxml::MAIN_NS
+            }
+            _ => return,
+        };
+        if let Some(b) = rawxml::unprefix(&self.parts[i].1, ns) {
+            self.parts[i].1 = b;
+        }
     }
 
     pub(crate) fn was_strict(&self) -> bool {

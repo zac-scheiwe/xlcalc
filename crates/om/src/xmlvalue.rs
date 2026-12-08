@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use xlcalc::style::{
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_core::style::{
     Alignment, BorderLine, CellColor, HAlign, NamedStyle, Pattern, Style, Underline, VAlign,
 };
-use xlcalc::{CellAddr, NumberFormat, Rect, SheetId, Value, Workbook};
+use xlcalc_core::Value;
+use xlcalc_numfmt::NumberFormat;
 
 type StyleDefn = (Vec<(String, String)>, Style, Facets);
 
@@ -153,9 +155,9 @@ fn days_to_civil(z: i64) -> (i64, u32, u32) {
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let arith = (5 * doy + 2) / 153;
+    let d = (doy - (153 * arith + 2) / 5 + 1) as u32;
+    let m = if arith < 10 { arith + 3 } else { arith - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
@@ -347,12 +349,12 @@ fn xml_format(code: &str) -> String {
     out
 }
 
-fn color_hex(wb: &Workbook, c: CellColor, auto: u32) -> String {
-    let v = wb.style_table().theme.rgb(c, auto);
+fn color_hex(wb: xlcalc_calc::host::BookRef<'_>, c: CellColor, auto: u32) -> String {
+    let v = wb.model.doc().style_table().theme.rgb(c, auto);
     format!("#{v:06X}")
 }
 
-fn font_attrs(wb: &Workbook, s: &Style) -> Vec<(String, String)> {
+fn font_attrs(wb: xlcalc_calc::host::BookRef<'_>, s: &Style) -> Vec<(String, String)> {
     let f = &s.font;
     let mut a = vec![at("ss:FontName", &*f.name)];
     let fam = match f.family {
@@ -492,7 +494,13 @@ struct Facets {
     protection: bool,
 }
 
-fn write_style_body(xml: &mut Xml, wb: &Workbook, s: &Style, f: Facets, with_empty: bool) {
+fn write_style_body(
+    xml: &mut Xml,
+    wb: xlcalc_calc::host::BookRef<'_>,
+    s: &Style,
+    f: Facets,
+    with_empty: bool,
+) {
     if f.align || with_empty {
         if f.align {
             xml.tag(3, "Alignment", &alignment_attrs(&s.alignment), "/>", "");
@@ -509,7 +517,7 @@ fn write_style_body(xml: &mut Xml, wb: &Workbook, s: &Style, f: Facets, with_emp
             ("Right", b.right),
             ("Top", b.top),
         ];
-        let mut list: Vec<(&str, xlcalc::style::Border)> = edges.to_vec();
+        let mut list: Vec<(&str, xlcalc_core::style::Border)> = edges.to_vec();
         if b.diagonal.line != BorderLine::None {
             if b.diagonal_down {
                 list.push(("DiagonalLeft", b.diagonal));
@@ -602,19 +610,19 @@ enum StyleDef {
 }
 
 struct Styles<'a> {
-    wb: &'a Workbook,
+    wb: xlcalc_calc::host::BookRef<'a>,
     base: &'a Style,
     table: Vec<&'a Style>,
     named: &'a [NamedStyle],
 }
 
 impl<'a> Styles<'a> {
-    fn new(wb: &'a Workbook) -> Styles<'a> {
+    fn new(wb: xlcalc_calc::host::BookRef<'a>) -> Styles<'a> {
         Styles {
             wb,
-            base: wb.base_style(),
-            table: wb.xf_table(),
-            named: &wb.style_table().named,
+            base: wb.model.base_style(),
+            table: wb.model.xf_table(),
+            named: &wb.model.doc().style_table().named,
         }
     }
 
@@ -638,7 +646,7 @@ impl<'a> Styles<'a> {
     }
 
     fn xf(&self, addr: CellAddr) -> Option<Xf> {
-        let own = self.wb.own_style(addr)?;
+        let own = self.wb.model.own_style(addr)?;
         let named = &*own.named;
         if !named.eq_ignore_ascii_case("Normal") {
             let (ns, nid) = self.builtin(named)?;
@@ -804,8 +812,12 @@ fn array_range(anchor: (u32, u32), block: Rect) -> String {
     }
 }
 
-fn merge_extent(wb: &Workbook, a: CellAddr, rect: Rect) -> Option<(Rect, Rect)> {
-    let m = wb.merge_at(a)?;
+fn merge_extent(
+    wb: xlcalc_calc::host::BookRef<'_>,
+    a: CellAddr,
+    rect: Rect,
+) -> Option<(Rect, Rect)> {
+    let m = wb.model.merge_at(a)?;
     let clipped = Rect::new(
         m.r0.max(rect.r0),
         m.c0.max(rect.c0),
@@ -816,14 +828,14 @@ fn merge_extent(wb: &Workbook, a: CellAddr, rect: Rect) -> Option<(Rect, Rect)> 
 }
 
 pub(crate) fn spreadsheet(
-    wb: &Workbook,
+    wb: xlcalc_calc::host::BookRef<'_>,
     spill_of: &dyn Fn(CellAddr) -> Option<(CellAddr, Rect)>,
     sheet: SheetId,
     rect: Rect,
 ) -> Option<String> {
-    let sheet_name = wb.sheet(sheet)?.name.clone();
+    let sheet_name = wb.model.sheet(sheet)?.name.clone();
     let styles = Styles::new(wb);
-    let blank_sheet = wb.used_range(sheet).is_none();
+    let blank_sheet = wb.model.used_range(sheet).is_none();
 
     struct Cell {
         col: u32,
@@ -871,7 +883,7 @@ pub(crate) fn spreadsheet(
             }
             let host = (src.row, src.col);
             let anchor_cell = spill_of(src);
-            let legacy = wb.current_array(src);
+            let legacy = wb.model.current_array(src);
             let is_formula = wb.formula_text(src).is_some();
             let spilled_child = anchor_cell.as_ref().is_some_and(|(an, _)| *an != src);
             if is_formula || spilled_child {
@@ -900,7 +912,7 @@ pub(crate) fn spreadsheet(
                     }
                 }
             }
-            let fmt = wb.number_format(src);
+            let fmt = wb.model.number_format(src);
             let data = match &v {
                 Value::Blank => None,
                 Value::Number(x) => {
@@ -942,7 +954,7 @@ pub(crate) fn spreadsheet(
     }
 
     for r in rect.r0..=rect.r1 {
-        if wb.row_hidden(sheet, r) || wb.row_custom_h8(sheet, r).is_some() {
+        if wb.model.row_hidden(sheet, r) || wb.model.row_custom_h8(sheet, r).is_some() {
             rows.entry(r).or_default();
         }
     }
@@ -1064,7 +1076,7 @@ pub(crate) fn spreadsheet(
                 ra.push(at("ss:Index", ri.to_string()));
             }
             let default_h = (row_h.parse::<f64>().unwrap_or(14.5) * 8.0).round() as u32;
-            match wb.row_custom_h8(sheet, *r) {
+            match wb.model.row_custom_h8(sheet, *r) {
                 Some(h8) => {
                     ra.push(at("ss:AutoFitHeight", "0"));
                     if h8 != default_h {
@@ -1072,13 +1084,13 @@ pub(crate) fn spreadsheet(
                     }
                 }
                 None => {
-                    let h8 = wb.row_auto_h8(sheet, *r);
+                    let h8 = wb.model.row_auto_h8(sheet, *r);
                     if h8 != default_h {
                         ra.push(at("ss:Height", xml_number(f64::from(h8) / 8.0)));
                     }
                 }
             }
-            if wb.row_hidden(sheet, *r) {
+            if wb.model.row_hidden(sheet, *r) {
                 ra.push(at("ss:Hidden", "1"));
             }
             prev_row = ri;
@@ -1135,13 +1147,14 @@ fn named_def(ns: &NamedStyle, id: u32) -> (Vec<(String, String)>, Style, Facets)
     )
 }
 
-fn write_columns(xml: &mut Xml, wb: &Workbook, sheet: SheetId, rect: Rect) {
+fn write_columns(xml: &mut Xml, wb: xlcalc_calc::host::BookRef<'_>, sheet: SheetId, rect: Rect) {
     let mut cols: Vec<(u32, u32, bool, bool)> = wb
+        .model
         .column_state(sheet)
         .into_iter()
-        .map(|(c, w, hidden)| (c, wb.col_px(sheet, c), w.user && !w.best, hidden))
+        .map(|(c, w, hidden)| (c, wb.model.col_px(sheet, c), w.user && !w.best, hidden))
         .filter(|(c, px, _, hidden)| {
-            *c >= rect.c0 && *c <= rect.c1 && (*hidden || *px != wb.standard_px())
+            *c >= rect.c0 && *c <= rect.c1 && (*hidden || *px != wb.model.standard_px())
         })
         .collect();
     cols.sort_unstable();
@@ -1197,11 +1210,20 @@ impl UsedName {
     }
 }
 
-fn visible_names(wb: &Workbook, sheet_name: &str, rect: Rect) -> Vec<UsedName> {
-    let (ar, ac) = wb.active_cell();
+fn visible_names(
+    wb: xlcalc_calc::host::BookRef<'_>,
+    sheet_name: &str,
+    rect: Rect,
+) -> Vec<UsedName> {
+    let (ar, ac) = wb.model.active_cell();
     let mut out: Vec<UsedName> = Vec::new();
 
-    for h in wb.names().hidden().filter(|h| h.starts_with("_xlpm.")) {
+    for h in wb
+        .model
+        .names()
+        .hidden()
+        .filter(|h| h.starts_with("_xlpm."))
+    {
         out.push(UsedName {
             name: h.to_string(),
             refers_to: "=#NAME?".into(),
@@ -1210,7 +1232,7 @@ fn visible_names(wb: &Workbook, sheet_name: &str, rect: Rect) -> Vec<UsedName> {
             pure_ref: false,
         });
     }
-    for d in wb.names().iter() {
+    for d in wb.model.names().iter() {
         if d.scope.is_some() {
             continue;
         }
@@ -1260,7 +1282,7 @@ enum Ty {
     Str,
 }
 
-fn sig_of(wb: &Workbook, a: CellAddr) -> Sig {
+fn sig_of(wb: xlcalc_calc::host::BookRef<'_>, a: CellAddr) -> Sig {
     let kind = match wb.value(a) {
         Value::Blank => return Sig::Blank,
 
@@ -1270,7 +1292,7 @@ fn sig_of(wb: &Workbook, a: CellAddr) -> Sig {
         Value::Number(_) => 3,
         _ => 0,
     };
-    Sig::Cell(kind, Box::new(wb.own_style(a).cloned()))
+    Sig::Cell(kind, Box::new(wb.model.own_style(a).cloned()))
 }
 
 fn header_rows(sigs: &[Sig]) -> usize {
@@ -1293,7 +1315,11 @@ fn header_rows(sigs: &[Sig]) -> usize {
     k
 }
 
-pub(crate) fn rowset(wb: &Workbook, sheet: SheetId, rect: Rect) -> Option<String> {
+pub(crate) fn rowset(
+    wb: xlcalc_calc::host::BookRef<'_>,
+    sheet: SheetId,
+    rect: Rect,
+) -> Option<String> {
     let ncols = rect.cols() as usize;
     let nrows = rect.rows() as usize;
     let addr = |r: usize, c: usize| CellAddr::new(sheet, rect.r0 + r as u32, rect.c0 + c as u32);
@@ -1379,7 +1405,7 @@ pub(crate) fn rowset(wb: &Workbook, sheet: SheetId, rect: Rect) -> Option<String
                 Value::Blank => continue,
                 Value::Bool(_) => Ty::Bool,
                 Value::Number(x) => {
-                    if is_date_code(wb.number_format(a)) {
+                    if is_date_code(wb.model.number_format(a)) {
                         Ty::Date
                     } else if x.fract() == 0.0 && x.abs() < 2_147_483_648.0 {
                         Ty::Int

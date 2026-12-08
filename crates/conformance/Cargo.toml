@@ -11,11 +11,18 @@ name = "conform"
 path = "src/main.rs"
 
 [features]
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
 covsig = []
 
 [dependencies]
+xlcalc-core.workspace = true
+xlcalc-calc.workspace = true
+xlcalc-model.workspace = true
+mimalloc = { workspace = true, optional = true }
 xlcalc.workspace = true
-serde.workspace = true
+xlcalc-commands.workspace = true
+xlcalc-pivot.workspace = true
 serde_json.workspace = true
 xlcalc-xlsx = { path = "../xlsx" }
 xlcalc-om = { path = "../om" }

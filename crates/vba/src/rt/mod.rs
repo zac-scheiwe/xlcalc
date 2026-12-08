@@ -24,13 +24,38 @@ use crate::types::VType;
 use crate::VbaError;
 use xlcalc_variant::{Locale, Variant};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct RtContext {
     pub compare_text: bool,
 
     pub locale: Locale,
 
     pub clock: fn() -> f64,
+
+    pub(crate) session: std::sync::Arc<Session>,
+}
+
+pub(crate) struct Session {
+    pub(crate) files: files::Files,
+
+    pub(crate) rnd: std::sync::atomic::AtomicU32,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("rnd", &self.rnd.load(std::sync::atomic::Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Session {
+    fn default() -> Session {
+        Session {
+            files: files::Files::default(),
+            rnd: std::sync::atomic::AtomicU32::new(0x0005_0000),
+        }
+    }
 }
 
 impl Default for RtContext {
@@ -39,6 +64,7 @@ impl Default for RtContext {
             compare_text: false,
             locale: Locale::EN_NZ,
             clock: dates::system_clock,
+            session: std::sync::Arc::default(),
         }
     }
 }

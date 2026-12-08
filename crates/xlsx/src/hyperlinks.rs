@@ -2,8 +2,10 @@ use crate::package::Rel;
 use crate::rawxml::escape_attr;
 use crate::xml::Node;
 use std::collections::{BTreeSet, HashMap};
-use xlcalc::hyperlink::Hyperlink;
-use xlcalc::{CellAddr, Rect, SheetId, Value, Workbook};
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_core::Value;
+use xlcalc_model::hyperlink::Hyperlink;
+use xlcalc_model::{workbook::Model, ModelBuilder};
 
 const REL_HYPERLINK: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
@@ -53,17 +55,17 @@ pub(crate) fn decode_target(target: Option<&str>, location: Option<&str>) -> (St
     (address, sub)
 }
 
-pub(crate) fn apply(wb: &mut Workbook, sheet: SheetId, defs: &[LinkDef]) {
+pub(crate) fn apply(b: &mut ModelBuilder, sheet: SheetId, defs: &[LinkDef]) {
     for d in defs {
         let (address, sub) = decode_target(d.target.as_deref(), d.location.as_deref());
         if address.is_empty() && sub.is_empty() {
             continue;
         }
-        let text = match wb.value(CellAddr::new(sheet, d.rect.r0, d.rect.c0)) {
+        let text = match b.model().value(CellAddr::new(sheet, d.rect.r0, d.rect.c0)) {
             Value::Text(t) if !t.is_empty() => Some(t.to_string()),
             _ => None,
         };
-        wb.hyperlink_add(
+        b.hyperlink(
             sheet,
             Hyperlink {
                 id: 0,
@@ -90,14 +92,15 @@ pub(crate) fn target_of(address: &str) -> String {
 }
 
 pub(crate) fn write(
-    wb: &Workbook,
+    md: &Model,
     sheet: SheetId,
     prefix: &str,
     rels: &mut Vec<Rel>,
     used: &mut BTreeSet<String>,
     fresh: fn(&mut BTreeSet<String>) -> String,
 ) -> Option<String> {
-    let links: Vec<_> = wb
+    let links: Vec<_> = md
+        .doc()
         .hyperlinks(sheet)
         .iter()
         .filter(|l| l.shape.is_none())
@@ -129,7 +132,7 @@ pub(crate) fn write(
             x.push_str(&format!(" tooltip=\"{}\"", escape_attr(t)));
         }
         let multi = l.rect.r0 != l.rect.r1 || l.rect.c0 != l.rect.c1;
-        let cell = match wb.value(CellAddr::new(sheet, l.rect.r0, l.rect.c0)) {
+        let cell = match md.value(CellAddr::new(sheet, l.rect.r0, l.rect.c0)) {
             Value::Text(t) => Some(t.to_string()),
             _ => None,
         };

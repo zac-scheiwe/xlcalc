@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use xlcalc::{CellAddr, SheetId, SheetKind, Value, Workbook};
+use xlcalc::Workbook;
+use xlcalc_core::address::{CellAddr, SheetId};
+use xlcalc_core::Value;
+use xlcalc_model::workbook::SheetKind;
 use xlcalc_xll::XllHost;
 
 fn testxll() -> Option<String> {
@@ -18,7 +21,7 @@ fn cell(sheet: SheetId, row: u32, col: u32) -> CellAddr {
 fn book(host: &XllHost) -> (Workbook, SheetId) {
     let mut wb = Workbook::new();
     wb.set_function_host(Some(Arc::new(host.clone())));
-    let s1 = wb.active_sheet();
+    let s1 = wb.model().active_sheet();
     let s2 = wb.add_sheet("Sheet2").expect("Sheet2");
     for (name, kind) in [
         ("MacroS", SheetKind::Macro),
@@ -75,7 +78,7 @@ fn callbacks_follow_excel() {
         seen += 1;
         book.set_formula(at, formula)
             .unwrap_or_else(|e| panic!("{formula}: {e:?}"));
-        let got = book.display_text(at);
+        let got = book.book().display_text(at);
         if got != want {
             bad.push(format!("{formula}: got [{got}], Excel [{want}]"));
         }
@@ -117,22 +120,22 @@ fn single_value_of_an_array_follows_excel() {
         };
         seen += 1;
         let formula = format!("=XlcCoerce({op},1)");
-        let rect = xlcalc::Rect::new(2, 2, 5, 4);
+        let rect = xlcalc_core::address::Rect::new(2, 2, 5, 4);
         if words[0] == "array" {
             wb.set_array_formula(s1, rect, &formula).expect("CSE");
             let first = want.split("] [").next().expect("a value");
             for at in [cell(s1, 2, 2), cell(s1, 3, 3), cell(s1, 5, 4)] {
-                assert_eq!(wb.display_text(at), first, "{what}");
+                assert_eq!(wb.book().display_text(at), first, "{what}");
             }
         } else if words.get(1) == Some(&"legacy") {
             wb.set_legacy_input(addr, &formula).expect("legacy entry");
-            assert_eq!(wb.display_text(addr), want, "{what}");
+            assert_eq!(wb.book().display_text(addr), want, "{what}");
         } else {
             wb.set_formula(addr, &formula).expect("entry");
-            assert_eq!(wb.display_text(addr), want, "{what}");
+            assert_eq!(wb.book().display_text(addr), want, "{what}");
         }
         wb.clear_range(s1, rect).expect("clear");
-        wb.clear_range(s1, xlcalc::Rect::cell(addr.row, addr.col))
+        wb.clear_range(s1, xlcalc_core::address::Rect::cell(addr.row, addr.col))
             .expect("clear");
     }
     assert!(seen > 50, "the golden is read: {seen} lines");

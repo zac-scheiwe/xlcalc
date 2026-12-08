@@ -9,3 +9,6 @@ publish = false
 [lib]
 name = "xlc_testxll"
 crate-type = ["cdylib"]
+
+[package.metadata.xlcalc]
+role = "abi"

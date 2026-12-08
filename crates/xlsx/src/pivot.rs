@@ -1,11 +1,14 @@
 use crate::rawxml::{escape_attr, escape_text};
 use crate::write::number_text;
 use crate::xml::Node;
-use xlcalc::pivot::{
-    display_order, map_idents, render, Ax, AxItem, DataField, DateUnit, Form, Func, Group, Orient,
-    PivotCache, PivotTable, PtField, Sort,
+use xlcalc_core::address::{Rect, SheetId};
+use xlcalc_core::Value;
+use xlcalc_model::workbook::pivot_data::{
+    Ax, AxItem, DataField, DateUnit, Form, Func, Group, Orient, PivotCache, PivotLayout,
+    PivotTable, PtField, Sort,
 };
-use xlcalc::{Rect, SheetId, Value, Workbook};
+use xlcalc_model::workbook::pivot_query::{display_order, map_idents};
+use xlcalc_model::workbook::Model;
 
 pub(crate) struct PivotDef {
     pub sheet: usize,
@@ -90,18 +93,18 @@ fn rect_of(s: &str) -> Option<Rect> {
     crate::parse_rect(s)
 }
 
-fn named_source(wb: &Workbook, name: &str) -> Option<(String, Rect)> {
-    if let Some(t) = wb.table_by_name(name) {
-        return Some((wb.sheet(t.sheet)?.name.to_string(), t.rect));
+fn named_source(md: &Model, name: &str) -> Option<(String, Rect)> {
+    if let Some(t) = md.table_by_name(name) {
+        return Some((md.sheet(t.sheet)?.name.to_string(), t.rect));
     }
-    let def = wb.names().get(&name.to_uppercase(), None)?;
+    let def = md.names().get(&name.to_uppercase(), None)?;
     let text = def.refers_to.trim_start_matches('=').replace('$', "");
     let (sheet, r) = text.rsplit_once('!')?;
     Some((sheet.trim_matches('\'').replace("''", "'"), rect_of(r)?))
 }
 
 pub(crate) fn adopt(
-    wb: &mut Workbook,
+    md: &mut Model,
     ids: &[SheetId],
     defs: &[PivotDef],
     styles: &crate::styles::Styles,
@@ -126,7 +129,7 @@ pub(crate) fn adopt(
                     ));
                     continue;
                 };
-                let named = ws.attr("name").and_then(|n| named_source(wb, n));
+                let named = ws.attr("name").and_then(|n| named_source(md, n));
                 let (Some(r), Some(sn)) = (
                     named
                         .as_ref()
@@ -142,7 +145,7 @@ pub(crate) fn adopt(
                     ));
                     continue;
                 };
-                let Some(src_sheet) = wb
+                let Some(src_sheet) = md
                     .sheets()
                     .find(|s| s.name.eq_ignore_ascii_case(sn))
                     .map(|s| s.id)
@@ -151,7 +154,7 @@ pub(crate) fn adopt(
                     continue;
                 };
                 let source = format!("{sn}!R{}C{}:R{}C{}", r.r0 + 1, r.c0 + 1, r.r1 + 1, r.c1 + 1);
-                let Some(mut cache) = PivotCache::read(wb, &source, src_sheet, r) else {
+                let Some(mut cache) = PivotCache::read(md, &source, src_sheet, r) else {
                     warnings.push(format!("pivot table {name}: source range unreadable"));
                     continue;
                 };
@@ -162,8 +165,8 @@ pub(crate) fn adopt(
                         }
                     }
                 }
-                wb.pivots_mut().caches.push(cache);
-                let i = wb.pivots().caches.len() - 1;
+                md.doc_mut().pivots.caches.push(cache);
+                let i = md.doc().pivots.caches.len() - 1;
                 caches.push((d.cache_part.clone(), i));
                 i
             }
@@ -191,7 +194,7 @@ pub(crate) fn adopt(
         for (e, &i) in order.iter().enumerate() {
             fmap[i] = e;
         }
-        let nfields = wb.pivots().caches[ci].fields.len();
+        let nfields = md.doc().pivots.caches[ci].fields.len();
         if order.iter().filter(|&&i| kind(cfs[i]) < 2).count() != nfields {
             warnings.push(format!(
                 "pivot table {name}: cache fields do not match the source"
@@ -207,7 +210,7 @@ pub(crate) fn adopt(
         else {
             continue;
         };
-        let mut t = PivotTable::new(name, ci, nfields, sheet, loc.r0, loc.c0);
+        let mut t = PivotTable::create(name, ci, nfields);
         let shared: Vec<Vec<Value>> = order
             .iter()
             .map(|&i| {
@@ -319,7 +322,7 @@ pub(crate) fn adopt(
             .unwrap_or_default();
         let pf: Vec<&Node> = order.iter().filter_map(|&i| pf.get(i).copied()).collect();
 
-        let mut order_cache = wb.pivots().caches[ci].clone();
+        let mut order_cache = md.doc().pivots.caches[ci].clone();
         for (f, node) in pf.iter().enumerate().take(nfields) {
             if matches!(t.fields[f].group, Some(Group::Num { .. })) {
                 continue;
@@ -336,7 +339,7 @@ pub(crate) fn adopt(
                     };
                     if let Some(v) = shared.get(f).and_then(|s| s.get(x)) {
                         xs.push(x);
-                        items.push(xlcalc::pivot::Item {
+                        items.push(xlcalc_model::workbook::pivot_data::Item {
                             value: v.clone(),
                             label: String::new(),
                             date: false,
@@ -359,11 +362,11 @@ pub(crate) fn adopt(
             }
             order_cache.fields[f].items = items;
         }
-        let cache = &mut wb.pivots_mut().caches[ci];
+        let cache = &mut md.doc_mut().pivots.caches[ci];
         let mut fresh = cache.clone();
         fresh.keep_item_order(&order_cache, &[]);
         *cache = fresh;
-        let cache = wb.pivots().caches[ci].clone();
+        let cache = md.doc().pivots.caches[ci].clone();
 
         if let Some(cis) = d.cache.child("calculatedItems") {
             for ci_ in cis.children("calculatedItem") {
@@ -412,12 +415,9 @@ pub(crate) fn adopt(
                     .position(|i| &i.label == lab)
             } else {
                 let v = shared.get(f)?.get(x)?;
-                gcache
-                    .fields
-                    .get(f)?
-                    .items
-                    .iter()
-                    .position(|i| xlcalc::pivot::item_cmp(&i.value, v).is_eq())
+                gcache.fields.get(f)?.items.iter().position(|i| {
+                    xlcalc_model::workbook::pivot_query::item_cmp(&i.value, v).is_eq()
+                })
             }
         };
         for (f, node) in pf.iter().enumerate().take(ntot) {
@@ -560,7 +560,7 @@ pub(crate) fn adopt(
                             name.and_then(|n| SHOW.iter().find(|s| s.1 == n))
                                 .map_or(-4143, |s| s.0)
                         };
-                        xlcalc::pivot::ShowAs {
+                        xlcalc_model::workbook::pivot_data::ShowAs {
                             kind,
                             base_field: (kind != -4143).then_some(base_field).flatten(),
                             base_item: (kind != -4143)
@@ -568,8 +568,12 @@ pub(crate) fn adopt(
                                 .flatten()
                                 .zip(base_field)
                                 .and_then(|(p, bf)| match p {
-                                    1_048_828 => Some(xlcalc::pivot::BASE_PREVIOUS),
-                                    1_048_829 => Some(xlcalc::pivot::BASE_NEXT),
+                                    1_048_828 => {
+                                        Some(xlcalc_model::workbook::pivot_data::BASE_PREVIOUS)
+                                    }
+                                    1_048_829 => {
+                                        Some(xlcalc_model::workbook::pivot_data::BASE_NEXT)
+                                    }
                                     _ => display_order(&t, &gcache, bf).get(p).copied(),
                                 }),
                         }
@@ -603,9 +607,7 @@ pub(crate) fn adopt(
                 flag("showLastColumn", false),
             ];
         }
-        wb.pivots_mut().tables.push(t);
-        let ti = wb.pivots().tables.len() - 1;
-        wb.pivot_place(ti);
+        md.pivot_add(t, PivotLayout::at(sheet, loc.r0, loc.c0));
     }
 }
 
@@ -621,7 +623,7 @@ fn value_xml(v: &Value) -> String {
 }
 
 fn cache_parts(
-    wb: &Workbook,
+    md: &Model,
     c: &PivotCache,
     on_axis: &[bool],
     dates: &[bool],
@@ -745,8 +747,9 @@ fn cache_parts(
                 14
             } else {
                 crate::styles::builtin_id(
-                    wb.locale(),
-                    wb.number_format(xlcalc::CellAddr::new(
+                    &md.cellfmt.slots,
+                    md.locale(),
+                    md.number_format(xlcalc_core::address::CellAddr::new(
                         c.sheet,
                         c.rect.r0 + 1,
                         c.rect.c0 + f as u32,
@@ -840,21 +843,23 @@ fn item_formula_out(field: &str, formula: &str) -> String {
     map_idents(formula, |n| Some(item_ref(field, n))).unwrap_or_else(|| formula.to_string())
 }
 
-pub(crate) fn calc_owner(wb: &Workbook, ci: usize, f: usize) -> Option<&PivotTable> {
-    wb.pivots()
+pub(crate) fn calc_owner(md: &Model, ci: usize, f: usize) -> Option<&PivotTable> {
+    md.doc()
+        .pivots
         .tables
         .iter()
         .find(|t| t.cache == ci && t.fields.get(f).is_some_and(|p| !p.calc_items.is_empty()))
 }
 
-pub(crate) fn group_table(wb: &Workbook, ci: usize) -> Option<&PivotTable> {
-    wb.pivots()
+pub(crate) fn group_table(md: &Model, ci: usize) -> Option<&PivotTable> {
+    md.doc()
+        .pivots
         .tables
         .iter()
         .find(|t| t.cache == ci && t.fields.iter().any(|f| f.group.is_some()))
 }
 
-fn group_items_xml(items: &[xlcalc::pivot::Item]) -> String {
+fn group_items_xml(items: &[xlcalc_model::workbook::pivot_data::Item]) -> String {
     format!(
         "<groupItems count=\"{}\">{}</groupItems>",
         items.len(),
@@ -963,8 +968,8 @@ fn manual_group_field(
     )
 }
 
-pub(crate) fn cache_xml(wb: &Workbook, ci: usize, records_rid: &str) -> (String, String) {
-    let pv = wb.pivots();
+pub(crate) fn cache_xml(md: &Model, ci: usize, records_rid: &str) -> (String, String) {
+    let pv = &md.doc().pivots;
     let c = &pv.caches[ci];
     let mut on_axis = vec![false; c.fields.len()];
     for t in pv.tables.iter().filter(|t| t.cache == ci) {
@@ -975,7 +980,7 @@ pub(crate) fn cache_xml(wb: &Workbook, ci: usize, records_rid: &str) -> (String,
         }
     }
 
-    for sc in wb.slicer_caches().iter().filter(|s| s.pivot) {
+    for sc in md.doc().slicer_caches().iter().filter(|s| s.pivot) {
         let on = pv
             .tables
             .iter()
@@ -989,7 +994,7 @@ pub(crate) fn cache_xml(wb: &Workbook, ci: usize, records_rid: &str) -> (String,
             on_axis[f] = true;
         }
     }
-    let sliced = wb.slicer_caches().iter().any(|s| {
+    let sliced = md.doc().slicer_caches().iter().any(|s| {
         s.pivot
             && pv
                 .tables
@@ -1009,7 +1014,7 @@ pub(crate) fn cache_xml(wb: &Workbook, ci: usize, records_rid: &str) -> (String,
         .fields
         .iter()
         .map(|f| {
-            wb.slicer_caches().iter().any(|s| {
+            md.doc().slicer_caches().iter().any(|s| {
                 s.timeline.is_some()
                     && s.field.eq_ignore_ascii_case(&f.name)
                     && pv
@@ -1027,7 +1032,7 @@ pub(crate) fn cache_xml(wb: &Workbook, ci: usize, records_rid: &str) -> (String,
     let mut derived = String::new();
     let mut calc_xml = String::new();
     for f in 0..n_src {
-        if let Some(t) = calc_owner(wb, ci, f) {
+        if let Some(t) = calc_owner(md, ci, f) {
             on_axis[f] = true;
             let fname = &c.fields[f].name;
             for (j, ci_) in t.fields[f].calc_items.iter().enumerate() {
@@ -1041,7 +1046,7 @@ pub(crate) fn cache_xml(wb: &Workbook, ci: usize, records_rid: &str) -> (String,
         }
     }
     let mut derived_n = 0;
-    if let Some(t) = group_table(wb, ci) {
+    if let Some(t) = group_table(md, ci) {
         let gc = c.grouped(t);
         let mut par: Vec<Option<usize>> = vec![None; n_src];
         for (f, pf) in t.fields.iter().enumerate() {
@@ -1077,7 +1082,7 @@ pub(crate) fn cache_xml(wb: &Workbook, ci: usize, records_rid: &str) -> (String,
             }
         }
     }
-    let (mut fields, recs) = cache_parts(wb, c, &on_axis, &dates, &calc, &groups);
+    let (mut fields, recs) = cache_parts(md, c, &on_axis, &dates, &calc, &groups);
     fields.push_str(&derived);
     let calc_xml = if calc_xml.is_empty() {
         String::new()
@@ -1088,7 +1093,7 @@ pub(crate) fn cache_xml(wb: &Workbook, ci: usize, records_rid: &str) -> (String,
         )
     };
     let (sheet_name, rect) = (
-        wb.sheet(c.sheet)
+        md.sheet(c.sheet)
             .map(|s| s.name.clone())
             .unwrap_or_default(),
         c.rect,
@@ -1110,22 +1115,25 @@ pub(crate) fn cache_xml(wb: &Workbook, ci: usize, records_rid: &str) -> (String,
 }
 
 pub(crate) fn table_xml(
-    wb: &Workbook,
+    md: &Model,
     ti: usize,
     cache_id: u32,
     styles: &mut crate::styles::StyleWriter,
 ) -> String {
-    let pv = wb.pivots();
+    let pv = &md.doc().pivots;
     let t = &pv.tables[ti];
-    let r = render(t, &pv.caches[t.cache]);
+    let lay = &md.pivot_layouts[ti];
+
+    let default_layout = xlcalc_model::workbook::pivot_data::Rendered::default();
+    let r = lay.layout.as_ref().unwrap_or(&default_layout);
     let grouped = pv.caches[t.cache].grouped(t);
     let c = &grouped;
     let n_src = pv.caches[t.cache].fields.len();
-    let extra = group_table(wb, t.cache).map_or(0, |g| g.fields.len().saturating_sub(n_src));
+    let extra = group_table(md, t.cache).map_or(0, |g| g.fields.len().saturating_sub(n_src));
     let t1 = t
         .ranges
         .table1
-        .unwrap_or(Rect::new(t.row0, t.col0, t.row0, t.col0));
+        .unwrap_or(Rect::new(lay.row0, lay.col0, lay.row0, lay.col0));
     let (outline, compact) = match t.form {
         Form::Compact => (" outline=\"1\" outlineData=\"1\"", ""),
         Form::Outline => (
@@ -1170,7 +1178,7 @@ pub(crate) fn table_xml(
             n_src + extra
         }
     ));
-    let group_srcs: Vec<usize> = group_table(wb, t.cache).map_or_else(Vec::new, |g| {
+    let group_srcs: Vec<usize> = group_table(md, t.cache).map_or_else(Vec::new, |g| {
         g.fields
             .iter()
             .enumerate()
@@ -1225,7 +1233,7 @@ pub(crate) fn table_xml(
             extra.push_str(" multipleItemSelectionAllowed=\"1\"");
         }
         let grouped_src = group_srcs.contains(&f);
-        let owns_calc = calc_owner(wb, t.cache, f).is_some_and(|o| std::ptr::eq(o, t));
+        let owns_calc = calc_owner(md, t.cache, f).is_some_and(|o| std::ptr::eq(o, t));
         if on_axis || grouped_src || owns_calc {
             let mut order = display_order(t, c, f);
             if !owns_calc {
@@ -1325,8 +1333,8 @@ pub(crate) fn table_xml(
                 .show
                 .base_item
                 .and_then(|p| match p {
-                    xlcalc::pivot::BASE_PREVIOUS => Some(1_048_828),
-                    xlcalc::pivot::BASE_NEXT => Some(1_048_829),
+                    xlcalc_model::workbook::pivot_data::BASE_PREVIOUS => Some(1_048_828),
+                    xlcalc_model::workbook::pivot_data::BASE_NEXT => Some(1_048_829),
                     _ => display_order(t, c, bf).iter().position(|&o| o == p),
                 })
                 .unwrap_or(0);
@@ -1362,7 +1370,7 @@ pub(crate) fn table_xml(
 
 fn value_label(v: &Value) -> String {
     match v {
-        Value::Number(n) => xlcalc::pivot::number_label(*n),
+        Value::Number(n) => xlcalc_model::workbook::pivot_query::number_label(*n),
         Value::Text(t) => t.to_string(),
         Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
         _ => String::new(),
@@ -1423,7 +1431,7 @@ fn item_formula_in(formula: &str) -> String {
     out
 }
 
-fn option_attrs(o: &xlcalc::pivot::Opts) -> String {
+fn option_attrs(o: &xlcalc_model::workbook::pivot_data::Opts) -> String {
     let mut s = String::new();
     if o.display_error {
         s.push_str(" showError=\"1\"");

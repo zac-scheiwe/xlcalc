@@ -178,7 +178,7 @@ const SHEET_ORDER: &[&str] = &[
 
 fn parse_cell(s: &str) -> Option<(u32, u32)> {
     let letters = s.chars().take_while(|c| c.is_ascii_alphabetic()).count();
-    let col = xlcalc::letters_to_col(&s[..letters])?;
+    let col = xlcalc_core::address::letters_to_col(&s[..letters])?;
     let row: u32 = s[letters..].parse().ok()?;
     (col < 16384 && (1..=1_048_576).contains(&row)).then_some((row - 1, col))
 }

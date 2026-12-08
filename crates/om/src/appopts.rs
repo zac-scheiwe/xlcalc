@@ -385,6 +385,7 @@ impl Application<'_> {
                 let pal = book
                     .and_then(|b| self.book(b).ok())?
                     .wb
+                    .doc()
                     .style_table()
                     .theme
                     .palette;
@@ -404,7 +405,7 @@ impl Application<'_> {
     pub(crate) fn sheet_stored_option(
         &mut self,
         book: BookId,
-        sheet: xlcalc::SheetId,
+        sheet: xlcalc_core::address::SheetId,
         m: &'static Member,
         a: &Args,
     ) -> Option<Result<Variant, OmError>> {
@@ -446,8 +447,9 @@ impl Application<'_> {
 
         let shown = m.name == "DisplayPageBreaks"
             && self.book(book).ok().is_some_and(|b| {
-                b.wb.sheet_state(sheet)
-                    .is_some_and(|st| st == xlcalc::SheetState::Visible)
+                b.wb.model()
+                    .sheet_state(sheet)
+                    .is_some_and(|st| st == xlcalc_model::workbook::SheetState::Visible)
             });
         let key = if shown {
             format!("ws{}:{}", book.0, m.name)
@@ -489,10 +491,11 @@ impl Application<'_> {
                     Bstr(text)
                 } else {
                     let wb = &self.book(book).ok()?.wb;
-                    match crate::addr::parse_range_text(wb, sheet, &text) {
+                    match crate::addr::parse_range_text(wb.read(), sheet, &text) {
                         Some((s, rect)) if s == sheet => Bstr(crate::addr::range_text(
                             rect,
                             &crate::addr::AddressStyle {
+                                grid: self.grid,
                                 row_abs: true,
                                 col_abs: true,
                                 r1c1: false,

@@ -1,28 +1,77 @@
 [workspace]
 resolver = "2"
-members = ["crates/stack", "crates/vbaproject", "crates/vba", "crates/engine", "crates/cli", "crates/conformance", "crates/xlsx", "crates/om", "crates/variant", "crates/com", "crates/winbridge", "crates/xll", "crates/testxll", "crates/xlcall32"]
+members = ["crates/stack", "crates/legacy-tables", "crates/core", "crates/numfmt", "crates/parser", "crates/formula", "crates/model", "crates/fnlib", "crates/calc", "crates/vbaproject", "crates/vba", "crates/engine", "crates/it", "crates/commands", "crates/pivot", "crates/cli", "crates/conformance", "crates/xlsx", "crates/om", "crates/variant", "crates/com", "crates/winbridge", "crates/xll", "crates/testxll", "crates/xlcall32"]
 
 [workspace.package]
-version = "0.6.2"
+version = "0.7.0"
 edition = "2021"
 license = "0BSD"
 repository = "https://github.com/zac-scheiwe/xlcalc"
 
 [workspace.dependencies]
-xlcalc = { path = "crates/engine", version = "0.6.2" }
-xlcalc-stack = { path = "crates/stack", version = "0.6.2" }
+xlcalc = { path = "crates/engine", version = "0.7.0" }
+xlcalc-commands = { path = "crates/commands", version = "0.7.0" }
+xlcalc-pivot = { path = "crates/pivot", version = "0.7.0" }
+xlcalc-stack = { path = "crates/stack", version = "0.7.0" }
+xlcalc-core = { path = "crates/core", version = "0.7.0" }
+xlcalc-numfmt = { path = "crates/numfmt", version = "0.7.0" }
+xlcalc-parser = { path = "crates/parser", version = "0.7.0" }
+xlcalc-formula = { path = "crates/formula", version = "0.7.0" }
+xlcalc-model = { path = "crates/model", version = "0.7.0" }
+xlcalc-fnlib = { path = "crates/fnlib", version = "0.7.0" }
+xlcalc-calc = { path = "crates/calc", version = "0.7.0" }
+xlcalc-legacy-tables = { path = "crates/legacy-tables", version = "0.7.0" }
 rustc-hash = "2.0"
 smallvec = { version = "1.13", features = ["union"] }
 rstar = "0.12"
-serde = { version = "1.0", features = ["derive"] }
+mimalloc = { version = "0.1", default-features = false }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 [profile.release]
 debug = 1
 
+[profile.fast]
+inherits = "release"
+debug = 0
+incremental = true
+codegen-units = 64
+
 [profile.dev.package."*"]
 opt-level = 2
+
+[profile.dev.package.xlcalc-legacy-tables]
+opt-level = 1
+
+[profile.dev.package.xlcalc-core]
+opt-level = 1
+
+[profile.dev.package.xlcalc-numfmt]
+opt-level = 1
+
+[profile.dev.package.xlcalc-parser]
+opt-level = 1
+
+[profile.dev.package.xlcalc-formula]
+opt-level = 1
+
+[profile.dev.package.xlcalc-model]
+opt-level = 1
+
+[profile.dev.package.xlcalc-fnlib]
+opt-level = 1
+
+[profile.dev.package.xlcalc-calc]
+opt-level = 1
+
+[profile.dev.package.xlcalc-commands]
+opt-level = 1
+
+[profile.dev.package.xlcalc-pivot]
+opt-level = 1
+
+[profile.dev.package.xlcalc]
+opt-level = 1
 
 [profile.dev]
 debug = "line-tables-only"

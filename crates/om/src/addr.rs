@@ -1,51 +1,54 @@
-use xlcalc::{col_to_letters, parse_range_ref, Rect, SheetId, Workbook};
+use xlcalc_calc::parse_range_ref_in;
+use xlcalc_core::address::{col_to_letters, Rect, SheetId};
 
 pub(crate) const XLSX_ROWS: u32 = 1_048_576;
 const XLSX_COLS: u32 = 16_384;
 const XLS_ROWS: u32 = 65_536;
 const XLS_COLS: u32 = 256;
 
-thread_local! {
-
-    static COMPAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Grid {
+    compat: bool,
 }
 
-pub(crate) fn set_compat(on: bool) {
-    COMPAT.with(|c| c.set(on));
-}
-
-pub(crate) fn max_rows() -> u32 {
-    if COMPAT.with(|c| c.get()) {
-        XLS_ROWS
-    } else {
-        XLSX_ROWS
+impl Grid {
+    pub(crate) fn new(compat: bool) -> Grid {
+        Grid { compat }
     }
-}
 
-pub(crate) fn max_cols() -> u32 {
-    if COMPAT.with(|c| c.get()) {
-        XLS_COLS
-    } else {
-        XLSX_COLS
+    pub(crate) fn rows(self) -> u32 {
+        if self.compat {
+            XLS_ROWS
+        } else {
+            XLSX_ROWS
+        }
     }
-}
 
-pub(crate) fn fit_grid(rect: Rect) -> Option<Rect> {
-    if !COMPAT.with(|c| c.get()) {
-        return Some(rect);
+    pub(crate) fn cols(self) -> u32 {
+        if self.compat {
+            XLS_COLS
+        } else {
+            XLSX_COLS
+        }
     }
-    let r1 = if rect.r1 == XLSX_ROWS - 1 {
-        XLS_ROWS - 1
-    } else {
-        rect.r1
-    };
-    let c1 = if rect.c1 == XLSX_COLS - 1 {
-        XLS_COLS - 1
-    } else {
-        rect.c1
-    };
-    (r1 < XLS_ROWS && c1 < XLS_COLS && rect.r0 <= r1 && rect.c0 <= c1)
-        .then(|| Rect::new(rect.r0, rect.c0, r1, c1))
+
+    pub(crate) fn fit(self, rect: Rect) -> Option<Rect> {
+        if !self.compat {
+            return Some(rect);
+        }
+        let r1 = if rect.r1 == XLSX_ROWS - 1 {
+            XLS_ROWS - 1
+        } else {
+            rect.r1
+        };
+        let c1 = if rect.c1 == XLSX_COLS - 1 {
+            XLS_COLS - 1
+        } else {
+            rect.c1
+        };
+        (r1 < XLS_ROWS && c1 < XLS_COLS && rect.r0 <= r1 && rect.c0 <= c1)
+            .then(|| Rect::new(rect.r0, rect.c0, r1, c1))
+    }
 }
 
 pub(crate) struct AddressStyle {
@@ -54,6 +57,8 @@ pub(crate) struct AddressStyle {
     pub r1c1: bool,
 
     pub relative_to: (u32, u32),
+
+    pub grid: Grid,
 }
 
 pub(crate) fn quote_sheet(name: &str) -> String {
@@ -69,10 +74,7 @@ pub(crate) fn quote_sheet(name: &str) -> String {
 }
 
 pub(crate) fn external_prefix(book: &str, sheet: &str) -> String {
-    format!(
-        "{}!",
-        xlcalc::testing::sheet_name_text(&format!("[{book}]{sheet}"))
-    )
+    format!("{}!", xlcalc::sheet_name_text(&format!("[{book}]{sheet}")))
 }
 
 fn a1_axis(n: u32, abs: bool, col: bool) -> String {
@@ -96,8 +98,8 @@ fn r1c1_axis(n: u32, abs: bool, letter: char, host: u32) -> String {
 
 pub(crate) fn range_text(rect: Rect, st: &AddressStyle) -> String {
     let (hr, hc) = st.relative_to;
-    let all_cols = rect.c0 == 0 && rect.c1 == max_cols() - 1;
-    let all_rows = rect.r0 == 0 && rect.r1 == max_rows() - 1;
+    let all_cols = rect.c0 == 0 && rect.c1 == st.grid.cols() - 1;
+    let all_rows = rect.r0 == 0 && rect.r1 == st.grid.rows() - 1;
     let cell = |r: u32, c: u32| {
         if st.r1c1 {
             format!(
@@ -144,7 +146,7 @@ pub(crate) fn range_text(rect: Rect, st: &AddressStyle) -> String {
 }
 
 pub(crate) fn parse_range_text(
-    wb: &Workbook,
+    wb: xlcalc_calc::host::BookRef<'_>,
     default_sheet: SheetId,
     text: &str,
 ) -> Option<(SheetId, Rect)> {
@@ -156,30 +158,31 @@ pub(crate) fn parse_range_text(
             return None;
         }
     }
-    if let Some(found) = parse_range_ref(wb, text, default_sheet) {
+    if let Some(found) = parse_range_ref_in(wb.model, text, default_sheet) {
         return Some(found);
     }
     let (sheet, body) = match text.rfind('!') {
         Some(i) => {
             let name = text[..i].trim_matches('\'').replace("''", "'");
-            (wb.sheet_by_name(&name)?.id, &text[i + 1..])
+            (wb.model.sheet_by_name(&name)?.id, &text[i + 1..])
         }
         None => (default_sheet, text),
     };
 
-    if let Some(found) = wb.table_text_area(body, xlcalc::CellAddr::new(sheet, 0, 0)) {
+    if let Some(found) = wb.table_text_area(body, xlcalc_core::address::CellAddr::new(sheet, 0, 0))
+    {
         return found.ok().map(|a| (a.sheet, a.rect));
     }
     if body.matches(':').count() >= 2 {
         let mut all: Option<Rect> = None;
         for part in body.split(':') {
-            let (_, r) = parse_range_ref(wb, part, sheet)?;
+            let (_, r) = parse_range_ref_in(wb.model, part, sheet)?;
             all = Some(all.map_or(r, |a| a.union_bounds(&r)));
         }
         return all.map(|r| (sheet, r));
     }
     if !body.contains(':') && !body.is_empty() {
-        let def = wb.names().lookup(&body.to_uppercase(), sheet)?;
+        let def = wb.model.names().lookup(&body.to_uppercase(), sheet)?;
         let target = def.refers_to.strip_prefix('=').unwrap_or(&def.refers_to);
         if target.eq_ignore_ascii_case(body) {
             return None;
@@ -209,7 +212,7 @@ fn split_top(text: &str, separator: char) -> Vec<&str> {
 }
 
 pub(crate) fn parse_areas_text(
-    wb: &Workbook,
+    wb: xlcalc_calc::host::BookRef<'_>,
     default_sheet: SheetId,
     text: &str,
 ) -> Option<(SheetId, Vec<Rect>)> {
@@ -255,7 +258,7 @@ pub(crate) fn sz_to_ref(text: &str, append: bool) -> Option<Rect> {
     {
         return None;
     }
-    let r = xlcalc::parse_a1_rect(both)?;
+    let r = xlcalc_core::address::parse_a1_rect(both)?;
     Some(Rect::new(
         r.r0.min(r.r1),
         r.c0.min(r.c1),

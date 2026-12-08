@@ -1,0 +1,7 @@
+[package]
+name = "xlcalc-legacy-tables"
+description = "Generated Excel function and argument-mask tables for the xlcalc engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true

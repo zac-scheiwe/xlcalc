@@ -1,5 +1,4 @@
 use crate::chartfont_tbl as tbl;
-use std::cell::Cell;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Family {
@@ -58,24 +57,40 @@ impl Fonts {
     };
 }
 
-thread_local! {
-    static FONTS: Cell<Fonts> = const { Cell::new(Fonts::DEFAULT) };
-}
+pub(crate) type FontCell = std::sync::Arc<FontSlot>;
 
-pub(crate) struct FontScope(Fonts);
+pub(crate) struct FontSlot(std::sync::Mutex<Fonts>);
 
-impl Drop for FontScope {
-    fn drop(&mut self) {
-        FONTS.with(|f| f.set(self.0));
+impl Default for FontSlot {
+    fn default() -> FontSlot {
+        FontSlot(std::sync::Mutex::new(Fonts::DEFAULT))
     }
 }
 
-pub(crate) fn font_scope(f: Fonts) -> FontScope {
-    FontScope(FONTS.with(|c| c.replace(f)))
+impl FontSlot {
+    pub(crate) fn get(&self) -> Fonts {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn replace(&self, f: Fonts) -> Fonts {
+        std::mem::replace(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()), f)
+    }
+
+    fn set(&self, f: Fonts) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = f;
+    }
 }
 
-pub(crate) fn fonts() -> Fonts {
-    FONTS.with(Cell::get)
+pub(crate) struct FontScope(FontCell, Fonts);
+
+impl Drop for FontScope {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+
+pub(crate) fn font_scope(cell: &FontCell, f: Fonts) -> FontScope {
+    FontScope(cell.clone(), cell.replace(f))
 }
 
 fn rnd(x: f64) -> i64 {

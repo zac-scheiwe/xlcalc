@@ -1,11 +1,11 @@
-use xlcalc::drawing::{BagVal, Chart, Part};
+use xlcalc_model::drawing::{BagVal, Chart, Part};
 use xlcalc_variant::Variant;
 
 use crate::app::Application;
 use crate::chart_layout::{
-    auto_layout, cat_overhang, cat_text_h, half_tick, inner_target_layout, inside_out_room,
-    label_extent, legend_wrap_room, outer_axis_layout, reserves, table_head_at, table_head_pad,
-    table_label_lines, value_box, Layout, LayoutIn, LegendAt, LegendIn, TITLE_EXTRA,
+    auto_layout, cat_overhang, cat_text_h, inner_target_layout, inside_out_room, label_extent,
+    legend_wrap_room, outer_axis_layout, reserves, table_dock_h, table_head_at, table_head_pad,
+    Layout, LayoutIn, LegendAt, LegendIn, TITLE_EXTRA,
 };
 use crate::chart_lobj::{MIN_HARD, OUTSIDE};
 use crate::chartparts::{
@@ -17,6 +17,7 @@ use crate::conv::Args;
 use crate::error::OmError;
 use crate::shapes::DrawRef;
 use crate::typelib::{InvokeKind, Member};
+use xlcalc_model::drawing::CAT_CROSS;
 
 const EMU: f64 = 12_700.0;
 
@@ -41,9 +42,6 @@ fn value_cross_pos(c: &Chart, dates: Option<(i64, i32, i64)>, cats: i64) -> Opti
 }
 const MANUAL: &str = "PlotArea.#ml";
 const LAID: &str = "#laid";
-pub(crate) use xlcalc::drawing::CAT_CROSS;
-
-const HGT_PUT: &str = "PlotArea.#hput";
 
 const HGT_REQ: &str = "PlotArea.#hreq";
 
@@ -62,6 +60,37 @@ fn early_extra(c: &Chart, lay: &Layout) -> i64 {
         Some(BagVal::I(w)) => i64::from(*w) - lay.inside[2],
         _ => 0,
     }
+}
+
+fn manual_3d_column(
+    fonts: crate::chartfont::Fonts,
+    li: &mut LayoutIn,
+    m: [i64; 4],
+) -> ([i64; 4], [i64; 4]) {
+    let titles = (li.side_title, li.foot_title);
+    (li.side_title, li.foot_title) = (false, false);
+    let mut res = reserves(fonts, li);
+    (li.side_title, li.foot_title) = titles;
+    res[0] += TITLE_EXTRA;
+    res[1] += TITLE_EXTRA;
+    res[3] += TITLE_EXTRA;
+
+    let room = inside_out_room(fonts, li.h, m);
+    let (l, r) = cat_overhang(fonts, li, m[2], m[2], room);
+    let left = res[0].max(l);
+    let mut bottom = res[3];
+    if li.cat_labels_on && !li.bar && !li.crosses_inside {
+        bottom += label_extent(fonts, li, m[2], room) - cat_text_h(fonts);
+    }
+    (
+        [
+            m[0] - left,
+            m[1] - res[1],
+            m[2] + left + r,
+            m[3] + res[1] + bottom,
+        ],
+        m,
+    )
 }
 
 fn layout_family(t: i32) -> i32 {
@@ -99,11 +128,11 @@ fn rect_of(c: &Chart, key: &str) -> Option<[i64; 4]> {
 }
 
 fn texts(wb: &xlcalc::Workbook, p: &Part) -> Vec<String> {
-    part_values(wb, p)
+    part_values(wb.book(), p)
         .into_iter()
         .map(|v| match v {
             Variant::Bstr(s) => s,
-            Variant::R8(n) => xlcalc::format_general(n),
+            Variant::R8(n) => xlcalc_core::number::format_general(n),
             _ => String::new(),
         })
         .collect()
@@ -141,24 +170,24 @@ impl Application<'_> {
         r: &DrawRef,
         c: &Chart,
     ) -> Result<Option<(i64, i64)>, OmError> {
-        let _fonts = crate::chartfont::font_scope(crate::chartparts::chart_fonts(c));
+        let _fonts = self.font_scope(crate::chartparts::chart_fonts(c));
         Ok(self
             .layout_input_core(r, c, false, false)?
             .filter(|li| li.radar.is_some())
             .map(|li| {
-                let s = crate::chart_layout::plot_frame(&li).0;
+                let s = crate::chart_layout::plot_frame(self.fonts(), &li).0;
                 (s[2] + 2 * TITLE_EXTRA, s[3] + 2 * TITLE_EXTRA)
             }))
     }
 
     pub(crate) fn outer_plot(&self, r: &DrawRef, c: &Chart) -> Result<Option<[i64; 4]>, OmError> {
-        let _fonts = crate::chartfont::font_scope(crate::chartparts::chart_fonts(c));
+        let _fonts = self.font_scope(crate::chartparts::chart_fonts(c));
         if let Some(o) = self.target_rect(r, c, OUTER)? {
             return Ok(Some(o));
         }
         Ok(self
             .layout_input_core(r, c, false, false)?
-            .map(|li| auto_layout(&li).plot))
+            .map(|li| auto_layout(self.fonts(), &li).plot))
     }
 
     fn layout_input_core(
@@ -168,7 +197,8 @@ impl Application<'_> {
         dated: bool,
         scaled: bool,
     ) -> Result<Option<LayoutIn>, OmError> {
-        let _fonts = crate::chartfont::font_scope(crate::chartparts::chart_fonts(c));
+        let fonts = self.fonts();
+        let _fonts = self.font_scope(crate::chartparts::chart_fonts(c));
 
         let t = layout_family(crate::chartparts::axis_type(c));
 
@@ -185,7 +215,7 @@ impl Application<'_> {
         }
         let sh = self.shape_clone(r)?;
         let wb = &self.book(r.book)?.wb;
-        let (_, _, w, h) = wb.shape_rect_emu(r.sheet, &sh.pos);
+        let (_, _, w, h) = wb.model().shape_rect_emu(r.sheet, &sh.pos);
 
         let pie = matches!(t, 5 | -4120);
 
@@ -209,9 +239,9 @@ impl Application<'_> {
             l
         } else {
             let s = &c.series[0];
-            let v = texts(wb, &s.x);
+            let v = texts(wb.own()?, &s.x);
             if v.is_empty() {
-                let n = part_values(wb, &s.values).len();
+                let n = part_values(wb.read(), &s.values).len();
                 (1..=n).map(|i| i.to_string()).collect()
             } else {
                 v
@@ -228,22 +258,46 @@ impl Application<'_> {
 
             let key = match c.chart_type {
                 4 | 63..=67 | 72..=75 | -4151 | 81 => 304_800,
-                _ => crate::chartfont::legend_key_emu(crate::chartfont::fonts().legend),
+                _ => crate::chartfont::legend_key_emu(fonts.legend),
             };
             let (texts, lines): (Vec<i64>, Vec<i64>) = if pie {
-                cats.iter().map(|s| (legend_font_emu(s), 1)).unzip()
+                cats.iter()
+                    .map(|s| (legend_font_emu(self.fonts(), s), 1))
+                    .unzip()
             } else if matches!(at, LegendAt::Right | LegendAt::Left) {
                 let avail = legend_wrap_room(w, key);
                 c.series
                     .iter()
                     .enumerate()
-                    .map(|(k, s)| wrap_legend_text(&series_name_text(wb, k, s), avail))
+                    .map(|(k, s)| {
+                        wrap_legend_text(
+                            self.fonts(),
+                            &series_name_text(
+                                wb.own()
+                                    .expect("a read-only view book is never borrowed mutably"),
+                                k,
+                                s,
+                            ),
+                            avail,
+                        )
+                    })
                     .unzip()
             } else {
                 c.series
                     .iter()
                     .enumerate()
-                    .map(|(k, s)| (series_name_emu(wb, k, s), 1))
+                    .map(|(k, s)| {
+                        (
+                            series_name_emu(
+                                self.fonts(),
+                                wb.own()
+                                    .expect("a read-only view book is never borrowed mutably"),
+                                k,
+                                s,
+                            ),
+                            1,
+                        )
+                    })
                     .unzip()
             };
             Some(LegendIn {
@@ -257,7 +311,7 @@ impl Application<'_> {
         };
 
         let title = c.auto_title_series().is_some()
-            || c.has_title && !c.bag.contains_key(xlcalc::drawing::TITLE_AUTO);
+            || c.has_title && !c.bag.contains_key(xlcalc_model::drawing::TITLE_AUTO);
         let mut li = LayoutIn {
             w,
             h,
@@ -309,7 +363,12 @@ impl Application<'_> {
             let b = c.axes[1].log_base;
             let n = ((hi / lo).ln() / b.ln() + 0.5).floor() as i32;
             li.val_labels = (0..=n)
-                .map(|k| val_text_emu(&xlcalc::format_general(lo * b.powi(k))))
+                .map(|k| {
+                    val_text_emu(
+                        self.fonts(),
+                        &xlcalc_core::number::format_general(lo * b.powi(k)),
+                    )
+                })
                 .collect();
         } else if major > 0.0 && hi >= lo {
             let n = ((hi - lo) / major + 0.5).floor() as i64;
@@ -317,11 +376,14 @@ impl Application<'_> {
                 .map(|k| {
                     let v = lo + k as f64 * major;
 
-                    val_text_emu(&if percent {
-                        format!("{}%", (v * 100.0).round())
-                    } else {
-                        xlcalc::format_general(v)
-                    })
+                    val_text_emu(
+                        self.fonts(),
+                        &if percent {
+                            format!("{}%", (v * 100.0).round())
+                        } else {
+                            xlcalc_core::number::format_general(v)
+                        },
+                    )
                 })
                 .collect();
         }
@@ -334,7 +396,12 @@ impl Application<'_> {
             if major > 0.0 && hi >= lo {
                 let n = ((hi - lo) / major + 0.5).floor() as i64;
                 li.sec_labels = (0..=n)
-                    .map(|k| val_text_emu(&xlcalc::format_general(lo + k as f64 * major)))
+                    .map(|k| {
+                        val_text_emu(
+                            self.fonts(),
+                            &xlcalc_core::number::format_general(lo + k as f64 * major),
+                        )
+                    })
                     .collect();
             }
         }
@@ -411,7 +478,7 @@ impl Application<'_> {
             let key = if matches!(c.bag.get("DataTable.ShowLegendKey"), Some(BagVal::B(false))) {
                 crate::chart_lobj::border().0 / 4
             } else if t == 51 {
-                crate::chartfont::legend_key_emu(crate::chartfont::fonts().legend)
+                crate::chartfont::legend_key_emu(fonts.legend)
             } else {
                 304_800
             };
@@ -419,7 +486,15 @@ impl Application<'_> {
                 .series
                 .iter()
                 .enumerate()
-                .map(|(k, s)| series_name_emu(wb, k, s))
+                .map(|(k, s)| {
+                    series_name_emu(
+                        self.fonts(),
+                        wb.own()
+                            .expect("a read-only view book is never borrowed mutably"),
+                        k,
+                        s,
+                    )
+                })
                 .max()
                 .unwrap_or(0);
             li.table = Some((key + widest + table_head_pad(), c.series.len() as i64));
@@ -429,11 +504,17 @@ impl Application<'_> {
             if xmajor > 0.0 && xhi >= xlo {
                 let n = ((xhi - xlo) / xmajor + 0.5).floor() as i64;
                 let last = xlo + n as f64 * xmajor;
-                li.right_overhang = legend_text_emu(&xlcalc::format_general(last)) / 2;
-                li.left_overhang = legend_text_emu(&xlcalc::format_general(xlo)) / 2;
+                li.right_overhang =
+                    legend_text_emu(self.fonts(), &xlcalc_core::number::format_general(last)) / 2;
+                li.left_overhang =
+                    legend_text_emu(self.fonts(), &xlcalc_core::number::format_general(xlo)) / 2;
             }
         } else {
-            li.cat_width = cats.iter().map(|s| legend_text_emu(s)).max().unwrap_or(0);
+            li.cat_width = cats
+                .iter()
+                .map(|s| legend_text_emu(self.fonts(), s))
+                .max()
+                .unwrap_or(0);
             if !li.bar && li.cat_labels_on && li.cat_width > 0 {
                 li.cat_labels = cats.clone();
                 if c.axes[0].reverse {
@@ -447,7 +528,7 @@ impl Application<'_> {
                 } else {
                     cats.last()
                 };
-                li.right_overhang = end.map_or(0, |s| legend_text_emu(s) / 2);
+                li.right_overhang = end.map_or(0, |s| legend_text_emu(self.fonts(), s) / 2);
             }
             if !li.bar && li.table.is_none() {
                 li.val_cross = value_cross_pos(c, date_bins, cats.len() as i64)
@@ -466,7 +547,11 @@ impl Application<'_> {
         };
         let old: Vec<i64> = sz.split(',').filter_map(|x| x.parse().ok()).collect();
         let sh = self.shape_clone(r)?;
-        let (_, _, w, h) = self.book(r.book)?.wb.shape_rect_emu(r.sheet, &sh.pos);
+        let (_, _, w, h) = self
+            .book(r.book)?
+            .wb
+            .model()
+            .shape_rect_emu(r.sheet, &sh.pos);
         if let [ow, oh] = old[..] {
             if ow > 0 && oh > 0 && (ow != w || oh != h) {
                 let sc = |v: i64, a: i64, b: i64| (v as f64 * b as f64 / a as f64).round() as i64;
@@ -489,14 +574,12 @@ impl Application<'_> {
         c: &Chart,
         dated: bool,
     ) -> Result<Option<Geom>, OmError> {
-        let _fonts = crate::chartfont::font_scope(crate::chartparts::chart_fonts(c));
+        let _fonts = self.font_scope(crate::chartparts::chart_fonts(c));
         let Some(mut li) = self.layout_input_with(r, c, dated)? else {
             return Ok(None);
         };
-        let lay = auto_layout(&li);
-        let li_titles = (li.side_title, li.foot_title);
+        let lay = auto_layout(self.fonts(), &li);
         let early = li.table.is_some() && matches!(c.bag.get(PRINT_EARLY), Some(BagVal::I(1)));
-
         let (outer, manual) = (
             self.target_rect(r, c, OUTER)?,
             self.target_rect(r, c, MANUAL)?,
@@ -512,98 +595,13 @@ impl Application<'_> {
                 *head = table_head_at(*head, x);
             }
         }
-        (li.side_title, li.foot_title) = (false, false);
-        let mut res = reserves(&li);
-        (li.side_title, li.foot_title) = li_titles;
-        res[0] += TITLE_EXTRA;
-        res[1] += TITLE_EXTRA;
-        res[3] += TITLE_EXTRA;
-        res[2] = 0;
         let grown = manual
             .filter(|_| outer.is_none() && !li.pie && !is_3d_column(c.chart_type))
-            .map(|m| inner_target_layout(&li, m));
+            .map(|m| inner_target_layout(self.fonts(), &li, m));
         let (plot, inside) = match (outer, manual) {
-            (Some(o), _) if !li.pie => {
-                let ins = outer_axis_layout(&li, o);
-                res = [
-                    ins[0] - o[0],
-                    ins[1] - o[1],
-                    o[0] + o[2] - ins[0] - ins[2],
-                    o[1] + o[3] - ins[1] - ins[3],
-                ];
-                (o, ins)
-            }
-            (_, Some(_)) if grown.is_some() => {
-                let (g, ins) = grown.unwrap_or_default();
-                if li.table.is_none() {
-                    res = [
-                        ins[0] - g[0],
-                        ins[1] - g[1],
-                        g[0] + g[2] - ins[0] - ins[2],
-                        g[1] + g[3] - ins[1] - ins[3],
-                    ];
-                }
-                (g, ins)
-            }
-            (_, Some(m)) if !li.pie => {
-                let room = inside_out_room(li.h, m);
-                let (l, r) = cat_overhang(&li, m[2], m[2], room);
-                res[0] = res[0].max(l);
-                res[2] = if early {
-                    (r - early_extra(c, &lay)).max(0)
-                } else {
-                    r
-                };
-                if li.cat_labels_on && !li.bar && !li.crosses_inside && li.table.is_none() {
-                    res[3] += label_extent(&li, m[2], room) - cat_text_h();
-                }
-
-                let bottom = if li.table.is_some() && m[3] == 0 {
-                    half_tick() + TITLE_EXTRA
-                } else {
-                    res[3]
-                };
-
-                if li.table.is_some() && !li.cat_labels.is_empty() {
-                    let (lines1, _, last1) = table_label_lines(&li.cat_labels, m[2] - res[0]);
-                    if lines1 > 1 {
-                        let n = li.cat_labels.len() as i64;
-                        res[2] = (76_200 + last1 / 2 - m[2] / n / 2).max(0);
-                        let a2 = m[2] + res[2] - value_box(&li);
-                        let (lines2, rot, _) = table_label_lines(&li.cat_labels, a2);
-                        let r2 = if rot {
-                            0
-                        } else if lines2 == 1 {
-                            res[2]
-                        } else {
-                            cat_overhang(&li, m[2] + res[2], m[2] + res[2], room).1
-                        };
-                        let iw = m[2] + res[2] - r2;
-                        let oh = m[3] + res[1] + bottom + (lines1 - 1) * cat_text_h();
-                        let top = li.h - OUTSIDE - oh;
-                        let ih = oh - res[1] - bottom - (lines2 - 1) * cat_text_h();
-                        res[2] = r2;
-                        return Ok(Some(Geom {
-                            plot: [m[0] - res[0], top, iw + res[0] + r2, oh],
-                            inside: [m[0], top + res[1], iw, ih],
-                            legend: lay.legend,
-                            res,
-                            table: true,
-                            title: li.title,
-                            early,
-                        }));
-                    }
-                }
-                (
-                    [
-                        m[0] - res[0],
-                        m[1] - res[1],
-                        m[2] + res[0] + res[2],
-                        m[3] + res[1] + bottom,
-                    ],
-                    m,
-                )
-            }
+            (Some(o), _) if !li.pie => (o, outer_axis_layout(self.fonts(), &li, o)),
+            (_, Some(_)) if grown.is_some() => grown.unwrap_or_default(),
+            (_, Some(m)) if !li.pie => manual_3d_column(self.fonts(), &mut li, m),
             _ if early => {
                 let (mut plot, mut inside) = (lay.plot, lay.inside);
                 let extra = early_extra(c, &lay);
@@ -616,6 +614,13 @@ impl Application<'_> {
             }
             _ => no_less_than_min(lay.plot, lay.inside),
         };
+
+        let res = [
+            inside[0] - plot[0],
+            inside[1] - plot[1],
+            plot[0] + plot[2] - inside[0] - inside[2],
+            plot[1] + plot[3] - inside[1] - inside[3],
+        ];
         Ok(Some(Geom {
             plot,
             inside,
@@ -632,7 +637,7 @@ impl Application<'_> {
         let cats = c
             .series
             .iter()
-            .map(|s| part_values(wb, &s.values).len())
+            .map(|s| part_values(wb.read(), &s.values).len())
             .max()
             .unwrap_or(1);
         let view = crate::chart_3d::View3d::of(c, c.series.len(), cats);
@@ -641,23 +646,43 @@ impl Application<'_> {
                 .series
                 .iter()
                 .enumerate()
-                .map(|(k, s)| series_name_emu(wb, k, s))
+                .map(|(k, s)| {
+                    series_name_emu(
+                        self.fonts(),
+                        wb.own()
+                            .expect("a read-only view book is never borrowed mutably"),
+                        k,
+                        s,
+                    )
+                })
                 .max()
                 .unwrap_or(0),
             series_labels: c
                 .series
                 .iter()
                 .enumerate()
-                .map(|(k, s)| crate::chartparts::series_name_text(wb, k, s))
+                .map(|(k, s)| {
+                    crate::chartparts::series_name_text(
+                        wb.own()
+                            .expect("a read-only view book is never borrowed mutably"),
+                        k,
+                        s,
+                    )
+                })
                 .collect(),
         };
         let titles = [
             li.side_title.then_some(crate::chart_layout::AXIS_TITLE),
             li.foot_title.then_some(crate::chart_layout::AXIS_TITLE),
         ];
-        let soft = crate::chart_layout::plot_frame(li).0;
+        let soft = crate::chart_layout::plot_frame(self.fonts(), li).0;
         Ok(crate::chart_layout3d::axis_layout_3d(
-            li, &view, soft, titles, &names,
+            self.fonts(),
+            li,
+            &view,
+            soft,
+            titles,
+            &names,
         ))
     }
 
@@ -722,7 +747,7 @@ impl Application<'_> {
         c: &Chart,
         m: &'static Member,
     ) -> Result<Option<Variant>, OmError> {
-        let _fonts = crate::chartfont::font_scope(crate::chartparts::chart_fonts(c));
+        let _fonts = self.font_scope(crate::chartparts::chart_fonts(c));
         let idx = |n: &str| {
             ["Left", "Top", "Width", "Height"]
                 .iter()
@@ -786,7 +811,7 @@ impl Application<'_> {
         if m.kind != InvokeKind::Put {
             return Ok(());
         }
-        let _fonts = crate::chartfont::font_scope(crate::chartparts::chart_fonts(c));
+        let _fonts = self.font_scope(crate::chartparts::chart_fonts(c));
         let name = m.name.trim_start_matches('_');
         let (inner, base) = match name.strip_prefix("Inside") {
             Some(b) => (true, b),
@@ -816,7 +841,11 @@ impl Application<'_> {
             return Ok(());
         };
         let sh = self.shape_clone(r)?;
-        let (_, _, w, h) = self.book(r.book)?.wb.shape_rect_emu(r.sheet, &sh.pos);
+        let (_, _, w, h) = self
+            .book(r.book)?
+            .wb
+            .model()
+            .shape_rect_emu(r.sheet, &sh.pos);
         let emu = v * EMU;
         let (max_x, max_y) = (w - OUTSIDE, h - OUTSIDE);
         let pos = if emu.is_finite() {
@@ -853,31 +882,49 @@ impl Application<'_> {
         }
         let mut ins = g.inside;
         let mut asked = None;
-        let [rl, rt, _, rb] = g.res;
+
+        let [rl, rt, rr, rb] = if c.bag.contains_key(MANUAL) {
+            g.res
+        } else {
+            let mut manual = c.clone();
+            let [x, y, iw, ih] = g.inside;
+            manual
+                .bag
+                .insert(MANUAL.into(), BagVal::S(format!("{x},{y},{iw},{ih}")));
+            manual.bag.remove(OUTER);
+            manual.bag.remove(RERUN);
+            self.chart_geom(r, &manual)?.map_or(g.res, |m| m.res)
+        };
+
+        let under = match self.layout_input(r, c)? {
+            Some(li) if g.table => rb.max(table_dock_h(self.fonts(), &li)),
+            _ => rb,
+        };
         match k {
-            0 => ins[0] = pos.max(-OUTSIDE + rl).min(max_x - ins[2]),
+            0 => ins[0] = pos.min(max_x - ins[2] - rr).max(-OUTSIDE + rl),
             1 => {
                 let asked = match c.bag.get(HGT_REQ) {
                     Some(BagVal::I(a)) if g.table => i64::from(*a),
                     _ => 0,
                 };
-                if asked > 0 && max_y - rb - asked < -OUTSIDE + rt {
+                if asked > 0 && max_y - under - asked < -OUTSIDE + rt {
                     ins[1] = -OUTSIDE + rt;
-                    ins[3] = max_y - rb - ins[1];
+                    ins[3] = max_y - under - ins[1];
                 } else {
-                    let below = if g.table && ins[3] == 0 {
-                        half_tick() + TITLE_EXTRA
-                    } else {
-                        rb
-                    };
-                    ins[1] = pos.max(-OUTSIDE + rt).min(max_y - below - ins[3]);
+                    ins[1] = pos.min(max_y - rb - ins[3]).max(-OUTSIDE + rt);
                 }
             }
             2 if huge => {
                 ins[2] = 0;
                 let (l, rr) = match self.layout_input(r, c)? {
                     Some(li) => {
-                        let (l, rr) = cat_overhang(&li, 0, 0, inside_out_room(li.h, ins));
+                        let (l, rr) = cat_overhang(
+                            self.fonts(),
+                            &li,
+                            0,
+                            0,
+                            inside_out_room(self.fonts(), li.h, ins),
+                        );
                         (rl.max(l), rr)
                     }
                     None => (rl, 0),
@@ -897,9 +944,9 @@ impl Application<'_> {
                     });
                 }
             }
-            2 => ins[2] = whole.min(max_x - ins[0]),
+            2 => ins[2] = whole.min(max_x - ins[0] - rr).max(0),
             _ => {
-                let room = max_y - rb - ins[1];
+                let room = max_y - under - ins[1];
                 if g.table
                     && (g.inside[3] == 0 || (g.early && g.inside[3] == MIN_HARD))
                     && whole > room
@@ -910,7 +957,7 @@ impl Application<'_> {
                         } else {
                             -OUTSIDE
                         };
-                    ins[3] = max_y - rb - ins[1];
+                    ins[3] = max_y - under - ins[1];
                     asked = Some(i32::try_from(whole).unwrap_or(i32::MAX));
                 } else if g.early && g.table && whole == 0 {
                     ins[3] = MIN_HARD;
@@ -925,7 +972,6 @@ impl Application<'_> {
             c.bag.insert(LAID_SIZE.into(), BagVal::S(size));
             c.bag.insert(MANUAL.into(), BagVal::S(s));
             if k == 3 {
-                c.bag.insert(HGT_PUT.into(), BagVal::I(1));
                 match asked {
                     Some(a) => c.bag.insert(HGT_REQ.into(), BagVal::I(a)),
                     None => c.bag.remove(HGT_REQ),

@@ -858,7 +858,7 @@ pub(crate) mod tests {
     use super::*;
 
     fn units(s: &str) -> Vec<u16> {
-        xlcalc::wide::units(s).collect()
+        xlcalc_core::text::wide::units(s).collect()
     }
 
     pub(crate) fn dec(s: &str) -> Vec<u16> {

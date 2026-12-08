@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use xlcalc::{Notice, Rect, SheetId};
+use xlcalc_calc::calc_notes::Notice;
+use xlcalc_core::address::{Rect, SheetId};
 use xlcalc_variant::{ObjectId, Variant};
 use xlcalc_vba::MacroLookup;
 
@@ -187,7 +188,14 @@ impl<'v> Application<'v> {
         for r in ranges {
             if let Track::Live(_) = r.track {
                 let (sheet, rect) = self.resolve(r).ok()?;
-                let t = self.book_mut(r.book).ok()?.wb.track(sheet, rect);
+                let t = self
+                    .book_mut(r.book)
+                    .ok()?
+                    .wb
+                    .own_mut()
+                    .ok()?
+                    .doc_mut()
+                    .track(sheet, rect);
                 r.track = Track::Live(t);
             }
         }
@@ -225,12 +233,18 @@ impl<'v> Application<'v> {
         let mut due: Vec<(BookId, Notice)> = Vec::new();
         for b in books {
             let notices = match self.book_mut(b) {
-                Ok(bk) if !bk.wb.notices().is_empty() => bk.wb.take_notices(),
+                Ok(bk) => match bk.wb.own_mut() {
+                    Ok(w) if !w.notices().is_empty() => w.take_notices(),
+                    _ => continue,
+                },
                 _ => continue,
             };
             if !self.enable_events {
                 if let Ok(bk) = self.book_mut(b) {
-                    bk.wb.unfired(&notices);
+                    bk.wb
+                        .own_mut()
+                        .expect("a read-only view book is never borrowed mutably")
+                        .unfired(&notices);
                 }
                 continue;
             }
@@ -260,7 +274,10 @@ impl<'v> Application<'v> {
                 .iter()
                 .flat_map(|&d| {
                     let di = self.book_index(d);
-                    let links = self.book(d).map(|bk| bk.wb.ext_links()).unwrap_or_default();
+                    let links = self
+                        .book(d)
+                        .map(|bk| bk.wb.model().ext_links())
+                        .unwrap_or_default();
                     links
                         .iter()
                         .filter_map(|l| self.link_source(l, di))
@@ -391,7 +408,10 @@ impl<'v> Application<'v> {
                 self.raise(EventSource::Application, "WorkbookNewSheet", &cx);
             }
             Notice::SheetActivated { sheet, previous } => {
-                if self.book(b).is_ok_and(|bk| bk.wb.sheet(previous).is_some()) {
+                if self
+                    .book(b)
+                    .is_ok_and(|bk| bk.wb.model().sheet(previous).is_some())
+                {
                     self.sheet_levels(b, previous, "Deactivate", "SheetDeactivate", &[]);
                 }
                 self.sheet_levels(b, sheet, "Activate", "SheetActivate", &[]);
@@ -412,7 +432,10 @@ impl<'v> Application<'v> {
         book_event: &str,
         target: &[Rect],
     ) {
-        if self.book(b).map_or(true, |bk| bk.wb.sheet(s).is_none()) {
+        if self
+            .book(b)
+            .map_or(true, |bk| bk.wb.model().sheet(s).is_none())
+        {
             return;
         }
         let cx = Ctx {
@@ -434,7 +457,10 @@ impl<'v> Application<'v> {
     }
 
     pub(crate) fn raise_follow_hyperlink(&mut self, b: BookId, s: SheetId, link: u32) {
-        if self.book(b).map_or(true, |bk| bk.wb.sheet(s).is_none()) {
+        if self
+            .book(b)
+            .map_or(true, |bk| bk.wb.model().sheet(s).is_none())
+        {
             return;
         }
         let cx = Ctx {
@@ -450,7 +476,10 @@ impl<'v> Application<'v> {
 
     pub(crate) fn release_deferred_changes(&mut self) {
         for (b, s, target) in std::mem::take(&mut self.deferred_changes) {
-            if self.book(b).map_or(true, |bk| bk.wb.sheet(s).is_none()) {
+            if self
+                .book(b)
+                .map_or(true, |bk| bk.wb.model().sheet(s).is_none())
+            {
                 continue;
             }
             let cx = Ctx {
@@ -571,7 +600,12 @@ impl<'v> Application<'v> {
             return Ok(n);
         }
         let bk = self.book_mut(b)?;
-        let pos = bk.wb.sheet_position(s).ok_or_else(OmError::app_defined)? + 1;
+        let pos = bk
+            .wb
+            .model()
+            .sheet_position(s)
+            .ok_or_else(OmError::app_defined)?
+            + 1;
         let taken = |n: &str, bk: &crate::app::Book<'_>| {
             bk.vba
                 .modules
@@ -616,6 +650,7 @@ impl<'v> Application<'v> {
         } else {
             let s = bk
                 .wb
+                .model()
                 .sheet_by_name(module)
                 .map(|s| s.id)
                 .ok_or_else(OmError::bad_index)?;
@@ -792,7 +827,7 @@ impl<'v> Application<'v> {
         };
         if let Some(b) = self.opened_book(&r) {
             if let Ok(bk) = self.book_mut(b) {
-                bk.wb.take_notices();
+                bk.wb.own_mut()?.take_notices();
             }
             let cx = Ctx {
                 book: Some(b),
@@ -830,20 +865,22 @@ impl<'v> Application<'v> {
             let live = self.book(b).is_ok_and(|bk| {
                 let bi = self.book_index(b);
                 bk.wb
+                    .model()
                     .ext_links()
                     .iter()
                     .any(|l| self.link_source(l, bi).is_some())
             });
             refreshed |= live;
             if let Ok(bk) = self.book_mut(b) {
-                let linked = bk.wb.has_ext_links();
+                let linked = bk.wb.model().has_ext_links();
                 let calc = bk
                     .wb
+                    .own_mut()?
                     .notices()
                     .iter()
                     .find(|n| matches!(n, Notice::Calculated { .. }))
                     .cloned();
-                let log = bk.wb.notices_mut();
+                let log = bk.wb.own_mut()?.notices_mut();
                 log.clear();
                 if linked && refreshed {
                     log.extend(calc);
@@ -879,7 +916,8 @@ impl<'v> Application<'v> {
         let id = self
             .book(r.book)?
             .wb
-            .table_at(xlcalc::CellAddr::new(sheet, rect.r0, rect.c0))
+            .model()
+            .table_at(xlcalc_core::address::CellAddr::new(sheet, rect.r0, rect.c0))
             .map(|t| t.id);
         Ok(match id {
             Some(id) => self.alloc(Object::Table(r.book, id, false)),

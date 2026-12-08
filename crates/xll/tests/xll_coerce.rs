@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use xlcalc::{CellAddr, SheetId, Value, Workbook};
+use xlcalc::Workbook;
+use xlcalc_core::address::{CellAddr, SheetId};
+use xlcalc_core::Value;
 use xlcalc_xll::XllHost;
 
 fn testxll() -> Option<String> {
@@ -27,7 +29,7 @@ fn at(sheet: SheetId, a1: &str) -> CellAddr {
 fn workbook(host: &XllHost) -> (Workbook, SheetId) {
     let mut wb = Workbook::new();
     wb.set_function_host(Some(Arc::new(host.clone())));
-    let s1 = wb.active_sheet();
+    let s1 = wb.model().active_sheet();
     let s2 = wb.add_sheet("Sheet2").expect("a second sheet");
     wb.set_value(at(s2, "A1"), Value::Number(42.0));
     wb.set_value(at(s1, "H1"), Value::Number(1.5));
@@ -84,7 +86,7 @@ fn argument_coercion_follows_excel() {
             bad.push(format!("{formula}: error {e:?}, Excel [{want}]"));
             continue;
         }
-        let got = wb.display_text(cell);
+        let got = wb.book().display_text(cell);
         if got != want {
             bad.push(format!("{formula}: got [{got}], Excel [{want}]"));
         }
@@ -141,7 +143,7 @@ fn check_reference_kinds(golden: &str, min: usize) {
             bad.push(format!("{form} {formula}: error {e:?}, Excel [{want}]"));
             continue;
         }
-        let got = wb.display_text(cell);
+        let got = wb.book().display_text(cell);
         if got != want {
             bad.push(format!("{form} {formula}: got [{got}], Excel [{want}]"));
         }

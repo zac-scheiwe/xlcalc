@@ -1,5 +1,5 @@
-use xlcalc::sparkline::{SparkGroup, Sparkline, POINT_KINDS};
-use xlcalc::{Rect, SheetId};
+use xlcalc_core::address::{Rect, SheetId};
+use xlcalc_model::sparkline::{SparkGroup, Sparkline, POINT_KINDS};
 use xlcalc_variant::Variant;
 
 use crate::app::{unsupported, Application, BookId, Mode, Object};
@@ -65,9 +65,9 @@ fn cells_of(r: &Rect) -> Vec<(u32, u32)> {
 fn a1(r: &Rect, abs: bool) -> String {
     let cell = |row: u32, col: u32| {
         if abs {
-            format!("${}${}", xlcalc::col_to_letters(col), row + 1)
+            format!("${}${}", xlcalc_core::address::col_to_letters(col), row + 1)
         } else {
-            format!("{}{}", xlcalc::col_to_letters(col), row + 1)
+            format!("{}{}", xlcalc_core::address::col_to_letters(col), row + 1)
         }
     };
     format!("{}:{}", cell(r.r0, r.c0), cell(r.r1, r.c1))
@@ -77,6 +77,7 @@ impl Application<'_> {
     fn group_ref(&self, b: BookId, s: SheetId, id: u32) -> Result<&SparkGroup, OmError> {
         self.book(b)?
             .wb
+            .doc()
             .spark_groups(s)
             .iter()
             .find(|g| g.id == id)
@@ -86,6 +87,8 @@ impl Application<'_> {
     fn group_mut(&mut self, b: BookId, s: SheetId, id: u32) -> Result<&mut SparkGroup, OmError> {
         self.book_mut(b)?
             .wb
+            .own_mut()?
+            .doc_mut()
             .spark_groups_mut(s)
             .iter_mut()
             .find(|g| g.id == id)
@@ -96,8 +99,9 @@ impl Application<'_> {
         let wb = &self.book(b).map(|x| &x.wb);
         let sheet = match wb {
             Ok(w) if l.src_sheet != s => w
+                .model()
                 .sheet(l.src_sheet)
-                .map(|x| format!("{}!", xlcalc::testing::sheet_name_text(&x.name)))
+                .map(|x| format!("{}!", xlcalc::sheet_name_text(&x.name)))
                 .unwrap_or_default(),
             _ => String::new(),
         };
@@ -122,8 +126,9 @@ impl Application<'_> {
                 self.book(b)
                     .ok()
                     .and_then(|x| {
-                        x.wb.sheet(ss)
-                            .map(|y| format!("{}!", xlcalc::testing::sheet_name_text(&y.name)))
+                        x.wb.model()
+                            .sheet(ss)
+                            .map(|y| format!("{}!", xlcalc::sheet_name_text(&y.name)))
                     })
                     .unwrap_or_default()
             };
@@ -141,8 +146,9 @@ impl Application<'_> {
                 self.book(b)
                     .ok()
                     .and_then(|x| {
-                        x.wb.sheet(first.src_sheet)
-                            .map(|y| format!("{}!", xlcalc::testing::sheet_name_text(&y.name)))
+                        x.wb.model()
+                            .sheet(first.src_sheet)
+                            .map(|y| format!("{}!", xlcalc::sheet_name_text(&y.name)))
                     })
                     .unwrap_or_default()
             };
@@ -169,6 +175,7 @@ impl Application<'_> {
         let mut v: Vec<(u32, u32)> = self
             .book(b)?
             .wb
+            .doc()
             .spark_groups(s)
             .iter()
             .filter(|g| g.touches(r))
@@ -186,12 +193,12 @@ impl Application<'_> {
                     .strip_prefix('\'')
                     .and_then(|x| x.strip_suffix('\''))
                     .map_or_else(|| name.to_string(), |x| x.replace("''", "'"));
-                let sheet = wb.sheet_by_name(&name).ok_or_else(fail)?.id;
+                let sheet = wb.model().sheet_by_name(&name).ok_or_else(fail)?.id;
                 (sheet, cells)
             }
-            None => (wb.active_sheet(), text),
+            None => (wb.model().active_sheet(), text),
         };
-        let rect = xlcalc::parse_a1_rect(&cells.to_uppercase()).ok_or_else(fail)?;
+        let rect = xlcalc_core::address::parse_a1_rect(&cells.to_uppercase()).ok_or_else(fail)?;
         Ok((sheet, rect, cells.contains('$')))
     }
 
@@ -231,14 +238,14 @@ impl Application<'_> {
             });
         }
         let wb = &mut self.book_mut(b)?.wb;
-        wb.spark_clear(s, &loc);
-        let id = wb.next_spark_id();
+        wb.own_mut()?.doc_mut().spark_clear(s, &loc);
+        let id = wb.own_mut()?.doc_mut().next_spark_id();
         let mut g = SparkGroup::new(id, kind, abs);
         g.lines = lines;
         g.src = Some((src_sheet, src));
         g.plot_by = i32::from(by_rows && cols == n && n > 1);
-        g.slot = wb.spark_take_slot(s, id);
-        wb.spark_groups_mut(s).push(g);
+        g.slot = wb.own_mut()?.doc_mut().spark_take_slot(s, id);
+        wb.own_mut()?.doc_mut().spark_groups_mut(s).push(g);
         Ok(self.alloc(Object::Spark(b, s, SparkPart::Group(id))))
     }
 
@@ -279,12 +286,16 @@ impl Application<'_> {
                     }
                     "Add" => self.spark_add(b, s, *r, a),
                     "Clear" => {
-                        self.book_mut(b)?.wb.spark_clear(s, r);
+                        self.book_mut(b)?.wb.own_mut()?.doc_mut().spark_clear(s, r);
                         Ok(Variant::Empty)
                     }
                     "ClearGroups" => {
                         let r = *r;
-                        self.book_mut(b)?.wb.spark_remove(s, |g| g.touches(&r));
+                        self.book_mut(b)?
+                            .wb
+                            .own_mut()?
+                            .doc_mut()
+                            .spark_remove(s, |g| g.touches(&r));
                         Ok(Variant::Empty)
                     }
                     "Parent" => Ok(self.alloc(Object::Worksheet(b, s))),
@@ -545,7 +556,11 @@ impl Application<'_> {
             }
             ("Axes", false) => Ok(self.alloc(Object::Spark(b, s, SparkPart::Axes(id)))),
             ("Delete", false) => {
-                self.book_mut(b)?.wb.spark_remove(s, |x| x.id == id);
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .doc_mut()
+                    .spark_remove(s, |x| x.id == id);
                 Ok(Variant::Empty)
             }
             ("Parent", false) => Ok(self.alloc(Object::Worksheet(b, s))),

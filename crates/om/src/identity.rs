@@ -1,5 +1,7 @@
 use std::collections::HashMap;
-use xlcalc::{ColumnId, SheetId, SheetKind, TableId};
+use xlcalc_core::address::SheetId;
+use xlcalc_model::workbook::tables::{ColumnId, TableId};
+use xlcalc_model::workbook::SheetKind;
 use xlcalc_variant::{ObjectId, Variant};
 
 use crate::app::{Application, BookId, Object, RangeRef};
@@ -72,7 +74,7 @@ impl Application<'_> {
                 let kind = self
                     .book(*b)
                     .ok()
-                    .and_then(|bk| bk.wb.sheet(*s))
+                    .and_then(|bk| bk.wb.model().sheet(*s))
                     .map(|x| x.kind);
                 if matches!(kind, Some(SheetKind::Macro | SheetKind::MacroIntl)) {
                     own

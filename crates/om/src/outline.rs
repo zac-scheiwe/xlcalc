@@ -1,7 +1,6 @@
-use xlcalc::{Rect, SheetId};
+use xlcalc_core::address::{Rect, SheetId};
 use xlcalc_variant::Variant;
 
-use crate::addr::{max_cols, max_rows};
 use crate::app::{unsupported, Application, BookId, Mode, Object, RangeRef};
 use crate::cmdargs::Reader;
 use crate::conv::{command_int, Args};
@@ -12,9 +11,14 @@ const CREATOR: i32 = 0x5843_454C;
 const XL_LEFT: i32 = -4131;
 const XL_RIGHT: i32 = -4152;
 
-fn outline_rows(rect: Rect, mode: Mode, start: Option<i32>) -> Result<bool, OmError> {
-    let rows = rect.c0 == 0 && rect.c1 == max_cols() - 1;
-    let cols = rect.r0 == 0 && rect.r1 == max_rows() - 1;
+fn outline_rows(
+    grid: crate::addr::Grid,
+    rect: Rect,
+    mode: Mode,
+    start: Option<i32>,
+) -> Result<bool, OmError> {
+    let rows = rect.c0 == 0 && rect.c1 == grid.cols() - 1;
+    let cols = rect.r0 == 0 && rect.r1 == grid.rows() - 1;
     if rows != cols {
         return Ok(rows);
     }
@@ -35,7 +39,7 @@ impl Application<'_> {
         a: &Args,
     ) -> Result<Variant, OmError> {
         use InvokeKind::*;
-        let (above, left, styles) = self.book(b)?.wb.outline_settings(s);
+        let (above, left, styles) = self.book(b)?.wb.doc().outline_settings(s);
         match (m.name, m.kind) {
             ("SummaryRow", Get) => Ok(Variant::I4(i32::from(!above))),
             ("SummaryColumn", Get) => Ok(Variant::I4(if left { XL_LEFT } else { XL_RIGHT })),
@@ -47,9 +51,16 @@ impl Application<'_> {
                 let x = self.put_f64(a)?;
                 let wb = &mut self.book_mut(b)?.wb;
                 if m.name == "SummaryRow" {
-                    wb.set_outline_settings(s, x == 0.0, left, styles);
+                    wb.own_mut()?
+                        .doc_mut()
+                        .set_outline_settings(s, x == 0.0, left, styles);
                 } else {
-                    wb.set_outline_settings(s, above, x == 0.0 || x == f64::from(XL_LEFT), styles);
+                    wb.own_mut()?.doc_mut().set_outline_settings(
+                        s,
+                        above,
+                        x == 0.0 || x == f64::from(XL_LEFT),
+                        styles,
+                    );
                 }
                 Ok(Variant::Empty)
             }
@@ -60,6 +71,8 @@ impl Application<'_> {
                     .unwrap_or(false);
                 self.book_mut(b)?
                     .wb
+                    .own_mut()?
+                    .doc_mut()
                     .set_outline_settings(s, above, left, on);
                 Ok(Variant::Empty)
             }
@@ -74,7 +87,7 @@ impl Application<'_> {
                 let refused = OmError::app_defined();
                 self.run_command(b, a.lcid, operands, &refused, |app, o| {
                     let reader = Reader {
-                        wb: &app.book(b)?.wb,
+                        wb: app.book(b)?.wb.read(),
                         lcid: a.lcid,
                     };
                     let level = |i: usize| {
@@ -85,7 +98,10 @@ impl Application<'_> {
                             .ok_or_else(OmError::app_defined)
                     };
                     let (rows, cols) = (level(0)?, level(1)?);
-                    app.book_mut(b)?.wb.outline_show_levels(s, rows, cols);
+                    app.book_mut(b)?
+                        .wb
+                        .own_mut()?
+                        .outline_show_levels(s, rows, cols);
                     Ok(Variant::Bool(true))
                 })
             }
@@ -107,15 +123,15 @@ impl Application<'_> {
         use InvokeKind::*;
         let book = r.book;
         if m.name == "ShowDetail" && rect.cell_count() == 1 && r.eff_mode() == Mode::Cells {
-            let addr = xlcalc::CellAddr::new(sheet, rect.r0, rect.c0);
+            let addr = xlcalc_core::address::CellAddr::new(sheet, rect.r0, rect.c0);
             let wb = &self.book(book)?.wb;
-            if let Some(rows) = wb.pivot_detail_at(addr) {
+            if let Some(rows) = xlcalc_pivot::pivot::pivot_detail_at(wb.model(), addr) {
                 if m.kind == Get || !self.put_bool(a)? {
                     return Err(OmError::app_defined());
                 }
                 return self.pivot_drill_down(book, rows);
             }
-            if m.kind == Get && wb.pivot_label_at(addr).is_some() {
+            if m.kind == Get && xlcalc_pivot::pivot::pivot_label_at(wb.model(), addr).is_some() {
                 return Ok(Variant::Bool(true));
             }
         }
@@ -135,11 +151,11 @@ impl Application<'_> {
                 let mode = r.eff_mode();
                 self.run_command(book, a.lcid, operands, &refused, |app, o| {
                     let reader = Reader {
-                        wb: &app.book(book)?.wb,
+                        wb: app.book(book)?.wb.read(),
                         lcid: a.lcid,
                     };
                     let start = reader.int(o.get(0)).map_err(|_| OmError::app_defined())?;
-                    let rows = outline_rows(rect, mode, start)?;
+                    let rows = outline_rows(app.grid, rect, mode, start)?;
                     let (at, count) = if rows {
                         (rect.r0, rect.rows())
                     } else {
@@ -147,6 +163,7 @@ impl Application<'_> {
                     };
                     app.book_mut(book)?
                         .wb
+                        .own_mut()?
                         .group_axis(sheet, rows, at, count, m.name == "Group")
                         .map_err(|_| OmError::app_defined())?;
                     Ok(Variant::Bool(true))
@@ -160,18 +177,19 @@ impl Application<'_> {
                 let idx = if rows { rect.r0 } else { rect.c0 };
                 if m.kind == Get {
                     return Ok(Variant::Bool(
-                        self.book(book)?.wb.detail_shown(sheet, rows, idx),
+                        self.book(book)?.wb.model().detail_shown(sheet, rows, idx),
                     ));
                 }
                 let show = self.put_bool(a)?;
                 self.book_mut(book)?
                     .wb
+                    .own_mut()?
                     .set_detail_shown(sheet, rows, idx, show);
                 Ok(Variant::Empty)
             }
             ("OutlineLevel", _) => {
-                let whole_rows = rect.c0 == 0 && rect.c1 == max_cols() - 1;
-                let whole_cols = rect.r0 == 0 && rect.r1 == max_rows() - 1;
+                let whole_rows = rect.c0 == 0 && rect.c1 == self.grid.cols() - 1;
+                let whole_cols = rect.r0 == 0 && rect.r1 == self.grid.rows() - 1;
                 let rows = match r.mode {
                     Mode::Rows => true,
                     Mode::Columns => false,
@@ -188,9 +206,9 @@ impl Application<'_> {
                     let wb = &self.book(book)?.wb;
                     let level = |i: u32| {
                         if rows {
-                            wb.row_outline_level(sheet, i)
+                            wb.model().row_outline_level(sheet, i)
                         } else {
-                            wb.col_outline_level(sheet, i)
+                            wb.doc().col_outline_level(sheet, i)
                         }
                     };
                     let first = level(lo);
@@ -202,7 +220,7 @@ impl Application<'_> {
                 }
 
                 let wb = &self.book(book)?.wb;
-                let level = command_int(a.put.as_ref(), a.lcid, wb)
+                let level = command_int(a.put.as_ref(), a.lcid, wb.read())
                     .ok()
                     .flatten()
                     .and_then(|x| u32::try_from(x).ok())
@@ -210,6 +228,8 @@ impl Application<'_> {
                     .ok_or_else(OmError::app_defined)?;
                 self.book_mut(book)?
                     .wb
+                    .own_mut()?
+                    .doc_mut()
                     .set_outline_levels(sheet, rows, lo, hi - lo + 1, level);
                 Ok(Variant::Empty)
             }
@@ -222,27 +242,31 @@ impl Application<'_> {
     fn pivot_drill_down(
         &mut self,
         b: BookId,
-        rows: Vec<Vec<xlcalc::Value>>,
+        rows: Vec<Vec<xlcalc_core::Value>>,
     ) -> Result<Variant, OmError> {
         let book = self.book_mut(b)?;
         let mut name = format!("Sheet{}", book.next_sheet);
         book.next_sheet += 1;
-        while book.wb.sheet_by_name(&name).is_some() {
+        while book.wb.model().sheet_by_name(&name).is_some() {
             name = format!("Sheet{}", book.next_sheet);
             book.next_sheet += 1;
         }
-        let first = book.wb.sheet_at(0).id;
+        let first = book.wb.model().sheet_at(0).id;
         let id = book
             .wb
+            .own_mut()?
             .add_sheet_before(&name, Some(first))
             .map_err(crate::objects::edit_error)?;
         for (i, row) in rows.into_iter().enumerate() {
             for (j, v) in row.into_iter().enumerate() {
-                book.wb
-                    .set_value(xlcalc::CellAddr::new(id, i as u32, j as u32), v);
+                book.wb.own_mut()?.set_value(
+                    xlcalc_core::address::CellAddr::new(id, i as u32, j as u32),
+                    v,
+                );
             }
         }
         book.wb
+            .own_mut()?
             .set_active_sheet(id)
             .map_err(crate::objects::edit_error)?;
         Ok(Variant::Empty)
@@ -255,12 +279,13 @@ mod tests {
 
     #[test]
     fn group_start_picks_the_axis_of_a_block_only() {
-        let rows = Rect::new(1, 0, 2, max_cols() - 1);
+        let grid = crate::addr::Grid::default();
+        let rows = Rect::new(1, 0, 2, crate::addr::Grid::default().cols() - 1);
         let block = Rect::new(1, 1, 2, 2);
-        assert!(outline_rows(rows, Mode::Rows, Some(7)).unwrap());
-        assert!(!outline_rows(block, Mode::Cells, None).unwrap());
-        assert!(outline_rows(block, Mode::Rows, None).unwrap());
-        assert!(outline_rows(block, Mode::Cells, Some(1)).unwrap());
-        assert!(outline_rows(block, Mode::Cells, Some(0)).is_err());
+        assert!(outline_rows(grid, rows, Mode::Rows, Some(7)).unwrap());
+        assert!(!outline_rows(grid, block, Mode::Cells, None).unwrap());
+        assert!(outline_rows(grid, block, Mode::Rows, None).unwrap());
+        assert!(outline_rows(grid, block, Mode::Cells, Some(1)).unwrap());
+        assert!(outline_rows(grid, block, Mode::Cells, Some(0)).is_err());
     }
 }

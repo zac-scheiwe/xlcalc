@@ -1,7 +1,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::error::OmError;
-use crate::solver_grg::{conv, tol, Ev, Eval, Prob, Status};
+use crate::solver_grg::{Ev, Eval, Prob, Status};
 
 const EPSX: f64 = 1e-15;
 const BIG: f64 = 1e30;
@@ -245,7 +245,7 @@ impl St<'_, '_> {
         let mut t0 = if maxd == 0.0 {
             tmax
         } else {
-            (tol() / maxd).max(prev_t)
+            (self.p.tol / maxd).max(prev_t)
         };
         let mut cap = tmax;
         for k in 1..=nsb {
@@ -416,7 +416,7 @@ pub(crate) fn grg_q(
             let a = p.hi[j] - xcur[j];
             let b = xcur[j] - p.lo[j];
             let mut m = if a >= b { b } else { a };
-            if tol() >= m {
+            if p.tol >= m {
                 m = 0.0;
             }
             dist[j] = m.min(1e10);
@@ -437,10 +437,10 @@ pub(crate) fn grg_q(
         for k in 1..=n {
             let v = s.list[k];
             let mut st = 0;
-            if tol() >= (xcur[v] - p.hi[v]).abs() {
+            if p.tol >= (xcur[v] - p.hi[v]).abs() {
                 st = 1;
             }
-            if tol() >= (xcur[v] - p.lo[v]).abs() {
+            if p.tol >= (xcur[v] - p.lo[v]).abs() {
                 st = -1;
             }
             s.stat[k] = st;
@@ -500,11 +500,11 @@ pub(crate) fn grg_q(
             dxmax = dxmax.max((xcur[j] - xprev[j]).abs());
             xprev[j] = xcur[j];
         }
-        let sq = tol().sqrt();
+        let sq = p.tol.sqrt();
         if (xmax + 1.0) * sq > dxmax {
             let gmax = gobj.iter().take(n).fold(0.0f64, |a, v| a.max(v.abs()));
             let mut conv = true;
-            if gmax > tol() {
+            if gmax > p.tol {
                 let thr2 = sq * gmax;
                 for k in 1..=n {
                     let gk = s.g[k];
@@ -526,7 +526,7 @@ pub(crate) fn grg_q(
             }
         }
         {
-            let a = (fref - f_start) * conv();
+            let a = (fref - f_start) * p.conv;
             let b = fcur - fref;
             if b.abs() > a.abs() {
                 fref = fcur;
@@ -635,7 +635,7 @@ pub(crate) fn grg_q(
             let (mut cntg, mut sumsq) = (0usize, 0.0);
             for k in 1..=s.nsb {
                 let gk = s.g[k];
-                if gk.abs() > tol() {
+                if gk.abs() > p.tol {
                     sumsq += gk * gk;
                     cntg += 1;
                 }
@@ -697,7 +697,7 @@ pub(crate) fn grg_q(
                 *v = 0.0;
             }
         }
-        crate::solver_grg::canon(&mut xcur);
+        p.canon(&mut xcur);
         s.x = xcur.clone();
         it += 1;
         if s.cc {
@@ -707,7 +707,7 @@ pub(crate) fn grg_q(
             while r14 <= nsb0 {
                 let k = nsb0 - r14 + 1;
                 let v = s.list[k];
-                let at = tol() >= (xcur[v] - p.lo[v]).abs() || tol() >= (xcur[v] - p.hi[v]).abs();
+                let at = p.tol >= (xcur[v] - p.lo[v]).abs() || p.tol >= (xcur[v] - p.hi[v]).abs();
                 if at {
                     esi -= 1;
                     s.delcol(k);

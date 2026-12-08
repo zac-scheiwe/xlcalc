@@ -1,7 +1,11 @@
-use xlcalc::{CellAddr, SheetKind, Value, Workbook, XlError};
+use xlcalc_calc::host::BookRef;
+use xlcalc_core::address::CellAddr;
+use xlcalc_core::{Value, XlError};
+use xlcalc_model::workbook::SheetKind;
 
+use crate::abi_state::{FRAMES, OLD_CALL};
 use crate::args;
-use crate::host::{self, Frame, FRAMES};
+use crate::host::{self, Frame};
 use crate::xlfn;
 use crate::xloper::{self, Alloc, Val, Xlmref12, Xloper12, Xlref12, ERR_NA, ERR_VALUE, REF, SREF};
 
@@ -75,11 +79,6 @@ fn keep_in_frame(a: Alloc) {
     });
 }
 
-thread_local! {
-
-    pub(crate) static OLD_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 pub(crate) fn keep_in_frame_old(a: crate::xloper_old::Alloc) {
     FRAMES.with(|f| {
         if let Some(top) = f.borrow_mut().last_mut() {
@@ -90,7 +89,7 @@ pub(crate) fn keep_in_frame_old(a: crate::xloper_old::Alloc) {
 
 struct Ctx {
     inner: std::sync::Arc<host::Inner>,
-    wb: Option<*const Workbook>,
+    wb: Option<*const BookRef<'static>>,
     caller: Option<CellAddr>,
     async_handle: Option<u64>,
     macro_sheet: bool,
@@ -114,7 +113,7 @@ unsafe fn arg_value(ctx: &Ctx, p: *mut Xloper12) -> Option<Value> {
     }
     let x = *p;
     match (ctx.wb, ctx.caller) {
-        (Some(wb), Some(caller)) => Some(args::read(&*wb, caller, &x)),
+        (Some(wb), Some(caller)) => Some(args::read(*wb, caller, &x)),
         _ => xloper::to_value(&x),
     }
 }
@@ -142,7 +141,7 @@ pub(crate) fn dispatch(xlfn: i32, a: &[*mut Xloper12]) -> (i32, Reply) {
                 }
 
                 let block = match (ctx.wb, ctx.caller) {
-                    (Some(wb), Some(c)) => (*wb).array_at(c).map(|(_, r)| r),
+                    (Some(wb), Some(c)) => (*wb).model.array_at(c).map(|(_, r)| r),
                     _ => None,
                 };
                 match ctx.caller {
@@ -222,7 +221,7 @@ unsafe fn call_function(ctx: &Ctx, xlfn: i32, a: &[*mut Xloper12]) -> (i32, Repl
         });
 
         refs.push(if OLD_CALL.with(std::cell::Cell::get) {
-            reference_text(&*wb, caller, &*p)
+            reference_text(*wb, caller, &*p)
         } else {
             None
         });
@@ -234,7 +233,7 @@ unsafe fn call_function(ctx: &Ctx, xlfn: i32, a: &[*mut Xloper12]) -> (i32, Repl
             }
         });
     }
-    match xlfn::call(&*wb, caller, xlfn, &values, &refs, ctx.macro_sheet) {
+    match xlfn::call(*wb, caller, xlfn, &values, &refs, ctx.macro_sheet) {
         xlfn::Outcome::Value(v) => {
             let mut alloc = Alloc::default();
             let x = alloc.convert(&v);
@@ -251,8 +250,8 @@ unsafe fn call_function(ctx: &Ctx, xlfn: i32, a: &[*mut Xloper12]) -> (i32, Repl
     }
 }
 
-unsafe fn reference_text(wb: &Workbook, caller: CellAddr, x: &Xloper12) -> Option<String> {
-    let (sheet, rects): (xlcalc::SheetId, Vec<Xlref12>) = match x.kind() {
+unsafe fn reference_text(wb: BookRef<'_>, caller: CellAddr, x: &Xloper12) -> Option<String> {
+    let (sheet, rects): (xlcalc_core::address::SheetId, Vec<Xlref12>) = match x.kind() {
         SREF => (caller.sheet, vec![x.val.sref.rect]),
         REF => {
             let m = x.val.mref;
@@ -262,13 +261,13 @@ unsafe fn reference_text(wb: &Workbook, caller: CellAddr, x: &Xloper12) -> Optio
             let n = usize::from((*m.refs).count);
             let table = std::ptr::addr_of!((*m.refs).table).cast::<Xlref12>();
             (
-                xlcalc::SheetId(m.sheet.checked_sub(1)? as u32),
+                xlcalc_core::address::SheetId(m.sheet.checked_sub(1)? as u32),
                 (0..n).map(|i| *table.add(i)).collect(),
             )
         }
         _ => return None,
     };
-    let name = wb.sheets().find(|s| s.id == sheet)?.name.to_string();
+    let name = wb.model.sheets().find(|s| s.id == sheet)?.name.to_string();
     let col = |mut c: u32| {
         let mut s = String::new();
         loop {
@@ -335,7 +334,7 @@ unsafe fn evaluate(ctx: &Ctx, a: &[*mut Xloper12]) -> (i32, Reply) {
     };
     if !ctx.macro_sheet {
         if let Value::Text(text) = &arg {
-            return evaluate_on_sheet(&*wb, caller, text);
+            return evaluate_on_sheet(*wb, caller, text);
         }
     }
     let one = |v: &Value| match v {
@@ -348,7 +347,7 @@ unsafe fn evaluate(ctx: &Ctx, a: &[*mut Xloper12]) -> (i32, Reply) {
     let v = match &arg {
         Value::Array(arr) => {
             let data = arr.data.iter().map(one).collect();
-            xlcalc::Array::new(arr.rows, arr.cols, data).into_value()
+            xlcalc_core::Array::new(arr.rows, arr.cols, data).into_value()
         }
         other => one(other),
     };
@@ -357,7 +356,7 @@ unsafe fn evaluate(ctx: &Ctx, a: &[*mut Xloper12]) -> (i32, Reply) {
     (RET_SUCCESS, Reply::Oper(x, Some(alloc)))
 }
 
-fn evaluate_on_sheet(wb: &Workbook, caller: CellAddr, text: &str) -> (i32, Reply) {
+fn evaluate_on_sheet(wb: BookRef<'_>, caller: CellAddr, text: &str) -> (i32, Reply) {
     let mut open = 0i32;
     let mut in_str = false;
     for c in text.chars() {
@@ -374,7 +373,9 @@ fn evaluate_on_sheet(wb: &Workbook, caller: CellAddr, text: &str) -> (i32, Reply
     }
     let mut alloc = Alloc::default();
     let x = match wb.evaluate_text(&full, caller) {
-        xlcalc::Evaluated::Ref(areas) if areas.first().is_some_and(|a| a.sheet == caller.sheet) => {
+        xlcalc_model::evaluated::Evaluated::Ref(areas)
+            if areas.first().is_some_and(|a| a.sheet == caller.sheet) =>
+        {
             let r = areas[0].rect;
             Xloper12::with(
                 Val {
@@ -391,7 +392,7 @@ fn evaluate_on_sheet(wb: &Workbook, caller: CellAddr, text: &str) -> (i32, Reply
                 SREF,
             )
         }
-        xlcalc::Evaluated::Ref(areas) => {
+        xlcalc_model::evaluated::Evaluated::Ref(areas) => {
             let v = areas.first().map_or(Value::Error(XlError::REF), |a| {
                 wb.value(CellAddr {
                     sheet: a.sheet,
@@ -401,7 +402,7 @@ fn evaluate_on_sheet(wb: &Workbook, caller: CellAddr, text: &str) -> (i32, Reply
             });
             alloc.convert(&v)
         }
-        xlcalc::Evaluated::Value(v) => alloc.convert(&v),
+        xlcalc_model::evaluated::Evaluated::Value(v) => alloc.convert(&v),
     };
     (RET_SUCCESS, Reply::Oper(x, Some(alloc)))
 }
@@ -480,7 +481,7 @@ unsafe fn parse_number(ctx: &Ctx, t: &str, at: CellAddr) -> Option<f64> {
 }
 
 fn wrap_1x1(one: Value) -> Value {
-    xlcalc::Array::new(1, 1, vec![one]).into_value()
+    xlcalc_core::Array::new(1, 1, vec![one]).into_value()
 }
 
 unsafe fn coerce_to_mask(ctx: &Ctx, v: Value, mask: u32, at: CellAddr, int: &mut bool) -> Value {
@@ -519,7 +520,7 @@ unsafe fn coerce_to_mask(ctx: &Ctx, v: Value, mask: u32, at: CellAddr, int: &mut
 
         Value::Number(n) => {
             if mask & 2 != 0 {
-                Value::Text(xlcalc::format_general(n).into())
+                Value::Text(xlcalc_core::number::format_general(n).into())
             } else if mask & 0x800 != 0 {
                 match sfix(n) {
                     Some(i) => {
@@ -599,7 +600,7 @@ unsafe fn coerce(ctx: &Ctx, a: &[*mut Xloper12]) -> (i32, Reply) {
         return (RET_INV_COUNT, Reply::Error(ERR_VALUE));
     }
     let at = ctx.caller.unwrap_or(CellAddr {
-        sheet: xlcalc::SheetId(0),
+        sheet: xlcalc_core::address::SheetId(0),
         row: 0,
         col: 0,
     });
@@ -675,12 +676,13 @@ unsafe fn sheet_id(ctx: &Ctx, a: &[*mut Xloper12]) -> (i32, Reply) {
         .first()
         .is_none_or(|&p| p.is_null() || (*p).kind() == xloper::MISSING);
     let found = if omitted {
-        Some((*wb).active_sheet().0 as usize)
+        Some((*wb).model.active_sheet().0 as usize)
     } else {
         let Some(name) = text_arg(ctx, a[0]) else {
             return (RET_INV_XLOPER, Reply::Error(ERR_VALUE));
         };
         (*wb)
+            .model
             .sheets()
             .find(|s| s.name.eq_ignore_ascii_case(&name))
             .filter(|s| !matches!(s.kind, SheetKind::Chart | SheetKind::Module))
@@ -737,15 +739,15 @@ unsafe fn sheet_name(ctx: &Ctx, a: &[*mut Xloper12]) -> (i32, Reply) {
     let sheet = match (*p).kind() {
         SREF => caller.sheet,
         REF => match (*p).val.mref.sheet.checked_sub(1) {
-            Some(i) => xlcalc::SheetId(i as u32),
+            Some(i) => xlcalc_core::address::SheetId(i as u32),
             None => return (RET_INV_XLOPER, Reply::Error(ERR_VALUE)),
         },
         _ => return (RET_INV_XLOPER, Reply::Error(ERR_VALUE)),
     };
-    match (*wb).sheets().find(|s| s.id == sheet) {
+    match (*wb).model.sheets().find(|s| s.id == sheet) {
         Some(s) => (
             RET_SUCCESS,
-            text_oper(&format!("[{}]{}", (*wb).book_name(), s.name)),
+            text_oper(&format!("[{}]{}", (*wb).model.doc().book_name(), s.name)),
         ),
         None => (RET_FAILED, Reply::Error(ERR_VALUE)),
     }

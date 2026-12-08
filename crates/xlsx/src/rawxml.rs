@@ -22,63 +22,244 @@ fn local(s: &str) -> String {
 
 pub fn split(bytes: &[u8]) -> Result<Split, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-    let text = text.trim_start_matches('\u{feff}');
-    let mut rd = Reader::from_str(text);
-    let mut depth = 0usize;
-    let mut root: Option<Tag> = None;
-    let mut kids = Vec::new();
-    let mut start = 0usize;
-    let mut name = String::new();
+    let r = split_ranges(text)?;
+    Ok(Split {
+        root: r.root,
+        kids: r
+            .kids
+            .into_iter()
+            .map(|(name, at)| Kid {
+                name,
+                raw: text[at].to_string(),
+            })
+            .collect(),
+    })
+}
+
+pub fn split_leaving<'a>(bytes: &'a [u8], name: &str) -> Result<(Split, Option<&'a str>), String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let r = split_ranges(text)?;
+    let mut first = None;
+    let kids = r
+        .kids
+        .into_iter()
+        .map(|(n, at)| {
+            let raw = if n == name {
+                first.get_or_insert(&text[at]);
+                String::new()
+            } else {
+                text[at].to_string()
+            };
+            Kid { name: n, raw }
+        })
+        .collect();
+    Ok((Split { root: r.root, kids }, first))
+}
+
+pub fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    use rayon::prelude::*;
+    const PIECE: usize = 1 << 20;
+    if hay.len() < 4 * PIECE || needle.is_empty() {
+        return memchr::memmem::find(hay, needle).is_some();
+    }
+    let finder = memchr::memmem::Finder::new(needle);
+    (0..hay.len().div_ceil(PIECE)).into_par_iter().any(|i| {
+        let a = i * PIECE;
+        let b = (a + PIECE + needle.len() - 1).min(hay.len());
+        finder.find(&hay[a..b]).is_some()
+    })
+}
+
+#[derive(Clone)]
+pub struct Ranges {
+    pub root: Tag,
+    pub kids: Vec<(String, std::ops::Range<usize>)>,
+}
+
+pub fn split_ranges(text: &str) -> Result<Ranges, String> {
+    let mut st = SplitState::new(text);
+    match split_more(text, 0, &mut st, true, None)? {
+        Step::Done => st.into_ranges(),
+
+        Step::More | Step::Stopped(_) => Err("unexpected end of XML".into()),
+    }
+}
+
+pub(crate) struct SplitState {
+    base: usize,
+    depth: usize,
+
+    inside: bool,
+    root: Option<Tag>,
+    pub(crate) kids: Vec<(String, std::ops::Range<usize>)>,
+
+    pub(crate) end: Option<usize>,
+}
+
+pub(crate) enum Step {
+    Done,
+
+    More,
+
+    Stopped(usize),
+}
+
+impl SplitState {
+    pub(crate) fn new(text: &str) -> SplitState {
+        let bom = text.len() - text.trim_start_matches('\u{feff}').len();
+        SplitState::at(bom)
+    }
+
+    pub(crate) fn at(at: usize) -> SplitState {
+        SplitState {
+            base: at,
+            depth: 0,
+            inside: false,
+            root: None,
+            kids: Vec::new(),
+            end: None,
+        }
+    }
+
+    pub(crate) fn base(&self) -> usize {
+        self.base
+    }
+
+    pub(crate) fn ranges(&self) -> Option<Ranges> {
+        Some(Ranges {
+            root: self.root.clone()?,
+            kids: self.kids.clone(),
+        })
+    }
+
+    pub(crate) fn into_ranges(self) -> Result<Ranges, String> {
+        Ok(Ranges {
+            root: self.root.ok_or("no root element")?,
+            kids: self.kids,
+        })
+    }
+}
+
+pub(crate) fn split_more(
+    text: &str,
+    off: usize,
+    st: &mut SplitState,
+    last: bool,
+    stop: Option<&str>,
+) -> Result<Step, String> {
+    let at = |p: usize| p - off;
+    let new_reader = |base: usize, inside: bool| {
+        let mut rd = Reader::from_str(&text[base - off..]);
+
+        rd.config_mut().allow_unmatched_ends = inside;
+        rd
+    };
+
+    let mut saved = (
+        st.base,
+        st.depth,
+        st.inside,
+        st.root.is_some(),
+        st.kids.len(),
+    );
+    let mut rd = new_reader(st.base, st.inside);
+    let more = |st: &mut SplitState, saved: (usize, usize, bool, bool, usize)| {
+        (st.base, st.depth, st.inside) = (saved.0, saved.1, saved.2);
+        if !saved.3 {
+            st.root = None;
+        }
+        st.kids.truncate(saved.4);
+        Ok(Step::More)
+    };
+
+    let mut finder: Option<memchr::memmem::Finder<'static>> = None;
     loop {
-        let before = rd.buffer_position() as usize;
-        let ev = rd.read_event().map_err(|e| e.to_string())?;
-        let after = rd.buffer_position() as usize;
+        let before = st.base + rd.buffer_position() as usize;
+        let ev = match rd.read_event() {
+            Ok(ev) => ev,
+            Err(_) if !last => return more(st, saved),
+            Err(e) => return Err(e.to_string()),
+        };
+        let after = st.base + rd.buffer_position() as usize;
         match ev {
             Event::Start(e) => {
-                if depth == 0 {
-                    root = Some(Tag::parse(&text[before..after])?);
-                } else if depth == 1 {
-                    start = before;
-                    name = local(e.name().as_ref());
+                if st.depth == 0 {
+                    st.root = Some(Tag::parse(&text[at(before)..at(after)])?);
+                } else if st.depth == 1 {
+                    let qname = e.name().as_ref().to_string();
+                    let name = local(&qname);
+                    if stop == Some(name.as_str()) {
+                        return Ok(Step::Stopped(before));
+                    }
+
+                    let found = matches!(name.as_str(), "row" | "sheetData")
+                        .then(|| {
+                            let same = finder.as_ref().is_some_and(|f| {
+                                let n = f.needle();
+                                n.len() == qname.len() + 3 && &n[2..n.len() - 1] == qname.as_bytes()
+                            });
+                            if !same {
+                                let end = format!("</{qname}>");
+                                finder =
+                                    Some(memchr::memmem::Finder::new(end.as_bytes()).into_owned());
+                            }
+                            let f = finder.as_ref()?;
+                            f.find(&text.as_bytes()[at(after)..])
+                                .map(|i| after + i + f.needle().len())
+                        })
+                        .flatten();
+                    let stop = match found {
+                        Some(stop) => stop,
+
+                        None if !last && matches!(name.as_str(), "row" | "sheetData") => {
+                            return more(st, saved);
+                        }
+                        None => {
+                            let end = e.to_end().into_owned();
+                            match rd.read_to_end(end.name()) {
+                                Ok(_) => {}
+                                Err(_) if !last => return more(st, saved),
+                                Err(e) => return Err(e.to_string()),
+                            }
+                            st.base + rd.buffer_position() as usize
+                        }
+                    };
+                    st.kids.push((name, before..stop));
+                    if found.is_some() {
+                        st.base = stop;
+                        st.inside = true;
+                        rd = new_reader(st.base, true);
+                        saved = (st.base, st.depth, true, st.root.is_some(), st.kids.len());
+                    }
+                    continue;
                 }
-                depth += 1;
+                st.depth += 1;
             }
             Event::Empty(e) => {
-                if depth == 0 {
-                    let mut t = Tag::parse(&text[before..after])?;
+                if st.depth == 0 {
+                    let mut t = Tag::parse(&text[at(before)..at(after)])?;
                     t.empty = false;
-                    return Ok(Split {
-                        root: t,
-                        kids: Vec::new(),
-                    });
+                    st.root = Some(t);
+                    st.kids.clear();
+                    st.end = Some(after);
+                    return Ok(Step::Done);
                 }
-                if depth == 1 {
-                    kids.push(Kid {
-                        name: local(e.name().as_ref()),
-                        raw: text[before..after].to_string(),
-                    });
+                if st.depth == 1 {
+                    st.kids.push((local(e.name().as_ref()), before..after));
                 }
             }
             Event::End(_) => {
-                depth = depth.checked_sub(1).ok_or("unbalanced XML")?;
-                if depth == 1 {
-                    kids.push(Kid {
-                        name: std::mem::take(&mut name),
-                        raw: text[start..after].to_string(),
-                    });
-                }
-                if depth == 0 {
-                    break;
+                st.depth = st.depth.checked_sub(1).ok_or("unbalanced XML")?;
+                if st.depth == 0 {
+                    st.end = Some(after);
+                    return Ok(Step::Done);
                 }
             }
+            Event::Eof if !last => return more(st, saved),
             Event::Eof => return Err("unexpected end of XML".into()),
             _ => {}
         }
     }
-    Ok(Split {
-        root: root.ok_or("no root element")?,
-        kids,
-    })
 }
 
 impl Split {
@@ -112,10 +293,35 @@ impl Split {
         self.kids.insert(idx.min(self.kids.len()), kid);
     }
 
-    pub fn write(&self) -> Vec<u8> {
+    pub fn write_without_data(&self) -> Vec<u8> {
         let mut s = String::from(DECL);
         s.push_str(&self.root.open());
-        for k in &self.kids {
+        for k in self.kids.iter().filter(|k| k.name != "sheetData") {
+            s.push_str(&k.raw);
+        }
+        s.push_str(&format!("</{}>", self.root.name));
+        s.into_bytes()
+    }
+
+    pub fn write(&self) -> Vec<u8> {
+        self.write_without("")
+    }
+
+    pub fn write_without(&self, skip: &str) -> Vec<u8> {
+        let size = DECL.len()
+            + self.root.open().len()
+            + self
+                .kids
+                .iter()
+                .filter(|k| k.name != skip)
+                .map(|k| k.raw.len())
+                .sum::<usize>()
+            + self.root.name.len()
+            + 3;
+        let mut s = String::with_capacity(size);
+        s.push_str(DECL);
+        s.push_str(&self.root.open());
+        for k in self.kids.iter().filter(|k| k.name != skip) {
             s.push_str(&k.raw);
         }
         s.push_str("</");
@@ -236,6 +442,10 @@ pub const APP_NS: &str =
 
 pub fn unprefix(bytes: &[u8], ns: &str) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(bytes).ok()?;
+
+    if !root_prefixed(bytes) {
+        return None;
+    }
     let sp = split(bytes).ok()?;
     let (prefix, _) = sp.root.name.split_once(':')?;
     if sp.root.prefix_of(ns).as_deref() != Some(prefix) {
@@ -250,6 +460,18 @@ pub fn unprefix(bytes: &[u8], ns: &str) -> Option<Vec<u8>> {
         out.insert_str(at, &format!(" xmlns=\"{ns}\""));
     }
     Some(out.into_bytes())
+}
+
+fn root_prefixed(bytes: &[u8]) -> bool {
+    let mut rd = Reader::from_reader(bytes);
+    let mut buf = Vec::new();
+    loop {
+        match rd.read_event_into(&mut buf) {
+            Ok(Event::Start(e) | Event::Empty(e)) => return e.name().as_ref().contains(':'),
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => buf.clear(),
+        }
+    }
 }
 
 pub fn head_len(raw: &str) -> Option<usize> {
@@ -305,7 +527,7 @@ pub fn xstring(s: &str) -> String {
             && b[i + 6] == '_';
         if looks_escaped {
             o.push_str("_x005F_");
-        } else if let Some(half) = xlcalc::wide::lone_unit(c) {
+        } else if let Some(half) = xlcalc_core::text::wide::lone_unit(c) {
             o.push_str(&format!("_x{half:04X}_"));
         } else if (c < ' ' && !matches!(c, '\t' | '\n' | '\r'))
             || c == '\u{fffe}'
@@ -366,5 +588,26 @@ mod tests {
             crate::ftext::unescape_xstring(&xstring("_x0041_\u{2}")),
             "_x0041_\u{2}"
         );
+    }
+
+    #[test]
+    fn contains_finds_a_needle_across_pieces() {
+        use super::contains;
+        let n = 9 << 20;
+        let mut hay = vec![b'a'; n];
+        assert!(!contains(&hay, b"xfId=\""));
+        for at in [
+            0,
+            (1 << 20) - 3,
+            (1 << 20) - 6,
+            1 << 20,
+            (5 << 20) - 1,
+            n - 6,
+        ] {
+            hay[at..at + 6].copy_from_slice(b"xfId=\"");
+            assert!(contains(&hay, b"xfId=\""), "at {at}");
+            assert!(!contains(&hay, b"xfId=\"x"), "at {at}");
+            hay[at..at + 6].copy_from_slice(b"aaaaaa");
+        }
     }
 }

@@ -176,7 +176,7 @@ impl Styles {
     pub fn font(&mut self, d: &[u8], cp: u16) -> Result<(), String> {
         let mut c = Cur::new(d);
         let height = c.u16()?;
-        let grbit = c.u16()?;
+        let flags = c.u16()?;
         let icv = c.u16()?;
         let bls = c.u16()?;
         let sss = c.u16()?;
@@ -186,30 +186,30 @@ impl Styles {
         c.u8()?;
         let name = c.short_str(cp)?;
         if self.fonts.is_empty() {
-            let (bold, italic) = (bls >= 700, grbit & 2 != 0);
-            let d = xlcalc::digit_px(&name, u32::from(height), bold, italic);
+            let (bold, italic) = (bls >= 700, flags & 2 != 0);
+            let d = xlcalc_model::colwidth::digit_px(&name, u32::from(height), bold, italic);
             self.normal_digit = Some(d);
         }
         let mut x = String::from("<font>");
         if bls >= 700 {
             x.push_str("<b/>");
         }
-        if grbit & 2 != 0 {
+        if flags & 2 != 0 {
             x.push_str("<i/>");
         }
-        if grbit & 8 != 0 {
+        if flags & 8 != 0 {
             x.push_str("<strike/>");
         }
-        if grbit & 0x40 != 0 {
+        if flags & 0x40 != 0 {
             x.push_str("<condense/>");
         }
-        if grbit & 0x80 != 0 {
+        if flags & 0x80 != 0 {
             x.push_str("<extend/>");
         }
-        if grbit & 0x10 != 0 {
+        if flags & 0x10 != 0 {
             x.push_str("<outline/>");
         }
-        if grbit & 0x20 != 0 {
+        if flags & 0x20 != 0 {
             x.push_str("<shadow/>");
         }
         match uls {

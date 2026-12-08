@@ -19,6 +19,13 @@ enum Res {
     No,
 }
 
+struct RetCall {
+    obj: Option<Expr>,
+    name: String,
+    args: Vec<Arg>,
+    ty: String,
+}
+
 #[derive(Clone)]
 struct Place {
     name: String,
@@ -876,8 +883,7 @@ impl Lower<'_> {
         r
     }
 
-    #[allow(clippy::type_complexity)]
-    fn ret_call(&self, e: &Expr) -> R<Option<(Option<Expr>, String, Vec<Arg>, String)>> {
+    fn ret_call(&self, e: &Expr) -> R<Option<RetCall>> {
         let local = |n: &str| {
             let k = n.to_ascii_lowercase();
             self.vars.contains_key(&k) || self.arrays.contains_key(&k)
@@ -887,23 +893,38 @@ impl Lower<'_> {
             _ => (e, Vec::new()),
         };
         Ok(match &callee.kind {
-            ExprKind::Name(n, _) if !local(n) => self
-                .rets
-                .get(&n.to_ascii_lowercase())
-                .map(|t| (None, n.clone(), args, t.clone())),
+            ExprKind::Name(n, _) if !local(n) => {
+                self.rets.get(&n.to_ascii_lowercase()).map(|t| RetCall {
+                    obj: None,
+                    name: n.clone(),
+                    args,
+                    ty: t.clone(),
+                })
+            }
             ExprKind::Member(obj, n) if self.rets.contains_key(&n.to_ascii_lowercase()) => {
                 if !matches!(self.resolve(callee)?, Res::No) {
                     return Ok(None);
                 }
                 let t = self.rets[&n.to_ascii_lowercase()].clone();
-                Some((obj.as_deref().cloned(), n.clone(), args, t))
+                Some(RetCall {
+                    obj: obj.as_deref().cloned(),
+                    name: n.clone(),
+                    args,
+                    ty: t,
+                })
             }
             _ => None,
         })
     }
 
     fn hoist(&mut self, e: &mut Expr) -> R<()> {
-        let Some((obj, name, mut args, ty)) = self.ret_call(e)? else {
+        let Some(RetCall {
+            obj,
+            name,
+            mut args,
+            ty,
+        }) = self.ret_call(e)?
+        else {
             return Ok(());
         };
         let pos = e.pos;

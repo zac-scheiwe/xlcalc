@@ -1,4 +1,5 @@
-use xlcalc::{Value, Workbook};
+use xlcalc::Workbook;
+use xlcalc_core::Value;
 use xlcalc_om::{flags, Application, BookId, Call};
 use xlcalc_variant::Variant;
 use xlcalc_vba::{ModuleKind, SourceModule};
@@ -39,8 +40,11 @@ fn set(app: &mut Application, a1: &str, formula: &str) {
 
 fn value(app: &Application, book: BookId, a1: &str) -> String {
     let wb = app.engine(book).unwrap();
-    let s = wb.sheet_at(0).id;
-    format!("{:?}", wb.value(xlcalc::parse_cell_ref(wb, a1, s).unwrap()))
+    let s = wb.model.sheet_at(0).id;
+    format!(
+        "{:?}",
+        wb.value(xlcalc_calc::parse_cell_ref_in(wb.model, a1, s).unwrap())
+    )
 }
 
 fn run(app: &mut Application, args: &[Variant]) -> Result<Variant, xlcalc_om::OmError> {
@@ -125,7 +129,7 @@ End Function
     );
     assert_eq!(
         value(&app, book, "A2"),
-        format!("{:?}", Value::Error(xlcalc::XlError::VALUE))
+        format!("{:?}", Value::Error(xlcalc_core::XlError::VALUE))
     );
 
     std::thread::Builder::new()
@@ -184,9 +188,9 @@ fn open_compiles_the_project() {
     let mut app = Application::new();
     let book = open(&mut app, "basic.xlsm");
     let host = app.vba_host(book).expect("a project");
-    assert!(host.function_names().contains(&"ADD2".to_string()));
+    assert!(host.function_names().iter().any(|n| n == "ADD2"));
 
-    assert!(!host.function_names().contains(&"SHEETFN".to_string()));
+    assert!(!host.function_names().iter().any(|n| n == "SHEETFN"));
 
     let w = app.import_warnings(book);
     assert!(w.is_empty(), "{w:?}");

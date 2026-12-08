@@ -1,5 +1,5 @@
-use xlcalc::drawing::{Chart, HeldLabel, Part};
-use xlcalc::{CellAddr, SheetId, Workbook};
+use xlcalc_core::address::{CellAddr, SheetId};
+use xlcalc_model::drawing::{Chart, HeldLabel, Part};
 use xlcalc_variant::Variant;
 
 use crate::app::{Application, BookId};
@@ -39,7 +39,7 @@ impl Area {
     }
 }
 
-fn areas(wb: &Workbook, chart: &Chart) -> Vec<Vec<Area>> {
+fn areas(wb: xlcalc_calc::host::BookRef<'_>, chart: &Chart) -> Vec<Vec<Area>> {
     let hv = HideView::new(wb, chart);
     let all = !chart.visible_only;
     chart
@@ -149,7 +149,7 @@ fn put_label(chart: &mut Chart, k: usize, n: u16, label: HeldLabel) {
     }
 }
 
-pub(crate) fn retrack(wb: &Workbook, chart: &mut Chart) {
+pub(crate) fn retrack(wb: xlcalc_calc::host::BookRef<'_>, chart: &mut Chart) {
     let labelled = chart.series.iter().any(|s| {
         !s.fmt.point_labels.is_empty()
             || !s.fmt.label_texts.is_empty()
@@ -162,7 +162,7 @@ pub(crate) fn retrack(wb: &Workbook, chart: &mut Chart) {
     let all = areas(wb, chart);
     let mut loose = Vec::new();
     for k in 0..chart.series.len() {
-        if matches!(chart.series[k].values, Part::External(_)) {
+        if matches!(chart.series[k].values, Part::External(..)) {
             continue;
         }
         for (n, cell) in std::mem::take(&mut chart.series[k].fmt.label_cells) {
@@ -215,10 +215,11 @@ impl Application<'_> {
             return;
         }
         let Ok(book) = self.book_mut(b) else { return };
-        let sheets: Vec<SheetId> = book.wb.sheets().map(|s| s.id).collect();
+        let sheets: Vec<SheetId> = book.wb.model().sheets().map(|s| s.id).collect();
         for sheet in sheets {
             let charts: Vec<(u32, Chart)> = book
                 .wb
+                .doc()
                 .drawing(sheet)
                 .into_iter()
                 .flat_map(|d| &d.shapes)
@@ -226,9 +227,16 @@ impl Application<'_> {
                 .collect();
             for (id, was) in charts {
                 let mut chart = was.clone();
-                retrack(&book.wb, &mut chart);
+                retrack(book.wb.read(), &mut chart);
                 if chart != was {
-                    if let Some(s) = book.wb.drawing_mut(sheet).get_mut(id) {
+                    if let Some(s) = book
+                        .wb
+                        .own_mut()
+                        .expect("a read-only view book is never borrowed mutably")
+                        .doc_mut()
+                        .drawing_mut(sheet)
+                        .get_mut(id)
+                    {
                         s.chart = Some(chart);
                     }
                 }
@@ -240,8 +248,9 @@ impl Application<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xlcalc::drawing::{Series, SeriesFmt};
-    use xlcalc::Rect;
+    use xlcalc::Workbook;
+    use xlcalc_core::address::Rect;
+    use xlcalc_model::drawing::{Series, SeriesFmt};
 
     fn column(s: SheetId, col: u32) -> Part {
         Part::Refs(vec![(s, Rect::new(1, col, 3, col))])
@@ -263,19 +272,19 @@ mod tests {
                 ..Default::default()
             },
         });
-        retrack(&wb, &mut chart);
+        retrack(wb.book(), &mut chart);
         let cell = Some(CellAddr::new(s, 1, 1));
         assert_eq!(chart.series[0].fmt.label_cells, [(1, cell)]);
         chart.series[0].values = column(s, 2);
-        retrack(&wb, &mut chart);
+        retrack(wb.book(), &mut chart);
         assert!(chart.series[0].fmt.point_labels.is_empty());
         assert_eq!(chart.series[0].fmt.held_labels.len(), 1);
 
         chart.series[0].values = Part::Refs(vec![(s, Rect::new(0, 0, 1, 1))]);
-        retrack(&wb, &mut chart);
+        retrack(wb.book(), &mut chart);
         assert_eq!(chart.series[0].fmt.point_labels, [2]);
         chart.series[0].values = column(s, 1);
-        retrack(&wb, &mut chart);
+        retrack(wb.book(), &mut chart);
         assert_eq!(chart.series[0].fmt.point_labels, [1]);
         assert!(chart.series[0].fmt.held_labels.is_empty());
     }

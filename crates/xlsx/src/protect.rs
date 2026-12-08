@@ -1,7 +1,7 @@
 use crate::package::Package;
 use crate::rawxml::{self, escape_attr};
 use crate::xml::{self, Node};
-use xlcalc::{Rect, SheetId};
+use xlcalc_core::address::{Rect, SheetId};
 
 const ALLOW_ATTRS: [&str; 11] = [
     "formatCells",
@@ -46,7 +46,7 @@ impl PassHash {
                     return false;
                 };
                 let mut buf = salt;
-                buf.extend(xlcalc::wide::units(given).flat_map(u16::to_le_bytes));
+                buf.extend(xlcalc_core::text::wide::units(given).flat_map(u16::to_le_bytes));
                 let mut h = sha512(&buf).to_vec();
                 for i in 0..*spin {
                     h.extend_from_slice(&i.to_le_bytes());

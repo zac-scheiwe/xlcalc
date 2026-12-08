@@ -1,8 +1,7 @@
-use xlcalc::drawing::ShapeKind;
-use xlcalc::{CellAddr, Rect, SheetId};
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_model::drawing::ShapeKind;
 use xlcalc_variant::Variant;
 
-use crate::addr::{max_cols, max_rows};
 use crate::app::{Application, BookId};
 use crate::error::OmError;
 use crate::shapes::{base_name, Item};
@@ -95,7 +94,7 @@ impl Application<'_> {
         };
         let bk = self.book(b)?;
         let controls = bk.controls.get(&s).is_some_and(|c| !c.list.is_empty());
-        if !controls && bk.wb.notes(s).next().is_none() {
+        if !controls && bk.wb.doc().notes(s).next().is_none() {
             return Ok(());
         }
 
@@ -104,15 +103,20 @@ impl Application<'_> {
         let spans: Vec<_> = items
             .iter()
             .filter_map(|&(item, _)| match item {
-                Item::Shape(id) => bk.wb.drawing(s).and_then(|d| d.get(id)).map(|sh| sh.pos),
+                Item::Shape(id) => bk
+                    .wb
+                    .doc()
+                    .drawing(s)
+                    .and_then(|d| d.get(id))
+                    .map(|sh| sh.pos),
                 Item::Control(uid) => bk
                     .controls
                     .get(&s)
                     .and_then(|c| c.list.iter().find(|c| c.uid == uid))
-                    .and_then(|c| bk.wb.control_anchor(s, c.spid)),
+                    .and_then(|c| bk.wb.doc().control_anchor(s, c.spid)),
                 Item::Note(_) => None,
             })
-            .map(|pos| bk.wb.object_span(s, &pos))
+            .map(|pos| bk.wb.model().object_span(s, &pos))
             .collect();
         for &(from, to) in copied {
             let on = spans.iter().any(|&(r0, c0, r1, c1)| {
@@ -139,29 +143,34 @@ impl Application<'_> {
         let mut out = Vec::new();
         for (item, _) in items {
             let found = match item {
-                Item::Shape(id) => bk.wb.drawing(s).and_then(|d| d.get(id)).and_then(|sh| {
-                    let slicer = matches!(sh.kind, ShapeKind::Slicer | ShapeKind::Timeline);
-                    let takes = !slicer && !(protected && sh.locked) && sh.pos.placement() != 3;
-                    takes.then_some(sh.pos)
-                }),
+                Item::Shape(id) => bk
+                    .wb
+                    .doc()
+                    .drawing(s)
+                    .and_then(|d| d.get(id))
+                    .and_then(|sh| {
+                        let slicer = matches!(sh.kind, ShapeKind::Slicer | ShapeKind::Timeline);
+                        let takes = !slicer && !(protected && sh.locked) && sh.pos.placement() != 3;
+                        takes.then_some(sh.pos)
+                    }),
                 Item::Control(uid) => bk
                     .controls
                     .get(&s)
                     .and_then(|c| c.list.iter().find(|c| c.uid == uid))
                     .filter(|c| c.c.placement != 3 && !(protected && c.c.locked))
-                    .and_then(|c| bk.wb.control_anchor(s, c.spid)),
+                    .and_then(|c| bk.wb.doc().control_anchor(s, c.spid)),
                 Item::Note(_) => None,
             };
             let Some(pos) = found else {
                 continue;
             };
-            let (r0, c0, r1, c1) = bk.wb.object_span(s, &pos);
+            let (r0, c0, r1, c1) = bk.wb.model().object_span(s, &pos);
             let near = r0 + 1 >= src.r0 && c0 + 1 >= src.c0 && r1 <= src.r1 + 1 && c1 <= src.c1 + 1;
             let touches = r0 <= src.r1 && r1 >= src.r0 && c0 <= src.c1 && c1 >= src.c0;
-            let stays = on(r0, by.0, max_rows())
-                && on(r1, by.0, max_rows())
-                && on(c0, by.1, max_cols())
-                && on(c1, by.1, max_cols());
+            let stays = on(r0, by.0, self.grid.rows())
+                && on(r1, by.0, self.grid.rows())
+                && on(c0, by.1, self.grid.cols())
+                && on(c1, by.1, self.grid.cols());
             if near && touches && stays {
                 out.push(item);
             }
@@ -178,6 +187,7 @@ impl Application<'_> {
                 Item::Shape(id) => {
                     shown |= bk
                         .wb
+                        .doc()
                         .drawing(s)
                         .and_then(|d| d.get(id))
                         .is_some_and(|sh| sh.visible);
@@ -244,8 +254,12 @@ impl Application<'_> {
                     .and_then(|c| c.list.iter().find(|c| c.uid == uid))
                     .map(|c| c.spid);
                 if let Some(spid) = spid {
-                    if let Some(pos) = bk.wb.control_anchor(s, spid) {
-                        bk.wb.control_anchor_put(s, spid, pos.shifted(by.0, by.1));
+                    if let Some(pos) = bk.wb.doc().control_anchor(s, spid) {
+                        bk.wb.own_mut()?.doc_mut().control_anchor_put(
+                            s,
+                            spid,
+                            pos.shifted(by.0, by.1),
+                        );
                     }
                 }
             }

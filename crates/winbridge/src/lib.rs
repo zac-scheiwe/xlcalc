@@ -1,6 +1,7 @@
 #![cfg(windows)]
 #![allow(clippy::missing_safety_doc)]
 
+mod abi_state;
 pub mod marshal;
 pub mod proxy;
 pub mod registry;
@@ -10,17 +11,15 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 
 use marshal::{Objects, RawVariant};
-use windows::core::{Interface, GUID, HSTRING, PCWSTR};
+use windows::core::{IUnknown, Interface, GUID, HSTRING, PCWSTR};
 use windows::Win32::System::Com::{
     CLSIDFromProgID, CoCreateInstance, CoInitializeEx, IDispatch, CLSCTX_ALL,
     COINIT_APARTMENTTHREADED, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT,
     DISPATCH_PROPERTYPUTREF, DISPPARAMS, EXCEPINFO,
 };
 use windows::Win32::System::Variant::VARIANT;
+use xlcalc_stack::on_thread_stack;
 use xlcalc_variant::{ObjectId, Variant};
-
-pub use windows::core::IUnknown;
-pub use xlcalc_stack::on_thread_stack;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {

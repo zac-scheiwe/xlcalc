@@ -1,5 +1,5 @@
-use xlcalc::drawing::{pt_to_emu, Shape, ShapeKind};
-use xlcalc::{Rect, SheetId};
+use xlcalc_core::address::{Rect, SheetId};
+use xlcalc_model::drawing::{pt_to_emu, Shape, ShapeKind};
 use xlcalc_variant::Variant;
 
 use super::{base_name, DrawRef};
@@ -15,7 +15,9 @@ pub(crate) struct ShapeClip {
     pub size: (i64, i64),
     pub base: &'static str,
 
-    pub slicer: Option<xlcalc::slicer::SlicerClip>,
+    pub slicer: Option<xlcalc_model::workbook::slicer_data::SlicerClip>,
+
+    pub links: Vec<crate::chart_copy::Carried>,
 }
 
 impl Application<'_> {
@@ -31,13 +33,18 @@ impl Application<'_> {
             return Err(unsupported("Shape", m));
         }
         let base = base_name(&sh.kind);
-        let slicer = self.book(r.book)?.wb.slicer_clip(r.sheet, r.id);
+        let book = self.book(r.book)?;
+        let slicer = book.wb.doc().slicer_clip(r.sheet, r.id);
+        let links = sh.chart.as_ref().map_or_else(Vec::new, |c| {
+            crate::chart_copy::take_links(self.grid, book.wb.read(), &book.name, &mut c.clone())
+        });
         self.shape_clip = Some(ShapeClip {
             src: (r.book, r.sheet, r.id),
             shape: sh,
             size,
             base,
             slicer,
+            links,
         });
 
         self.clip = None;
@@ -62,12 +69,16 @@ impl Application<'_> {
         let (ds, corner) = match dest {
             Some((ds, r)) => (ds, (r.r0, r.c0)),
             None => {
-                let sel = self.book(b)?.wb.selection_of(s);
+                let sel = self.book(b)?.wb.model().selection_of(s);
                 let first = sel.areas.first().map_or((0, 0), |r| (r.r0, r.c0));
                 (s, first)
             }
         };
-        let (bx, by) = self.book(b)?.wb.cell_corner_emu(ds, corner.0, corner.1);
+        let (bx, by) = self
+            .book(b)?
+            .wb
+            .read()
+            .cell_corner_emu(ds, corner.0, corner.1);
         let key = (b, ds, bx, by);
         let same = self.paste_source == Some(clip.src);
         let step = pt_to_emu(12.0);
@@ -77,10 +88,14 @@ impl Application<'_> {
             None => (bx, by),
         };
         let at = (x, y, clip.size.0, clip.size.1);
-        let id = self.draw_wb(b)?.paste_shape(ds, &clip.shape, clip.base, at);
+        let mut shape = clip.shape.clone();
+        if let Some(c) = shape.chart.as_mut().filter(|_| b != clip.src.0) {
+            crate::chart_copy::put_links(self.book(b)?.wb.read(), ds, c, clip.links.clone());
+        }
+        let id = self.draw_wb(b)?.paste_shape(ds, &shape, clip.base, at);
 
         if let Some(slicer) = clip.slicer.as_ref().filter(|_| b == clip.src.0) {
-            self.draw_wb(b)?.slicer_paste(slicer, ds, id);
+            xlcalc_commands::slicer::slicer_paste(self.draw_wb(b)?, slicer, ds, id);
         }
         self.paste_chain.insert(key, (x, y));
         self.paste_source = Some(clip.src);

@@ -26,7 +26,7 @@ impl Node {
     }
 }
 
-fn local(name: &str) -> String {
+pub(crate) fn local(name: &str) -> String {
     let s = name;
     match s.rsplit_once(':') {
         Some((_, l)) => l.to_string(),
@@ -34,7 +34,7 @@ fn local(name: &str) -> String {
     }
 }
 
-fn element(e: &quick_xml::events::BytesStart) -> Result<Node, String> {
+pub(crate) fn element(e: &quick_xml::events::BytesStart) -> Result<Node, String> {
     let mut n = Node {
         name: local(e.name().as_ref()),
         ..Node::default()
@@ -53,6 +53,21 @@ fn element(e: &quick_xml::events::BytesStart) -> Result<Node, String> {
         n.attrs.push((key, v));
     }
     Ok(n)
+}
+
+pub(crate) fn ref_char(r: &quick_xml::events::BytesRef<'_>) -> Result<char, String> {
+    let name = r.xml10_content();
+    Ok(match &*name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        _ => r
+            .resolve_char_ref()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("unknown entity &{name};"))?,
+    })
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Node, String> {
@@ -79,18 +94,7 @@ pub fn parse(bytes: &[u8]) -> Result<Node, String> {
                 stack.last_mut().unwrap().text.push_str(&s);
             }
             Event::GeneralRef(r) => {
-                let name = r.xml10_content();
-                let ch = match &*name {
-                    "amp" => '&',
-                    "lt" => '<',
-                    "gt" => '>',
-                    "quot" => '"',
-                    "apos" => '\'',
-                    _ => r
-                        .resolve_char_ref()
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("unknown entity &{name};"))?,
-                };
+                let ch = ref_char(&r)?;
                 stack.last_mut().unwrap().text.push(ch);
             }
             Event::Eof => break,
@@ -103,4 +107,88 @@ pub fn parse(bytes: &[u8]) -> Result<Node, String> {
         return Err("malformed XML".into());
     }
     Ok(root.kids.remove(0))
+}
+
+pub(crate) const BIG: usize = 1 << 20;
+
+pub fn parse_big(bytes: &[u8]) -> Result<Node, String> {
+    parse_big_with(bytes, false).map(|(n, _)| n)
+}
+
+pub fn parse_sheet(bytes: &[u8]) -> Result<(Node, Vec<&str>), String> {
+    parse_big_with(bytes, true)
+}
+
+fn parse_big_with(bytes: &[u8], keep_rows: bool) -> Result<(Node, Vec<&str>), String> {
+    if bytes.len() < BIG {
+        return Ok((parse(bytes)?, Vec::new()));
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Ok((parse(bytes)?, Vec::new()));
+    };
+    let Ok(split) = crate::rawxml::split_ranges(text) else {
+        return Ok((parse(bytes)?, Vec::new()));
+    };
+    tree_of_split(text, &split, keep_rows, &|raw| {
+        crate::rawxml::split_ranges(raw)
+    })
+    .map(|(n, rows, _)| (n, rows))
+}
+
+type KidTree<'t> = Result<(Node, Vec<&'t str>, bool), String>;
+
+pub(crate) fn tree_of_split<'t>(
+    text: &'t str,
+    split: &crate::rawxml::Ranges,
+    keep_rows: bool,
+    inner: &(dyn Fn(&'t str) -> Result<crate::rawxml::Ranges, String> + Sync),
+) -> Result<(Node, Vec<&'t str>, bool), String> {
+    use rayon::prelude::*;
+    let head =
+        |tag: &crate::rawxml::Tag| parse(format!("{}</{}>", tag.open(), tag.name).as_bytes());
+    let mut root = head(&split.root)?;
+
+    let keep_rows = keep_rows && split.kids.iter().filter(|(n, _)| n == "sheetData").count() == 1;
+    let kids: Vec<KidTree<'t>> = split
+        .kids
+        .par_iter()
+        .map(|(name, at)| {
+            let raw = &text[at.clone()];
+            if raw.len() < BIG {
+                return Ok((parse(raw.as_bytes())?, Vec::new(), false));
+            }
+            let Ok(inner) = inner(raw) else {
+                return Ok((parse(raw.as_bytes())?, Vec::new(), false));
+            };
+            let mut node = head(&inner.root)?;
+            let rows_out = keep_rows && name == "sheetData";
+            let mut rows = Vec::new();
+            if rows_out {
+                rows = inner
+                    .kids
+                    .iter()
+                    .filter(|(n, _)| n == "row")
+                    .map(|(_, r)| &raw[r.clone()])
+                    .collect();
+            }
+            node.kids = inner
+                .kids
+                .par_iter()
+                .filter(|(n, _)| !rows_out || n != "row")
+                .map(|(_, r)| parse(raw[r.clone()].as_bytes()))
+                .collect::<Result<_, _>>()?;
+            Ok((node, rows, rows_out))
+        })
+        .collect();
+    let mut rows = Vec::new();
+    let mut out = false;
+    for k in kids {
+        let (node, r, o) = k?;
+        root.kids.push(node);
+        out |= o;
+        if !r.is_empty() {
+            rows = r;
+        }
+    }
+    Ok((root, rows, out))
 }

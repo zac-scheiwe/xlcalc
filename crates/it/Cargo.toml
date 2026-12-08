@@ -1,0 +1,29 @@
+[package]
+name = "xlcalc-it"
+description = "Cross-crate tests and examples: the xlsx reader and writer, the data commands and the pivot caches over the engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+xlcalc.workspace = true
+xlcalc-commands.workspace = true
+xlcalc-core.workspace = true
+xlcalc-model.workspace = true
+xlcalc-xlsx = { path = "../xlsx", version = "0.7.0" }
+
+[dev-dependencies]
+mimalloc.workspace = true
+xlcalc-calc.workspace = true
+xlcalc-formula.workspace = true
+xlcalc-numfmt.workspace = true
+xlcalc-parser.workspace = true
+xlcalc-pivot.workspace = true
+xlcalc-vbaproject = { path = "../vbaproject", version = "0.7.0" }
+serde_json.workspace = true
+quick-xml = "=0.42.0"
+rayon = "1.10"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+crc32fast = "1"
+zip = { version = "=9.1.3", default-features = false, features = ["deflate"] }

@@ -1,7 +1,7 @@
-use xlcalc::drawing::{
+use xlcalc_core::style::{Theme, PALETTE as XL_PALETTE};
+use xlcalc_model::drawing::{
     Chart, DataLabels, ErrorBars, Part, PointText, Series, SeriesFmt, Trendline,
 };
-use xlcalc::style::{Theme, PALETTE as XL_PALETTE};
 use xlcalc_variant::Variant;
 
 use crate::app::{unsupported, Application};
@@ -187,7 +187,7 @@ impl Application<'_> {
         a: &Args,
     ) -> Option<Result<Variant, OmError>> {
         let put = m.kind == InvokeKind::Put || m.kind == InvokeKind::PutRef;
-        let theme = self.book(r.book).ok()?.wb.style_table().theme.clone();
+        let theme = self.book(r.book).ok()?.wb.doc().style_table().theme.clone();
         let ser = c.series.get(k)?;
         let t = ser.chart_type;
         let cl = cls(t);
@@ -344,10 +344,10 @@ impl Application<'_> {
                     let n = crate::controls::num_arg(i, a.lcid)? as u16;
                     let wb = &self.book(r.book)?.wb;
 
-                    let count = if matches!(*wb.resolve_part(&ser.values), Part::Dead) {
+                    let count = if matches!(*wb.read().resolve_part(&ser.values), Part::Dead) {
                         1
                     } else {
-                        part_values(wb, &ser.values).len()
+                        part_values(wb.read(), &ser.values).len()
                     };
                     if n < 1 || n as usize > count {
                         return Err(crate::shapes::out_of_bounds());
@@ -444,7 +444,7 @@ impl Application<'_> {
         a: &Args,
     ) -> Result<Variant, OmError> {
         let put = m.kind == InvokeKind::Put || m.kind == InvokeKind::PutRef;
-        let theme = self.book(r.book)?.wb.style_table().theme.clone();
+        let theme = self.book(r.book)?.wb.doc().style_table().theme.clone();
         let c = self.chart_of(r)?;
         let ku = sub.series().unwrap_or(0) as usize;
         let ser = c
@@ -858,7 +858,7 @@ impl Application<'_> {
         else {
             return Err(no_labels_err(ser.fmt.point_labels.is_empty()));
         };
-        let count = part_values(&self.book(r.book)?.wb, &ser.values).len();
+        let count = part_values(self.book(r.book)?.wb.read(), &ser.values).len();
         let flag = |name: &str| -> Option<bool> {
             Some(match name {
                 "ShowValue" => l.show_value,
@@ -929,10 +929,10 @@ impl Application<'_> {
                 self.chart_edit(r, |_, ch| {
                     let key = format!("{slot}.Separator");
                     match v {
-                        Some(v) => ch.bag.insert(key, xlcalc::drawing::BagVal::S(v)),
+                        Some(v) => ch.bag.insert(key, xlcalc_model::drawing::BagVal::S(v)),
 
                         None if matches!(sub, Sub::SerLabel(..)) => {
-                            ch.bag.insert(key, xlcalc::drawing::BagVal::I(1))
+                            ch.bag.insert(key, xlcalc_model::drawing::BagVal::I(1))
                         }
                         None => ch.bag.remove(&key),
                     };
@@ -982,7 +982,7 @@ impl Application<'_> {
                     .get(&format!("{slot}.Separator"))
                     .or_else(|| c.bag.get(&format!("DataLabels{ku}.Separator")))
                 {
-                    Some(xlcalc::drawing::BagVal::S(v)) => Variant::Bstr(v.clone()),
+                    Some(xlcalc_model::drawing::BagVal::S(v)) => Variant::Bstr(v.clone()),
                     _ => i4(1),
                 },
             ),
@@ -1040,17 +1040,17 @@ impl Application<'_> {
                     let formula = m.name.starts_with("Formula");
                     match &t.link {
                         Some(p) if formula => {
-                            return link_formula(wb, p, m.name.contains("R1C1"))
+                            return link_formula(self.grid, wb.read(), p, m.name.contains("R1C1"))
                                 .map(Variant::Bstr)
                                 .ok_or_else(|| OmError::exception(0x8000_4005_u32 as i32, None));
                         }
-                        Some(p) if !t.auto => return Ok(Variant::Bstr(link_text(wb, p))),
+                        Some(p) if !t.auto => return Ok(Variant::Bstr(link_text(wb.read(), p))),
                         None if !t.auto => return Ok(Variant::Bstr(t.text.clone())),
                         _ => {}
                     }
                 }
 
-                let hv = crate::charts::HideView::new(wb, c);
+                let hv = crate::charts::HideView::new(wb.read(), c);
                 let vals = crate::charts::part_values_vis(&hv, &ser.values, c.visible_only);
                 let i = n.max(1) as usize - 1;
 
@@ -1058,8 +1058,8 @@ impl Application<'_> {
                     return Ok(Variant::Bstr(String::new()));
                 }
 
-                let cats: Vec<Variant> = match &*wb.resolve_part(&ser.x) {
-                    xlcalc::drawing::Part::Refs(v) => {
+                let cats: Vec<Variant> = match &*wb.read().resolve_part(&ser.x) {
+                    xlcalc_model::drawing::Part::Refs(v) => {
                         let mut out = Vec::new();
                         for (s, rc) in v {
                             for row in rc.r0..=rc.r1 {
@@ -1067,33 +1067,35 @@ impl Application<'_> {
                                     if c.visible_only && (hv.row(*s, row) || hv.col(*s, col)) {
                                         continue;
                                     }
-                                    let a = xlcalc::CellAddr::new(*s, row, col);
-                                    out.push(match crate::charts::cell_variant(&wb.value(a)) {
-                                        Variant::R8(x) => {
-                                            let t = wb.display_text(a);
-                                            Variant::Bstr(if t.is_empty() || t.contains('#') {
-                                                xlcalc::format_general(x)
-                                            } else {
-                                                t
-                                            })
-                                        }
-                                        v => v,
-                                    });
+                                    let a = xlcalc_core::address::CellAddr::new(*s, row, col);
+                                    out.push(
+                                        match crate::charts::cell_variant(&wb.read().value(a)) {
+                                            Variant::R8(x) => {
+                                                let t = wb.read().display_text(a);
+                                                Variant::Bstr(if t.is_empty() || t.contains('#') {
+                                                    xlcalc_core::number::format_general(x)
+                                                } else {
+                                                    t
+                                                })
+                                            }
+                                            v => v,
+                                        },
+                                    );
                                 }
                             }
                         }
                         out
                     }
-                    p => part_values(wb, p),
+                    p => part_values(wb.read(), p),
                 };
                 let mut parts = Vec::new();
                 if l.show_series {
-                    parts.push(crate::chartparts::series_name_text(wb, ku, &ser));
+                    parts.push(crate::chartparts::series_name_text(wb.own()?, ku, &ser));
                 }
                 if l.show_category {
                     parts.push(match cats.get(i) {
                         Some(Variant::Bstr(s)) => s.clone(),
-                        Some(Variant::R8(x)) => xlcalc::format_general(*x),
+                        Some(Variant::R8(x)) => xlcalc_core::number::format_general(*x),
                         _ => (i + 1).to_string(),
                     });
                 }
@@ -1101,7 +1103,7 @@ impl Application<'_> {
                     parts.push(match vals.get(i) {
                         Some(Variant::R8(x)) => match &l.number_format {
                             Some(code) => render_us(code, *x),
-                            None => xlcalc::format_general(*x),
+                            None => xlcalc_core::number::format_general(*x),
                         },
                         _ => String::new(),
                     });
@@ -1124,7 +1126,10 @@ impl Application<'_> {
         }
         let book = self.book(r.book)?;
         let link = match text.strip_prefix('=') {
-            Some(f) => Some(parse_link(&book.wb, r.sheet, f).ok_or_else(OmError::app_defined)?),
+            Some(f) => Some(
+                parse_link(self.grid, book.wb.read(), r.sheet, f)
+                    .ok_or_else(OmError::app_defined)?,
+            ),
             None => None,
         };
         let own = PointText {
@@ -1231,14 +1236,14 @@ impl Application<'_> {
             })
         };
         let sname = match &ser.name {
-            xlcalc::drawing::Part::None => format!("Series{}", ser.number(ku)),
-            xlcalc::drawing::Part::Text(t) => t.clone(),
-            xlcalc::drawing::Part::Name(_) => {
-                crate::chartparts::series_name_text(&self.book(r.book)?.wb, ku, ser)
+            xlcalc_model::drawing::Part::None => format!("Series{}", ser.number(ku)),
+            xlcalc_model::drawing::Part::Text(t) => t.clone(),
+            xlcalc_model::drawing::Part::Name(_) => {
+                crate::chartparts::series_name_text(self.book(r.book)?.wb.own()?, ku, ser)
             }
-            p => match part_values(&self.book(r.book)?.wb, p).first() {
+            p => match part_values(self.book(r.book)?.wb.read(), p).first() {
                 Some(Variant::Bstr(s)) => s.clone(),
-                Some(Variant::R8(n)) => xlcalc::format_general(*n),
+                Some(Variant::R8(n)) => xlcalc_core::number::format_general(*n),
                 _ => String::new(),
             },
         };
@@ -1296,7 +1301,7 @@ impl Application<'_> {
                 if tl.kind != 6 {
                     return Err(OmError::exception(0x800A_03EC_u32 as i32, None));
                 }
-                let ccat = part_values(&self.book(r.book)?.wb, &ser.values).len() as i32;
+                let ccat = part_values(self.book(r.book)?.wb.read(), &ser.values).len() as i32;
                 if v < 2 || v >= ccat {
                     return Err(range_err("Parameter not valid"));
                 }
@@ -1355,7 +1360,7 @@ fn back_limit(app: &Application<'_>, r: &DrawRef, ser: &Series) -> f64 {
         return 0.5;
     }
     let Ok(b) = app.book(r.book) else { return 0.5 };
-    part_values(&b.wb, &ser.x)
+    part_values(b.wb.read(), &ser.x)
         .iter()
         .filter_map(|v| {
             if let Variant::R8(x) = v {
@@ -1405,7 +1410,13 @@ fn default_label_pos(t: i32) -> i32 {
 }
 
 fn render_us(code: &str, x: f64) -> String {
-    xlcalc::NumberFormat::parse(code)
-        .and_then(|f| f.format_number(x, &xlcalc::Locale::en_us(), xlcalc::DateSystem::D1900))
-        .map_or_else(|_| xlcalc::format_general(x), |r| r.text)
+    xlcalc_numfmt::NumberFormat::parse(code)
+        .and_then(|f| {
+            f.format_number(
+                x,
+                &xlcalc_core::locale::Locale::en_us(),
+                xlcalc_core::datetime::DateSystem::D1900,
+            )
+        })
+        .map_or_else(|_| xlcalc_core::number::format_general(x), |r| r.text)
 }

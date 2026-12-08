@@ -1,4 +1,4 @@
-use xlcalc::{SheetId, Workbook};
+use xlcalc_core::address::SheetId;
 
 use crate::window::SheetView;
 
@@ -21,12 +21,12 @@ impl<'a> Lines<'a> {
         }
     }
 
-    pub(crate) fn rows(wb: &'a Workbook, sheet: SheetId) -> Self {
-        Lines::new(move |n| wb.row_hidden(sheet, n - 1), 1_048_576)
+    pub(crate) fn rows(wb: xlcalc_calc::host::BookRef<'a>, sheet: SheetId) -> Self {
+        Lines::new(move |n| wb.model.row_hidden(sheet, n - 1), 1_048_576)
     }
 
-    pub(crate) fn cols(wb: &'a Workbook, sheet: SheetId) -> Self {
-        Lines::new(move |n| wb.col_hidden(sheet, n - 1), 16_384)
+    pub(crate) fn cols(wb: xlcalc_calc::host::BookRef<'a>, sheet: SheetId) -> Self {
+        Lines::new(move |n| wb.model.col_hidden(sheet, n - 1), 16_384)
     }
 
     fn size(&self, n: u32) -> f64 {

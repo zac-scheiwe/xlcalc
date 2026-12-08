@@ -1,0 +1,11 @@
+[package]
+name = "xlcalc-numfmt"
+description = "Excel number formats for the xlcalc engine: parsing format codes and rendering values"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+xlcalc-core.workspace = true
+smallvec.workspace = true

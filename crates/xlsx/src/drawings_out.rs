@@ -4,25 +4,27 @@ use crate::drawings::{
 use crate::package::{dir_of, relative, Package, Rel};
 use crate::rawxml::{self, escape_attr, escape_text, Tag};
 use std::collections::BTreeSet;
-use xlcalc::drawing::{
-    literal_items, unquoted_item, Anchor, Chart, ChartAxis, NameLink, Part, Pos, Shape, ShapeKind,
+use xlcalc_core::address::{Rect, SheetId};
+use xlcalc_model::drawing::{
+    literal_items, unquoted_item, Anchor, BagVal, Chart, ChartAxis, NameLink, Part, Pos, Shape,
+    ShapeKind,
 };
-use xlcalc::{Rect, SheetId, Workbook};
+use xlcalc_model::{workbook::Model, SaveData};
 
 fn abs_cell(r: u32, c: u32) -> String {
-    format!("${}${}", xlcalc::col_to_letters(c), r + 1)
+    format!("${}${}", xlcalc_core::address::col_to_letters(c), r + 1)
 }
 
-fn areas_text(wb: &Workbook, areas: &[(SheetId, Rect)]) -> String {
+fn areas_text(md: &Model, areas: &[(SheetId, Rect)]) -> String {
     let one = |(s, r): &(SheetId, Rect)| {
-        let name = wb.sheet(*s).map_or(String::new(), |x| x.name.clone());
+        let name = md.sheet(*s).map_or(String::new(), |x| x.name.clone());
         let cells = if r.r0 == r.r1 && r.c0 == r.c1 {
             abs_cell(r.r0, r.c0)
         } else {
             format!("{}:{}", abs_cell(r.r0, r.c0), abs_cell(r.r1, r.c1))
         };
-        let sheet = xlcalc::testing::sheet_name_text(&name);
-        xlcalc::stored_formula_text(&format!("{sheet}!{cells}"))
+        let sheet = xlcalc_parser::print::sheet_name_text(&name);
+        xlcalc_parser::print::stored_formula_text(&format!("{sheet}!{cells}"))
     };
     let v: Vec<String> = areas.iter().map(one).collect();
     if v.len() == 1 {
@@ -32,12 +34,12 @@ fn areas_text(wb: &Workbook, areas: &[(SheetId, Rect)]) -> String {
     }
 }
 
-fn cache(wb: &Workbook, areas: &[(SheetId, Rect)], numeric: bool) -> String {
+fn cache(md: &Model, areas: &[(SheetId, Rect)], numeric: bool) -> String {
     let mut pts = Vec::new();
     for (s, r) in areas {
         for row in r.r0..=r.r1 {
             for col in r.c0..=r.c1 {
-                pts.push(cell_cache(wb, *s, row, col));
+                pts.push(cell_cache(md, *s, row, col));
             }
         }
     }
@@ -59,12 +61,12 @@ fn cache(wb: &Workbook, areas: &[(SheetId, Rect)], numeric: bool) -> String {
     out
 }
 
-fn all_numbers(wb: &Workbook, areas: &[(SheetId, Rect)]) -> bool {
+fn all_numbers(md: &Model, areas: &[(SheetId, Rect)]) -> bool {
     let mut any = false;
     for (s, r) in areas {
         for row in r.r0..=r.r1 {
             for col in r.c0..=r.c1 {
-                match cell_cache(wb, *s, row, col) {
+                match cell_cache(md, *s, row, col) {
                     Some((false, _)) => return false,
                     Some(_) => any = true,
                     None => {}
@@ -75,28 +77,28 @@ fn all_numbers(wb: &Workbook, areas: &[(SheetId, Rect)]) -> bool {
     any
 }
 
-fn name_text(wb: &Workbook, n: &NameLink) -> String {
-    let name = wb
+fn name_text(md: &Model, n: &NameLink) -> String {
+    let name = md
         .names()
         .get(&n.name, n.scope)
         .map_or(&n.name, |d| &d.name);
     match n.scope {
         None => format!("[0]!{name}"),
         Some(s) => {
-            let sheet = wb.sheet(s).map_or(String::new(), |x| x.name.clone());
-            format!("{}!{name}", xlcalc::testing::sheet_name_text(&sheet))
+            let sheet = md.sheet(s).map_or(String::new(), |x| x.name.clone());
+            format!("{}!{name}", xlcalc_parser::print::sheet_name_text(&sheet))
         }
     }
 }
 
-fn name_cache(wb: &Workbook, p: &Part) -> String {
-    let text = match &*wb.resolve_part(p) {
+fn name_cache(md: &Model, calc: &SaveData, p: &Part) -> String {
+    let text = match calc.resolve_part(p) {
         Part::Refs(a) => a
             .first()
             .map(|&(s, r)| {
                 let cells = (r.c0..=r.c1)
                     .flat_map(|col| (r.r0..=r.r1).map(move |row| (row, col)))
-                    .filter_map(|(row, col)| cell_cache(wb, s, row, col))
+                    .filter_map(|(row, col)| cell_cache(md, s, row, col))
                     .map(|(_, t)| t);
                 cells.collect::<Vec<_>>().join(" ")
             })
@@ -117,24 +119,31 @@ fn str_cache(text: &str) -> String {
     )
 }
 
-fn part_xml(wb: &Workbook, tag: &str, p: &Part, force_num: bool) -> String {
+fn shown_text(shown: &[Option<BagVal>], none: &str) -> String {
+    match shown.first() {
+        Some(Some(BagVal::S(t))) => t.clone(),
+        _ => none.to_string(),
+    }
+}
+
+fn part_xml(md: &Model, calc: &SaveData, tag: &str, p: &Part, force_num: bool) -> String {
     match p {
         Part::None | Part::Dead => String::new(),
         Part::Name(n) => {
-            let cells = wb.resolve_part(p);
-            let areas = match &*cells {
+            let cells = calc.resolve_part(p);
+            let areas = match cells {
                 Part::Refs(a) => Some(a),
                 _ => None,
             };
-            let num = force_num || (tag != "tx" && areas.is_some_and(|a| all_numbers(wb, a)));
+            let num = force_num || (tag != "tx" && areas.is_some_and(|a| all_numbers(md, a)));
             let r = if num { "numRef" } else { "strRef" };
             format!(
                 "<c:{tag}><c:{r}><c:f>{}</c:f>{}</c:{r}></c:{tag}>",
-                escape_text(&name_text(wb, n)),
-                areas.map_or(String::new(), |a| cache(wb, a, num))
+                escape_text(&name_text(md, n)),
+                areas.map_or(String::new(), |a| cache(md, a, num))
             )
         }
-        Part::External(f) => {
+        Part::External(f, _) => {
             let r = if tag == "tx" || !force_num {
                 "strRef"
             } else {
@@ -146,12 +155,12 @@ fn part_xml(wb: &Workbook, tag: &str, p: &Part, force_num: bool) -> String {
             )
         }
         Part::Refs(a) => {
-            let num = force_num || (tag != "tx" && all_numbers(wb, a));
+            let num = force_num || (tag != "tx" && all_numbers(md, a));
             let r = if num { "numRef" } else { "strRef" };
             format!(
                 "<c:{tag}><c:{r}><c:f>{}</c:f>{}</c:{r}></c:{tag}>",
-                escape_text(&areas_text(wb, a)),
-                cache(wb, a, num)
+                escape_text(&areas_text(md, a)),
+                cache(md, a, num)
             )
         }
         Part::Text(t) => {
@@ -194,7 +203,8 @@ fn rich(text: &str, size: Option<u32>) -> String {
 }
 
 fn text_tx(
-    wb: &Workbook,
+    md: &Model,
+    calc: &SaveData,
     link: Option<&Part>,
     text: &str,
     size: Option<u32>,
@@ -203,8 +213,8 @@ fn text_tx(
     match link {
         Some(p @ Part::Name(n)) => format!(
             "<c:tx><c:strRef><c:f>{}</c:f>{}</c:strRef></c:tx>",
-            escape_text(&name_text(wb, n)),
-            name_cache(wb, p)
+            escape_text(&name_text(md, n)),
+            name_cache(md, calc, p)
         ),
         Some(Part::Text(t)) if title => format!(
             "<c:tx><c:strRef><c:f>{}</c:f>{}</c:strRef></c:tx>",
@@ -213,13 +223,15 @@ fn text_tx(
         ),
         Some(Part::Refs(a)) => format!(
             "<c:tx><c:strRef><c:f>{}</c:f>{}</c:strRef></c:tx>",
-            escape_text(&areas_text(wb, a)),
-            cache(wb, a, false)
+            escape_text(&areas_text(md, a)),
+            cache(md, a, false)
         ),
-        Some(Part::External(f)) => format!(
+
+        Some(Part::External(f, shown)) if f.is_empty() => rich(&shown_text(shown, ""), size),
+        Some(Part::External(f, shown)) => format!(
             "<c:tx><c:strRef><c:f>{}</c:f>{}</c:strRef></c:tx>",
             escape_text(f),
-            str_cache("#REF!")
+            str_cache(&shown_text(shown, "#REF!"))
         ),
         Some(Part::Text(t)) => rich(t, size),
         Some(Part::None | Part::Dead) => rich("", size),
@@ -262,7 +274,7 @@ fn num(v: f64) -> String {
 }
 
 fn crosses_xml(c: &Chart, other: &str) -> String {
-    use xlcalc::drawing::BagVal;
+    use xlcalc_model::drawing::BagVal;
     match c.bag.get(&format!("{other}.Crosses")) {
         Some(BagVal::I(-4114)) => match c.bag.get(&format!("{other}.CrossesAt")) {
             Some(BagVal::D(v)) => format!("<c:crossesAt val=\"{}\"/>", num(*v)),
@@ -274,8 +286,10 @@ fn crosses_xml(c: &Chart, other: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn axis_xml(
-    wb: &Workbook,
+    md: &Model,
+    calc: &SaveData,
     a: &ChartAxis,
     kind: &str,
     ids: (u32, u32),
@@ -305,7 +319,7 @@ fn axis_xml(
     if a.has_title {
         s.push_str(&format!(
             "<c:title>{}<c:overlay val=\"0\"/></c:title>",
-            text_tx(wb, a.title_ref.as_ref(), &a.title, None, true)
+            text_tx(md, calc, a.title_ref.as_ref(), &a.title, None, true)
         ));
     }
     s.push_str("<c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"out\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>");
@@ -354,7 +368,14 @@ fn chart_groups(c: &Chart) -> Vec<(i32, i32, Vec<usize>)> {
     groups
 }
 
-fn group_xml(wb: &Workbook, c: &Chart, t: i32, idxs: &[usize], ax_ids: &str) -> String {
+fn group_xml(
+    md: &Model,
+    calc: &SaveData,
+    c: &Chart,
+    t: i32,
+    idxs: &[usize],
+    ax_ids: &str,
+) -> String {
     let (el, dir, grouping) = type_parts(t);
     let scatter = el == "scatterChart" || el == "bubbleChart";
     let mut s = format!("<c:{el}>");
@@ -389,21 +410,26 @@ fn group_xml(wb: &Workbook, c: &Chart, t: i32, idxs: &[usize], ax_ids: &str) -> 
         s.push_str(&format!(
             "<c:ser><c:idx val=\"{i}\"/><c:order val=\"{i}\"/>"
         ));
-        s.push_str(&part_xml(wb, "tx", &ser.name, false));
+        s.push_str(&part_xml(md, calc, "tx", &ser.name, false));
         let texts: Vec<(u16, String)> = ser
             .fmt
             .label_texts
             .iter()
             .filter(|t| !t.auto)
-            .map(|t| (t.point, text_tx(wb, t.link.as_ref(), &t.text, None, false)))
+            .map(|t| {
+                (
+                    t.point,
+                    text_tx(md, calc, t.link.as_ref(), &t.text, None, false),
+                )
+            })
             .collect();
         s.push_str(&crate::serfmt_xml::series_pre(el, st, &ser.fmt, &texts));
         if scatter {
-            s.push_str(&part_xml(wb, "xVal", &ser.x, true));
-            s.push_str(&part_xml(wb, "yVal", &ser.values, true));
+            s.push_str(&part_xml(md, calc, "xVal", &ser.x, true));
+            s.push_str(&part_xml(md, calc, "yVal", &ser.values, true));
         } else {
-            s.push_str(&part_xml(wb, "cat", &ser.x, false));
-            s.push_str(&part_xml(wb, "val", &ser.values, true));
+            s.push_str(&part_xml(md, calc, "cat", &ser.x, false));
+            s.push_str(&part_xml(md, calc, "val", &ser.values, true));
         }
         if el == "lineChart" || el == "scatterChart" {
             s.push_str(&crate::serfmt_xml::smooth(st, &ser.fmt));
@@ -421,7 +447,7 @@ fn group_xml(wb: &Workbook, c: &Chart, t: i32, idxs: &[usize], ax_ids: &str) -> 
     s
 }
 
-pub(crate) fn chart_xml(wb: &Workbook, c: &Chart) -> String {
+pub(crate) fn chart_xml(md: &Model, calc: &SaveData, c: &Chart) -> String {
     let (el, dir, _) = type_parts(c.chart_type);
     let scatter = el == "scatterChart" || el == "bubbleChart";
     let no_axes = matches!(el, "pieChart" | "doughnutChart");
@@ -431,10 +457,10 @@ pub(crate) fn chart_xml(wb: &Workbook, c: &Chart) -> String {
         &REL[..REL.len() - 1]
     ));
     if c.has_title {
-        let typed = c.title_ref.is_some() || c.bag.contains_key(xlcalc::drawing::TITLE_TYPED);
+        let typed = c.title_ref.is_some() || c.bag.contains_key(xlcalc_model::drawing::TITLE_TYPED);
 
         let body = if typed {
-            text_tx(wb, c.title_ref.as_ref(), &c.title, Some(1400), true)
+            text_tx(md, calc, c.title_ref.as_ref(), &c.title, Some(1400), true)
         } else {
             String::new()
         };
@@ -442,7 +468,7 @@ pub(crate) fn chart_xml(wb: &Workbook, c: &Chart) -> String {
     }
     s.push_str(&format!(
         "<c:autoTitleDeleted val=\"{}\"/><c:plotArea><c:layout/>",
-        u8::from(c.bag.contains_key(xlcalc::drawing::TITLE_DELETED))
+        u8::from(c.bag.contains_key(xlcalc_model::drawing::TITLE_DELETED))
     ));
     let groups = chart_groups(c);
     let secondary = groups.iter().any(|g| g.1 == 2);
@@ -452,12 +478,20 @@ pub(crate) fn chart_xml(wb: &Workbook, c: &Chart) -> String {
         } else {
             "<c:axId val=\"111111111\"/><c:axId val=\"222222222\"/>"
         };
-        s.push_str(&group_xml(wb, c, *t, idxs, if no_axes { "" } else { ids }));
+        s.push_str(&group_xml(
+            md,
+            calc,
+            c,
+            *t,
+            idxs,
+            if no_axes { "" } else { ids },
+        ));
     }
     if !no_axes {
         if scatter {
             s.push_str(&axis_xml(
-                wb,
+                md,
+                calc,
                 &c.axes[0],
                 "valAx",
                 (111_111_111, 222_222_222),
@@ -468,7 +502,8 @@ pub(crate) fn chart_xml(wb: &Workbook, c: &Chart) -> String {
         } else {
             let p = if dir == "bar" { "l" } else { "b" };
             s.push_str(&axis_xml(
-                wb,
+                md,
+                calc,
                 &c.axes[0],
                 "catAx",
                 (111_111_111, 222_222_222),
@@ -479,7 +514,8 @@ pub(crate) fn chart_xml(wb: &Workbook, c: &Chart) -> String {
         }
         let p = if dir == "bar" { "b" } else { "l" };
         s.push_str(&axis_xml(
-            wb,
+            md,
+            calc,
             &c.axes[1],
             "valAx",
             (222_222_222, 111_111_111),
@@ -490,7 +526,8 @@ pub(crate) fn chart_xml(wb: &Workbook, c: &Chart) -> String {
         if secondary {
             let p = if dir == "bar" { "t" } else { "r" };
             let v = axis_xml(
-                wb,
+                md,
+                calc,
                 &c.axes[2],
                 "valAx",
                 (444_444_444, 333_333_333),
@@ -507,7 +544,8 @@ pub(crate) fn chart_xml(wb: &Workbook, c: &Chart) -> String {
                 ("catAx", "b")
             };
             let x = axis_xml(
-                wb,
+                md,
+                calc,
                 &ChartAxis::new(false),
                 kind,
                 (333_333_333, 444_444_444),
@@ -537,12 +575,12 @@ fn anchor_xml(a: &Anchor) -> String {
     )
 }
 
-fn wrap_anchor(wb: &Workbook, sheet: SheetId, pos: &Pos, body: &str) -> String {
-    if wb
+fn wrap_anchor(md: &Model, sheet: SheetId, pos: &Pos, body: &str) -> String {
+    if md
         .sheet(sheet)
-        .is_some_and(|s| s.kind == xlcalc::SheetKind::Chart)
+        .is_some_and(|s| s.kind == xlcalc_model::workbook::SheetKind::Chart)
     {
-        let (x, y, w, h) = wb.shape_rect_emu(sheet, pos);
+        let (x, y, w, h) = md.shape_rect_emu(sheet, pos);
         return format!(
             "<xdr:absoluteAnchor><xdr:pos x=\"{x}\" y=\"{y}\"/><xdr:ext cx=\"{w}\" cy=\"{h}\"/>{body}<xdr:clientData/></xdr:absoluteAnchor>"
         );
@@ -550,13 +588,13 @@ fn wrap_anchor(wb: &Workbook, sheet: SheetId, pos: &Pos, body: &str) -> String {
     let (edit, from, to) = match pos {
         Pos::Both { from, to } => ("", *from, *to),
         Pos::One { from, w, h } => {
-            let (x, y) = wb.anchor_xy(sheet, from);
-            ("oneCell", *from, wb.xy_anchor(sheet, x + w, y + h))
+            let (x, y) = md.anchor_xy(sheet, from);
+            ("oneCell", *from, md.xy_anchor(sheet, x + w, y + h))
         }
         Pos::Abs { x, y, w, h } => (
             "absolute",
-            wb.xy_anchor(sheet, *x, *y),
-            wb.xy_anchor(sheet, x + w, y + h),
+            md.xy_anchor(sheet, *x, *y),
+            md.xy_anchor(sheet, x + w, y + h),
         ),
     };
     let attr = if edit.is_empty() {
@@ -571,8 +609,8 @@ fn wrap_anchor(wb: &Workbook, sheet: SheetId, pos: &Pos, body: &str) -> String {
     )
 }
 
-fn xfrm(wb: &Workbook, sheet: SheetId, s: &Shape) -> String {
-    let (x, y, w, h) = wb.shape_rect_emu(sheet, &s.pos);
+fn xfrm(md: &Model, sheet: SheetId, s: &Shape) -> String {
+    let (x, y, w, h) = md.shape_rect_emu(sheet, &s.pos);
     let mut a = String::from("<a:xfrm");
     if s.rotation != 0.0 {
         a.push_str(&format!(
@@ -621,12 +659,12 @@ fn c_nv_pr(s: &Shape) -> String {
     t
 }
 
-fn group_body(wb: &Workbook, sheet: SheetId, s: &Shape, kids: &[u32]) -> String {
-    let (x, y, w, h) = wb.shape_rect_emu(sheet, &s.pos);
+fn group_body(md: &Model, sheet: SheetId, s: &Shape, kids: &[u32]) -> String {
+    let (x, y, w, h) = md.shape_rect_emu(sheet, &s.pos);
     let inner: String = kids
         .iter()
-        .filter_map(|k| wb.drawing(sheet)?.get(*k))
-        .filter_map(|c| shape_body(wb, sheet, c, None, None))
+        .filter_map(|k| md.doc().drawing(sheet)?.get(*k))
+        .filter_map(|c| shape_body(md, sheet, c, None, None))
         .collect();
     format!(
         "<xdr:grpSp><xdr:nvGrpSpPr>{}<xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr><a:xfrm><a:off x=\"{x}\" y=\"{y}\"/><a:ext cx=\"{w}\" cy=\"{h}\"/><a:chOff x=\"{x}\" y=\"{y}\"/><a:chExt cx=\"{w}\" cy=\"{h}\"/></a:xfrm></xdr:grpSpPr>{inner}</xdr:grpSp>",
@@ -635,14 +673,14 @@ fn group_body(wb: &Workbook, sheet: SheetId, s: &Shape, kids: &[u32]) -> String 
 }
 
 fn shape_xml(
-    wb: &Workbook,
+    md: &Model,
     sheet: SheetId,
     s: &Shape,
     rid: Option<&str>,
     link: Option<&str>,
 ) -> Option<String> {
-    let body = shape_body(wb, sheet, s, rid, link)?;
-    let anchored = wrap_anchor(wb, sheet, &s.pos, &body);
+    let body = shape_body(md, sheet, s, rid, link)?;
+    let anchored = wrap_anchor(md, sheet, &s.pos, &body);
     Some(if s.locked {
         anchored
     } else {
@@ -656,7 +694,7 @@ fn shape_xml(
 }
 
 fn shape_body(
-    wb: &Workbook,
+    md: &Model,
     sheet: SheetId,
     s: &Shape,
     rid: Option<&str>,
@@ -664,38 +702,38 @@ fn shape_body(
 ) -> Option<String> {
     let body = match &s.kind {
         ShapeKind::Slicer => {
-            let (x, y, w, h) = wb.shape_rect_emu(sheet, &s.pos);
+            let (x, y, w, h) = md.shape_rect_emu(sheet, &s.pos);
             let cnv = c_nv_pr(s);
-            let fixed = wb.slicer_position_locked(sheet, s.id);
+            let fixed = md.doc().slicer_position_locked(sheet, s.id);
             crate::slicers_xml::frame(&s.name, &cnv, x, y, w, h, fixed)
         }
         ShapeKind::Timeline => {
-            let (x, y, w, h) = wb.shape_rect_emu(sheet, &s.pos);
+            let (x, y, w, h) = md.shape_rect_emu(sheet, &s.pos);
             let cnv = c_nv_pr(s);
             crate::slicers_xml::timeline_frame(&s.name, &cnv, x, y, w, h)
         }
-        ShapeKind::Group(kids) => group_body(wb, sheet, s, kids),
+        ShapeKind::Group(kids) => group_body(md, sheet, s, kids),
         ShapeKind::Auto(t) => format!(
             "<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr>{}<xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr>{}<a:prstGeom prst=\"{}\"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val=\"accent1\"/></a:solidFill><a:ln w=\"12700\"><a:solidFill><a:schemeClr val=\"accent1\"><a:shade val=\"50000\"/></a:schemeClr></a:solidFill></a:ln></xdr:spPr>{}</xdr:sp>",
             c_nv_pr(s),
-            xfrm(wb, sheet, s),
+            xfrm(md, sheet, s),
             type_prst(*t),
             crate::drawings_text::tx_body(s)
         ),
         ShapeKind::TextBox => format!(
             "<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr>{}<xdr:cNvSpPr txBox=\"1\"/></xdr:nvSpPr><xdr:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></xdr:spPr>{}</xdr:sp>",
             c_nv_pr(s),
-            xfrm(wb, sheet, s),
+            xfrm(md, sheet, s),
             crate::drawings_text::tx_body(s)
         ),
         ShapeKind::Line => format!(
             "<xdr:cxnSp macro=\"\"><xdr:nvCxnSpPr>{}<xdr:cNvCxnSpPr/></xdr:nvCxnSpPr><xdr:spPr>{}<a:prstGeom prst=\"line\"><a:avLst/></a:prstGeom><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill></a:ln></xdr:spPr></xdr:cxnSp>",
             c_nv_pr(s),
-            xfrm(wb, sheet, s)
+            xfrm(md, sheet, s)
         ),
         ShapeKind::Chart => {
             let rid = rid?;
-            let (x, y, w, h) = wb.shape_rect_emu(sheet, &s.pos);
+            let (x, y, w, h) = md.shape_rect_emu(sheet, &s.pos);
             format!(
                 "<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr>{}<xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"{x}\" y=\"{y}\"/><a:ext cx=\"{w}\" cy=\"{h}\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"{NS_C}\"><c:chart xmlns:c=\"{NS_C}\" xmlns:r=\"{}\" r:id=\"{rid}\"/></a:graphicData></a:graphic></xdr:graphicFrame>",
                 c_nv_pr(s),
@@ -722,20 +760,14 @@ fn shape_body(
                 "<xdr:pic><xdr:nvPicPr>{}<xdr:cNvPicPr>{lock}</xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip xmlns:r=\"{}\"{blip}/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>",
                 c_nv_pr(s),
                 &REL[..REL.len() - 1],
-                xfrm(wb, sheet, s)
+                xfrm(md, sheet, s)
             )
         }
     };
     Some(body)
 }
 
-fn patch_item(
-    wb: &Workbook,
-    sheet: SheetId,
-    raw: &str,
-    old: &Shape,
-    new: &Shape,
-) -> Option<String> {
+fn patch_item(md: &Model, sheet: SheetId, raw: &str, old: &Shape, new: &Shape) -> Option<String> {
     let mut same = new.clone();
     same.pos = old.pos;
     same.name = old.name.clone();
@@ -797,7 +829,7 @@ fn patch_item(
     let (open, close, gen) = if matches!(old.kind, ShapeKind::Chart) {
         ("<xdr:xfrm", "</xdr:xfrm>", None)
     } else {
-        ("<a:xfrm", "</a:xfrm>", Some(xfrm(wb, sheet, new)))
+        ("<a:xfrm", "</a:xfrm>", Some(xfrm(md, sheet, new)))
     };
     if let Some(gen) = gen {
         let xs = body.find(open)?;
@@ -806,7 +838,7 @@ fn patch_item(
     } else if new.pos != old.pos {
         let xs = body.find(open)?;
         let xe = xs + body[xs..].find(close)? + close.len();
-        let (x, y, w, h) = wb.shape_rect_emu(sheet, &new.pos);
+        let (x, y, w, h) = md.shape_rect_emu(sheet, &new.pos);
         body.replace_range(
             xs..xe,
             &format!(
@@ -819,14 +851,14 @@ fn patch_item(
         let te = ts + body[ts..].find("</xdr:txBody>")? + "</xdr:txBody>".len();
         body.replace_range(ts..te, &crate::drawings_text::tx_body(new));
     }
-    let wrapped = wrap_anchor(wb, sheet, &new.pos, "\u{1}");
+    let wrapped = wrap_anchor(md, sheet, &new.pos, "\u{1}");
     let (head, foot) = wrapped.split_once('\u{1}')?;
     let _ = foot;
     Some(format!("{head}{body}{}", &raw[tail..]))
 }
 
 fn same_members(
-    wb: &Workbook,
+    md: &Model,
     sheet: SheetId,
     sh: &Shape,
     model: &[Shape],
@@ -835,7 +867,7 @@ fn same_members(
     if !matches!(sh.kind, ShapeKind::Group(_)) {
         return true;
     }
-    let Some(d) = wb.drawing(sheet) else {
+    let Some(d) = md.doc().drawing(sheet) else {
         return item.members.is_empty();
     };
     let ids = d.block(sh.id);
@@ -866,25 +898,30 @@ pub(crate) struct Namer<'a> {
 }
 
 pub(crate) fn plan(
-    wb: &Workbook,
+    md: &Model,
+    calc: &SaveData,
     sheet: SheetId,
     pkg: Option<&Package>,
     sheet_part: &str,
     namer: &mut Namer,
     warnings: &mut Vec<String>,
 ) -> Option<Option<Built>> {
-    let mut model: Vec<Shape> = wb.drawing(sheet).map_or(Vec::new(), |d| d.shapes.clone());
+    let mut model: Vec<Shape> = md
+        .doc()
+        .drawing(sheet)
+        .map_or(Vec::new(), |d| d.shapes.clone());
     let src = pkg.and_then(|p| {
         drawing_part_of(p, sheet_part)
-            .and_then(|(dp, rid)| read_drawing(wb, sheet, p, &dp).map(|parsed| (dp, rid, parsed)))
+            .and_then(|(dp, rid)| read_drawing(md, sheet, p, &dp).map(|parsed| (dp, rid, parsed)))
     });
 
     for sh in &mut model {
-        sh.props.hlink = wb
+        sh.props.hlink = md
+            .doc()
             .hyperlinks(sheet)
             .iter()
             .find(|l| l.shape == Some(sh.id))
-            .map(|l| xlcalc::drawing::ShapeLink {
+            .map(|l| xlcalc_model::drawing::ShapeLink {
                 address: l.address.clone(),
                 sub_address: l.sub_address.clone(),
                 screen_tip: l.screen_tip.clone(),
@@ -971,13 +1008,13 @@ pub(crate) fn plan(
             .find(|(_, i)| i.shape.as_ref().is_some_and(|s| s.id == sh.id));
         if let Some((ix, item)) = found {
             used_src.insert(ix);
-            let same = same_members(wb, sheet, sh, &model, item);
+            let same = same_members(md, sheet, sh, &model, item);
             if item.shape.as_ref() == Some(sh) && same {
                 out_items.push(item.raw.clone());
                 continue;
             }
             if matches!(sh.kind, ShapeKind::Group(_)) && !same {
-                let rich = wb.drawing(sheet).is_some_and(|d| {
+                let rich = md.doc().drawing(sheet).is_some_and(|d| {
                     d.block(sh.id).iter().any(|i| {
                         d.get(*i).is_some_and(|s| {
                             matches!(s.kind, ShapeKind::Picture | ShapeKind::Chart)
@@ -990,7 +1027,7 @@ pub(crate) fn plan(
                         sh.name
                     ));
                     out_items.push(item.raw.clone());
-                } else if let Some(x) = shape_xml(wb, sheet, sh, None, None) {
+                } else if let Some(x) = shape_xml(md, sheet, sh, None, None) {
                     out_items.push(x);
                 } else {
                     out_items.push(item.raw.clone());
@@ -1002,13 +1039,13 @@ pub(crate) fn plan(
             if let Some(patched) = item
                 .shape
                 .as_ref()
-                .and_then(|o| patch_item(wb, sheet, &item.raw, o, sh))
+                .and_then(|o| patch_item(md, sheet, &item.raw, o, sh))
             {
                 if sh.kind == ShapeKind::Chart
                     && item.shape.as_ref().and_then(|o| o.chart.as_ref()) != sh.chart.as_ref()
                 {
                     if let (Some(chart), Some((cp, _))) = (sh.chart.as_ref(), item.chart.clone()) {
-                        charts.push((cp, chart_xml(wb, chart)));
+                        charts.push((cp, chart_xml(md, calc, chart)));
                     }
                 }
                 out_items.push(patched);
@@ -1038,22 +1075,22 @@ pub(crate) fn plan(
                 .and_then(|(_, i)| i.shape.as_ref())
                 .is_some_and(|s| s.chart.as_ref() == Some(chart));
             if !unchanged {
-                charts.push((cpart, chart_xml(wb, chart)));
+                charts.push((cpart, chart_xml(md, calc, chart)));
             }
             rid = Some(id);
         }
         let mut link_rid = None;
         if let (ShapeKind::Picture, Some(img)) = (&sh.kind, &sh.image) {
             if img.embedded || !img.linked {
-                let mp = (namer.part)(&format!("xl/media/image#.{}", img.ext));
+                let arith = (namer.part)(&format!("xl/media/image#.{}", img.ext));
                 let id = (namer.rel)();
                 rels.push(Rel {
                     id: id.clone(),
                     ty: format!("{REL}image"),
-                    target: relative(dir_of(&part), &mp),
+                    target: relative(dir_of(&part), &arith),
                     external: false,
                 });
-                media.push((mp, img.bytes.clone()));
+                media.push((arith, img.bytes.clone()));
                 rid = Some(id);
             }
             if img.linked {
@@ -1067,7 +1104,7 @@ pub(crate) fn plan(
                 link_rid = Some(id);
             }
         }
-        match shape_xml(wb, sheet, sh, rid.as_deref(), link_rid.as_deref()) {
+        match shape_xml(md, sheet, sh, rid.as_deref(), link_rid.as_deref()) {
             Some(x) => out_items.push(x),
             None => match found {
                 Some((_, item)) => out_items.push(item.raw.clone()),

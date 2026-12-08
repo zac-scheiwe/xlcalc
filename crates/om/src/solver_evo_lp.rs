@@ -254,10 +254,10 @@ impl Lp {
             }
             d += self.sol[k];
             if d.abs() > TINY {
-                for i in 0..=nrows {
-                    let a = self.t[i][col];
+                for trow in &mut self.t[..=nrows] {
+                    let a = trow[col];
                     if a.abs() > TINY {
-                        self.t[i][0] -= a * d;
+                        trow[0] -= a * d;
                     }
                 }
             }
@@ -273,10 +273,10 @@ impl Lp {
             self.hi[lk]
         };
         if cur.abs() > TINY {
-            for i in 0..=nrows {
-                let a = self.t[i][col];
+            for trow in &mut self.t[..=nrows] {
+                let a = trow[col];
                 if a.abs() > TINY {
-                    self.t[i][0] += cur * a;
+                    trow[0] += cur * a;
                 }
             }
         }
@@ -424,10 +424,10 @@ pub(crate) fn repair(
             0.0
         };
         if v.abs() > TINY {
-            for i in 0..=nr {
-                let a = lp.t[i][k];
+            for trow in &mut lp.t[..=nr] {
+                let a = trow[k];
                 if a.abs() > TINY {
-                    lp.t[i][0] -= a * v;
+                    trow[0] -= a * v;
                 }
             }
         }
@@ -486,8 +486,8 @@ fn phases(lp: &mut Lp, eps: f64, dir: &mut u8) -> i32 {
             b'<' => lp.art[i] = false,
             b'=' => {
                 let (mut col, mut maxv) = (0, 0.0);
-                for k in 1..=lp.ncol {
-                    let a = lp.t[i][k].abs();
+                for (k, tv) in lp.t[i].iter().enumerate().take(lp.ncol + 1).skip(1) {
+                    let a = tv.abs();
                     if a > maxv {
                         maxv = a;
                         col = k;

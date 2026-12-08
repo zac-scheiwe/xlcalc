@@ -79,8 +79,8 @@ fn document_module_handler() {
     assert!(errors.is_empty(), "{errors:?}");
     put(&mut app, "A1", "4");
     let wb = app.engine(book).unwrap();
-    let s = wb.sheet_at(0).id;
-    let b1 = xlcalc::parse_cell_ref(wb, "B1", s).unwrap();
+    let s = wb.model.sheet_at(0).id;
+    let b1 = xlcalc_calc::parse_cell_ref_in(wb.model, "B1", s).unwrap();
     assert_eq!(format!("{:?}", wb.value(b1)), "Number(40.0)");
     assert!(app.take_handler_errors().is_empty());
 }

@@ -166,7 +166,7 @@ fn read_sst(r: &Rec<'_>, styles: &Styles) -> Result<Vec<String>, String> {
                 left -= n;
             }
         }
-        text.push_str(&xlcalc::wide::from_units(&units));
+        text.push_str(&xlcalc_core::text::wide::from_units(&units));
 
         let mut run_list: Vec<(usize, u16)> = Vec::new();
         let mut need = runs * 4;
@@ -206,7 +206,11 @@ fn read_sst(r: &Rec<'_>, styles: &Styles) -> Result<Vec<String>, String> {
             need -= n;
         }
         let mut item = si_xml(&text, &run_list, styles);
-        if let Some(ph) = ext_phonetic(&block, xlcalc::wide::units(&text).count(), styles) {
+        if let Some(ph) = ext_phonetic(
+            &block,
+            xlcalc_core::text::wide::units(&text).count(),
+            styles,
+        ) {
             item.insert_str(item.len() - "</si>".len(), &ph.xml());
         }
         out.push(item);
@@ -246,10 +250,10 @@ pub(super) fn si_xml(text: &str, runs: &[(usize, u16)], styles: &Styles) -> Stri
     if runs.is_empty() {
         return format!("<si><t xml:space=\"preserve\">{}</t></si>", xstr(text));
     }
-    let units: Vec<u16> = xlcalc::wide::units(text).collect();
+    let units: Vec<u16> = xlcalc_core::text::wide::units(text).collect();
     let mut s = String::from("<si>");
     if runs[0].0 > 0 {
-        let head = xlcalc::wide::from_units(&units[..runs[0].0.min(units.len())]);
+        let head = xlcalc_core::text::wide::from_units(&units[..runs[0].0.min(units.len())]);
         let _ = write!(s, "<r><t xml:space=\"preserve\">{}</t></r>", xstr(&head));
     }
     for (i, (from, font)) in runs.iter().enumerate() {
@@ -258,7 +262,7 @@ pub(super) fn si_xml(text: &str, runs: &[(usize, u16)], styles: &Styles) -> Stri
             .map_or(units.len(), |r| r.0)
             .min(units.len());
         let from = (*from).min(to);
-        let part = xlcalc::wide::from_units(&units[from..to]);
+        let part = xlcalc_core::text::wide::from_units(&units[from..to]);
         let _ = write!(
             s,
             "<r>{}<t xml:space=\"preserve\">{}</t></r>",
@@ -582,7 +586,6 @@ pub(super) struct Fx {
     addin: Vec<Vec<String>>,
     addin_at: HashMap<(u16, u16), u32>,
     supbook_addin: Vec<bool>,
-    base_names: usize,
 }
 
 impl Fx {
@@ -593,25 +596,32 @@ impl Fx {
         base: (u32, u32),
         cp: u16,
     ) -> Result<(Vec<u8>, Vec<u8>), String> {
-        let xti = self.f.xti.clone();
+        let Fx {
+            f,
+            addin,
+            addin_at,
+            supbook_addin,
+        } = self;
         let mut hook = |ixti: u16, idx: u16| -> Option<u32> {
-            let (sb, _, _) = *xti.get(usize::from(ixti))?;
-            if !*self.supbook_addin.get(sb as usize)? {
+            let (sb, _, _) = *f.xti.get(usize::from(ixti))?;
+            if !*supbook_addin.get(sb as usize)? {
                 return None;
             }
-            if let Some(&n) = self.addin_at.get(&(sb as u16, idx)) {
+            if let Some(&n) = addin_at.get(&(sb as u16, idx)) {
                 return Some(n);
             }
-            let name = self
-                .addin
+            let name = addin
                 .get(sb as usize)?
                 .get(usize::from(idx).checked_sub(1)?)?;
-            self.f.names.push((name.clone(), None));
-            let n = self.f.names.len() as u32;
-            self.addin_at.insert((sb as u16, idx), n);
+            let n = f.push_name(name.clone(), None) as u32;
+            addin_at.insert((sb as u16, idx), n);
             Some(n)
         };
         ptg::to_biff12(rgce, extra, base, cp, &mut hook)
+    }
+
+    pub fn names_fixed(&self) -> bool {
+        !self.supbook_addin.iter().any(|&a| a)
     }
 
     pub fn text(
@@ -632,14 +642,18 @@ pub(crate) fn is_cfb(b: &[u8]) -> bool {
 }
 
 fn workbook_stream(cfb: &Cfb) -> Option<Vec<u8>> {
-    cfb.read_stream("Workbook")
+    cfb.read_stream(super::BOOK_STREAM)
         .or_else(|_| cfb.read_stream("Book"))
         .ok()
 }
 
-pub(crate) fn to_xlsx(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
+pub(crate) fn to_xlsx(
+    bytes: &[u8],
+    direct: bool,
+) -> Result<(Vec<u8>, Vec<String>, crate::xlsb::Direct), String> {
+    let mut direct_cells: crate::xlsb::Direct = Vec::new();
     let cfb = Cfb::new(bytes.to_vec()).map_err(|e| e.to_string())?;
-    let stream = workbook_stream(&cfb).ok_or("no Workbook stream: not an Excel workbook")?;
+    let stream = workbook_stream(&cfb).ok_or("no book stream: not an Excel workbook")?;
     let recs = records(&stream);
     let mut warnings: Vec<String> = Vec::new();
 
@@ -678,11 +692,10 @@ pub(crate) fn to_xlsx(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
 
     let mut n_ext = 0;
     let mut fx = Fx {
-        f: Formulas {
-            sheets: sheet_names.clone(),
-            xti: book.xti.clone(),
-            books: book
-                .supbooks
+        f: Formulas::new(
+            sheet_names.clone(),
+            book.xti.clone(),
+            book.supbooks
                 .iter()
                 .map(|s| {
                     if s.internal {
@@ -695,16 +708,14 @@ pub(crate) fn to_xlsx(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
                     }
                 })
                 .collect(),
-            names: Vec::new(),
-            ext: ext_books(&book.supbooks),
-        },
+            ext_books(&book.supbooks),
+        ),
         addin: book.supbooks.iter().map(|s| s.names.clone()).collect(),
         addin_at: HashMap::new(),
         supbook_addin: book.supbooks.iter().map(|s| s.addin).collect(),
-        base_names: book.names.len(),
     };
     for n in &book.names {
-        fx.f.names.push((n.name.clone(), n.scope));
+        fx.f.push_name(n.name.clone(), n.scope);
     }
 
     let mut pkg = Pkg { parts: Vec::new() };
@@ -811,8 +822,12 @@ pub(crate) fn to_xlsx(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
                 &mut warnings,
                 &mut book.styles,
                 &book.blips,
+                direct,
             )?;
             xml = out.xml;
+            if let Some(dc) = out.cells {
+                direct_cells.push((format!("xl/{kind_dir}/sheet{n}.xml"), dc));
+            }
             for (id, ty, target) in out.rels {
                 items.push((id, ty, target));
             }
@@ -933,7 +948,6 @@ pub(crate) fn to_xlsx(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
             esc(&text)
         );
     }
-    let _ = fx.base_names;
 
     let mut ext_refs = String::new();
     for (i, e) in fx.f.ext.iter().enumerate() {
@@ -1185,7 +1199,12 @@ pub(crate) fn to_xlsx(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
         }
     }
 
-    let mut out = std::io::Cursor::new(Vec::new());
+    let size: usize = pkg
+        .parts
+        .iter()
+        .map(|(n, b)| b.len() + 2 * n.len() + 128)
+        .sum();
+    let mut out = std::io::Cursor::new(Vec::with_capacity(size + 1024));
     {
         let mut zw = zip::ZipWriter::new(&mut out);
         let opts = zip::write::SimpleFileOptions::default()
@@ -1196,7 +1215,7 @@ pub(crate) fn to_xlsx(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
         }
         zw.finish().map_err(|e| e.to_string())?;
     }
-    Ok((out.into_inner(), warnings))
+    Ok((out.into_inner(), warnings, direct_cells))
 }
 
 fn decode_url(raw: &str) -> String {

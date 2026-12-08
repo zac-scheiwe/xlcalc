@@ -1,5 +1,4 @@
-use crate::addr::{max_cols, max_rows};
-use xlcalc::col_to_letters;
+use xlcalc_core::address::col_to_letters;
 
 struct Part {
     n: u32,
@@ -18,7 +17,7 @@ fn ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || c == '.' || c == '\\'
 }
 
-fn letters_to_col(s: &str) -> Option<u32> {
+fn letters_to_col(grid: crate::addr::Grid, s: &str) -> Option<u32> {
     if s.is_empty() || s.len() > 3 {
         return None;
     }
@@ -26,10 +25,10 @@ fn letters_to_col(s: &str) -> Option<u32> {
     for c in s.chars() {
         n = n * 26 + (c.to_ascii_uppercase() as u32 - 'A' as u32 + 1);
     }
-    (n <= max_cols()).then_some(n)
+    (n <= grid.cols()).then_some(n)
 }
 
-fn take_part(b: &[char], i: &mut usize, letters: bool) -> Option<Part> {
+fn take_part(grid: crate::addr::Grid, b: &[char], i: &mut usize, letters: bool) -> Option<Part> {
     let mut j = *i;
     let abs = b.get(j) == Some(&'$');
     if abs {
@@ -50,10 +49,10 @@ fn take_part(b: &[char], i: &mut usize, letters: bool) -> Option<Part> {
     }
     let text: String = b[start..j].iter().collect();
     let n = if letters {
-        letters_to_col(&text)?
+        letters_to_col(grid, &text)?
     } else {
         let n: u32 = text.parse().ok()?;
-        if n == 0 || n > max_rows() {
+        if n == 0 || n > grid.rows() {
             return None;
         }
         n
@@ -68,26 +67,26 @@ enum Tok {
     Rows(Part, Part),
 }
 
-fn parse_ref(b: &[char], at: usize) -> Option<(Tok, usize)> {
+fn parse_ref(grid: crate::addr::Grid, b: &[char], at: usize) -> Option<(Tok, usize)> {
     let mut i = at;
     let after_ok = |i: usize| !b.get(i).is_some_and(|&c| ident(c) || c == '(' || c == '$');
-    if let Some(col) = take_part(b, &mut i, true) {
-        if let Some(row) = take_part(b, &mut i, false) {
+    if let Some(col) = take_part(grid, b, &mut i, true) {
+        if let Some(row) = take_part(grid, b, &mut i, false) {
             return after_ok(i).then_some((Tok::Cell(col, row), i));
         }
         if b.get(i) == Some(&':') {
             i += 1;
-            let c2 = take_part(b, &mut i, true)?;
+            let c2 = take_part(grid, b, &mut i, true)?;
             return after_ok(i).then_some((Tok::Cols(col, c2), i));
         }
         return None;
     }
-    let r1 = take_part(b, &mut i, false)?;
+    let r1 = take_part(grid, b, &mut i, false)?;
     if b.get(i) != Some(&':') {
         return None;
     }
     i += 1;
-    let r2 = take_part(b, &mut i, false)?;
+    let r2 = take_part(grid, b, &mut i, false)?;
     after_ok(i).then_some((Tok::Rows(r1, r2), i))
 }
 
@@ -164,17 +163,17 @@ impl Out {
 }
 
 pub(crate) fn convert(
+    grid: crate::addr::Grid,
     formula: &str,
     from: Style,
     to: Style,
     mode: AbsMode,
     book: &str,
-    row: u32,
-    col: u32,
+    (row, col): (u32, u32),
 ) -> Option<String> {
     let a1: String = match from {
         Style::A1 => formula.to_string(),
-        Style::R1c1 => crate::range::r1c1_to_a1(formula, row - 1, col - 1)?,
+        Style::R1c1 => crate::range::r1c1_to_a1(grid, formula, row - 1, col - 1)?,
     };
     let b: Vec<char> = a1.chars().collect();
     let out = Out {
@@ -236,7 +235,7 @@ pub(crate) fn convert(
         }
         let prev_ident = i > 0 && (ident(b[i - 1]) || b[i - 1] == '$');
         if !prev_ident && (c.is_ascii_alphanumeric() || c == '$') {
-            if let Some((t, j)) = parse_ref(&b, i) {
+            if let Some((t, j)) = parse_ref(grid, &b, i) {
                 s.push_str(&out.tok(&t));
                 i = j;
                 continue;

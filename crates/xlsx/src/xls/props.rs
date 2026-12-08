@@ -104,7 +104,7 @@ fn sections(b: &[u8]) -> Vec<Section> {
                             .map(|c| u16::from_le_bytes(*c))
                             .take_while(|&c| c != 0)
                             .collect();
-                        s.names.insert(pid, xlcalc::wide::from_units(&u));
+                        s.names.insert(pid, xlcalc_core::text::wide::from_units(&u));
                         q += (len * 2).div_ceil(4) * 4;
                     } else {
                         let Some(raw) = b.get(q..q + len) else { break };
@@ -143,7 +143,7 @@ fn sections(b: &[u8]) -> Vec<Section> {
                             .map(|c| u16::from_le_bytes(*c))
                             .take_while(|&c| c != 0)
                             .collect();
-                        Val::Str(xlcalc::wide::from_units(&u))
+                        Val::Str(xlcalc_core::text::wide::from_units(&u))
                     })
                 }
                 _ => None,
@@ -168,9 +168,9 @@ fn w3c(ft: u64) -> String {
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let arith = (5 * doy + 2) / 153;
+    let d = doy - (153 * arith + 2) / 5 + 1;
+    let m = if arith < 10 { arith + 3 } else { arith - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!(
         "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
@@ -194,8 +194,8 @@ fn filetime(s: &str) -> Option<u64> {
     let y2 = if m <= 2 { y - 1 } else { y };
     let era = y2.div_euclid(400);
     let yoe = y2.rem_euclid(400);
-    let mp = if m > 2 { m - 3 } else { m + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
+    let arith = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * arith + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     let secs = days * 86_400 + hh * 3600 + mm * 60 + ss + 11_644_473_600;
@@ -305,7 +305,7 @@ fn put_val(v: &mut Vec<u8>, val: &Val, unicode: bool) {
         Val::Str(s) => {
             if unicode {
                 v.extend(0x1Fu32.to_le_bytes());
-                let u: Vec<u16> = xlcalc::wide::units(s).chain([0]).collect();
+                let u: Vec<u16> = xlcalc_core::text::wide::units(s).chain([0]).collect();
                 v.extend((u.len() as u32).to_le_bytes());
                 for c in u {
                     v.extend(c.to_le_bytes());
@@ -349,7 +349,7 @@ fn section(props: &[(u32, Val)], dict: &[(u32, String)], unicode: bool) -> Vec<u
         for (id, name) in dict {
             d.extend(id.to_le_bytes());
             if unicode {
-                let u: Vec<u16> = xlcalc::wide::units(name).chain([0]).collect();
+                let u: Vec<u16> = xlcalc_core::text::wide::units(name).chain([0]).collect();
                 d.extend((u.len() as u32).to_le_bytes());
                 for c in u {
                     d.extend(c.to_le_bytes());

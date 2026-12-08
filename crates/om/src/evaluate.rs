@@ -1,4 +1,6 @@
-use xlcalc::{CellAddr, Evaluated, SheetId, Value};
+use xlcalc_core::address::{CellAddr, SheetId};
+use xlcalc_core::Value;
+use xlcalc_model::evaluated::Evaluated;
 use xlcalc_variant::{SafeArray, VarType, Variant};
 
 use crate::app::{Application, BookId, Mode};
@@ -22,20 +24,20 @@ impl Application<'_> {
                 Some(id) => self.book(id)?,
                 None => self.active_book()?,
             };
-            let active = b.wb.active_sheet();
-            let (r, c) = b.wb.active_cell_of(active);
+            let active = b.wb.model().active_sheet();
+            let (r, c) = b.wb.model().active_cell_of(active);
             (b.id, CellAddr::new(sheet.unwrap_or(active), r, c))
         };
         let wrap = {
             let t = text.trim_start_matches('=').trim().to_ascii_uppercase();
             t.starts_with("ROW(") || t.starts_with("COLUMN(")
         };
-        let out = self.book(book)?.wb.evaluate_text(&text, host);
+        let out = self.book(book)?.wb.read().evaluate_text(&text, host);
         match out {
             Evaluated::Ref(areas) => {
                 let Some(first) = areas.first() else {
                     return Ok(Variant::Error(crate::conv::error_scode(
-                        xlcalc::XlError::REF,
+                        xlcalc_core::XlError::REF,
                     )));
                 };
                 let rects: Vec<_> = areas
@@ -63,7 +65,9 @@ impl Application<'_> {
 
 fn result_variant(v: &Value) -> Variant {
     match v {
-        Value::Error(xlcalc::XlError::CALC) => value_variant(&Value::Error(xlcalc::XlError::VALUE)),
+        Value::Error(xlcalc_core::XlError::CALC) => {
+            value_variant(&Value::Error(xlcalc_core::XlError::VALUE))
+        }
         _ => value_variant(v),
     }
 }

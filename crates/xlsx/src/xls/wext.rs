@@ -3,7 +3,7 @@ use super::write::{rd_xml, Out};
 use crate::ext_in::read_link;
 use crate::package::Package;
 use crate::xlsb_enc::{error_code, ExtBookEnt};
-use xlcalc::Value;
+use xlcalc_core::Value;
 
 pub(super) struct ExtOut {
     pub ent: ExtBookEnt,
@@ -34,11 +34,13 @@ fn encode_url(target: &str, rooted: bool) -> String {
     out
 }
 
-fn unscoped_names(names: &[xlcalc::ExtName]) -> Vec<&xlcalc::ExtName> {
+fn unscoped_names(
+    names: &[xlcalc_model::workbook::ext::ExtName],
+) -> Vec<&xlcalc_model::workbook::ext::ExtName> {
     names.iter().filter(|n| n.scope.is_none()).collect()
 }
 
-fn name_rgce(sheets: &[String], n: &xlcalc::ExtName) -> Vec<u8> {
+fn name_rgce(sheets: &[String], n: &xlcalc_model::workbook::ext::ExtName) -> Vec<u8> {
     let Some(s) = sheets
         .iter()
         .position(|x| x.eq_ignore_ascii_case(&n.sheet))
@@ -96,16 +98,16 @@ pub(super) fn read_all(
         let url = encode_url(&link.target, link.rooted);
         let mut d = Vec::new();
         d.extend((sheets.len() as u16).to_le_bytes());
-        d.extend((xlcalc::wide::units(&url).count() as u16).to_le_bytes());
+        d.extend((xlcalc_core::text::wide::units(&url).count() as u16).to_le_bytes());
         put_chars(&mut d, &url);
         for s in &sheets {
-            d.extend((xlcalc::wide::units(s).count() as u16).to_le_bytes());
+            d.extend((xlcalc_core::text::wide::units(s).count() as u16).to_le_bytes());
             put_chars(&mut d, s);
         }
         records.push((0x1AE, d));
         for nm in unscoped_names(&link.names) {
             let mut d = vec![0u8; 6];
-            d.push(xlcalc::wide::units(&nm.name).count().min(255) as u8);
+            d.push(xlcalc_core::text::wide::units(&nm.name).count().min(255) as u8);
             put_chars(&mut d, &nm.name);
             let rgce = name_rgce(&sheets, nm);
             d.extend((rgce.len() as u16).to_le_bytes());
@@ -153,7 +155,8 @@ pub(super) fn read_all(
                         Value::Text(t) => {
                             d.push(2);
                             d.extend(
-                                (xlcalc::wide::units(t).count().min(255) as u16).to_le_bytes(),
+                                (xlcalc_core::text::wide::units(t).count().min(255) as u16)
+                                    .to_le_bytes(),
                             );
                             put_chars(&mut d, t);
                         }
@@ -201,8 +204,9 @@ mod tests {
 
     #[test]
     fn sheet_local_names_are_left_out_of_the_names_written() {
-        let global = xlcalc::ExtName::parse("gn", "'[1]Data'!$A$1").unwrap();
-        let mut local = xlcalc::ExtName::parse("loc", "'[1]Data'!$A$2").unwrap();
+        let global = xlcalc_model::workbook::ext::ExtName::parse("gn", "'[1]Data'!$A$1").unwrap();
+        let mut local =
+            xlcalc_model::workbook::ext::ExtName::parse("loc", "'[1]Data'!$A$2").unwrap();
         local.scope = Some("Data".to_string());
         let names = [local, global];
         let kept: Vec<&str> = unscoped_names(&names)

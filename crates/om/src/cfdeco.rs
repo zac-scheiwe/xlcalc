@@ -1,6 +1,6 @@
-use xlcalc::cfv::{BarColor, CfKind, CfRule, CondValue, DataBarSpec, IconSetSpec};
-use xlcalc::style::stored_tint;
-use xlcalc::SheetId;
+use xlcalc_core::address::SheetId;
+use xlcalc_core::style::stored_tint;
+use xlcalc_model::cfv::{BarColor, CfKind, CfRule, CondValue, DataBarSpec, IconSetSpec};
 use xlcalc_variant::{HResult, Variant};
 
 use crate::app::{unsupported, Application, BookId, Object};
@@ -9,7 +9,7 @@ use crate::conv::Args;
 use crate::error::OmError;
 use crate::typelib::{InvokeKind, Member};
 
-type CritEdit = Box<dyn FnOnce(&mut xlcalc::cfv::IconCrit, bool)>;
+type CritEdit = Box<dyn FnOnce(&mut xlcalc_model::cfv::IconCrit, bool)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CfPart {
@@ -117,7 +117,7 @@ impl Application<'_> {
     fn rule_of(&self, book: BookId, sheet: SheetId, id: u32) -> Result<CfRule, OmError> {
         let wb = &self.book(book)?.wb;
         let gone = OmError::bad_index;
-        let sh = wb.cfv_sheet(sheet).ok_or_else(gone)?;
+        let sh = wb.doc().cfv_sheet(sheet).ok_or_else(gone)?;
         let i = sh.index_of(id).ok_or_else(gone)?;
         Ok(sh.rules[i].clone())
     }
@@ -358,7 +358,7 @@ impl Application<'_> {
             | CfPart::NegBorderColor => {
                 let d = bar_of(&rule)?;
                 let c = color_of(d, part);
-                let theme = self.book(book)?.wb.style_table().theme.clone();
+                let theme = self.book(book)?.wb.doc().style_table().theme.clone();
                 match (m.name, m.kind) {
                     ("Color", Get) => Ok(i4(swap_rb(c.shown()) as i32)),
                     ("Color", Put) => {

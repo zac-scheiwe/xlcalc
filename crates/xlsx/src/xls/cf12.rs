@@ -5,7 +5,7 @@ use super::wsheet::Cx;
 use crate::xlsb::{esc, Dec};
 use crate::xml::Node;
 use std::fmt::Write as _;
-use xlcalc::FormulaContext;
+use xlcalc_model::token_classes::FormulaContext;
 
 const COLOR_SCALE: u8 = 3;
 const DATA_BAR: u8 = 4;

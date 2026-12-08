@@ -1,4 +1,4 @@
-use xlcalc::atp::{Arg, AtpError};
+use xlcalc_commands::atp::{Arg, AtpError};
 use xlcalc_variant::Variant;
 
 use crate::app::Application;
@@ -30,12 +30,12 @@ impl Application<'_> {
         let book = self.active?;
         let run = {
             let wb = &self.book(book).ok()?.wb;
-            wb.atp_run(proc, &args)?
+            xlcalc_commands::atp::atp_run(wb.read(), proc, &args)?
         };
         Some(match run {
             Ok(run) => {
                 let wb = &mut self.book_mut(book).ok()?.wb;
-                wb.atp_apply(run);
+                xlcalc_commands::atp::atp_apply(wb.own_mut().ok()?, run);
                 Ok(Variant::Empty)
             }
 

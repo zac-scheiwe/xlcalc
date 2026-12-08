@@ -1,4 +1,4 @@
-use xlcalc::{CellAddr, Rect};
+use xlcalc_core::address::{CellAddr, Rect};
 use xlcalc_variant::{Locale, Variant};
 
 use crate::app::Application;
@@ -320,23 +320,30 @@ impl Application<'_> {
     ) -> Result<(), OmError> {
         let wb = &mut self.book_mut(c.book)?.wb;
         if array {
-            let locale = input_locale(Locale::EN_US.0, wb.locale());
+            let locale = input_locale(Locale::EN_US.0, wb.model().locale());
             let rect = Rect::cell(cell.0, cell.1);
-            wb.with_input_locale(&locale, |wb| wb.set_array_formula(c.sheet, rect, text))
+            wb.own_mut()?
+                .with_input_locale(&locale, |wb| wb.set_array_formula(c.sheet, rect, text))
                 .map_err(crate::objects::edit_error)?;
             Ok(())
         } else {
-            enter_text(wb, Self::sol_addr(c, cell), text, true, Locale::EN_US.0)
+            enter_text(
+                wb.own_mut()?,
+                Self::sol_addr(c, cell),
+                text,
+                true,
+                Locale::EN_US.0,
+            )
         }
     }
 
     fn sol_cell_formula(&self, c: &Ctx, cell: (u32, u32)) -> Result<(String, bool), OmError> {
         let wb = &self.book(c.book)?.wb;
         let a = Self::sol_addr(c, cell);
-        let Variant::Bstr(t) = Self::formula_variant(wb, a, false, true) else {
+        let Variant::Bstr(t) = Self::formula_variant(wb.read(), a, false, true) else {
             return Ok((String::new(), false));
         };
-        Ok((t, wb.current_array(a).is_some()))
+        Ok((t, wb.model().current_array(a).is_some()))
     }
 
     fn sol_area(&self, c: &Ctx, a: &Args) -> Result<Option<Ref>, OmError> {

@@ -1,4 +1,4 @@
-use xlcalc::SheetId;
+use xlcalc_core::address::SheetId;
 
 use crate::package::Package;
 use crate::rawxml::{self, Split, Tag};
@@ -301,7 +301,7 @@ pub fn read_sheet_ui(pkg: &Package, sheet: SheetId) -> Option<SheetUi> {
 }
 
 pub(crate) fn read_split(split: &Split) -> SheetUi {
-    xml::parse(&split.write()).map_or_else(|_| SheetUi::default(), |n| read_node(&n))
+    xml::parse(&split.write_without_data()).map_or_else(|_| SheetUi::default(), |n| read_node(&n))
 }
 
 fn open_element(raw: Option<&str>, name: &str) -> Result<(Tag, Vec<rawxml::Kid>), String> {
@@ -605,7 +605,7 @@ pub(crate) struct ViewWrite<'a> {
 }
 
 fn a1(row: u32, col: u32) -> String {
-    format!("{}{row}", xlcalc::col_to_letters(col - 1))
+    format!("{}{row}", xlcalc_core::address::col_to_letters(col - 1))
 }
 
 pub(crate) fn write_view(

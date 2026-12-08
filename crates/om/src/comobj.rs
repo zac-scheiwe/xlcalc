@@ -482,9 +482,9 @@ impl crate::Application<'_> {
                     to_str(ansi_arg(args.get(1))?),
                 );
                 let o = if name.eq_ignore_ascii_case("lstrcmpia") {
-                    xlcalc::collate_compare(&x, &y)
+                    xlcalc_core::text::collate_compare(&x, &y)
                 } else {
-                    xlcalc::collate_compare_match_case(&x, &y)
+                    xlcalc_core::text::collate_compare_match_case(&x, &y)
                 };
                 Ok(Variant::I4(o as i32))
             }

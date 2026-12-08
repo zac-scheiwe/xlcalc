@@ -2,7 +2,6 @@ use super::strings::{ansi_code, ansi_unit};
 use super::util::{convert, is_null, long, text, text_out, units, R};
 use super::RtContext;
 use crate::VbaError;
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -69,12 +68,16 @@ struct State {
     attrs: BTreeMap<String, i32>,
 }
 
-thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State::default());
-}
+#[derive(Default)]
+pub(crate) struct Files(std::sync::Mutex<State>);
 
-fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
-    STATE.with(|s| f(&mut s.borrow_mut()))
+fn with<T>(ctx: &RtContext, f: impl FnOnce(&mut State) -> T) -> T {
+    f(&mut ctx
+        .session
+        .files
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()))
 }
 
 fn err(n: i32) -> VbaError {
@@ -140,7 +143,7 @@ pub(super) fn to_ansi(s: &str) -> Vec<u8> {
 
 pub(super) fn from_ansi(b: &[u8]) -> String {
     let u: Vec<u16> = b.iter().map(|&c| ansi_unit(u16::from(c))).collect();
-    xlcalc::wide::from_units(&u)
+    xlcalc_core::text::wide::from_units(&u)
 }
 
 pub(super) fn open(ctx: &RtContext, a: &[Variant]) -> R {
@@ -155,7 +158,7 @@ pub(super) fn open(ctx: &RtContext, a: &[Variant]) -> R {
     let num = file_no(ctx, &a[2])?;
     let len = long(ctx, &a[3])?;
     let access = long(ctx, &a[4])?;
-    if with(|st| st.files.contains_key(&num)) {
+    if with(ctx, |st| st.files.contains_key(&num)) {
         return Err(err(55));
     }
     if path_text.is_empty() {
@@ -180,7 +183,7 @@ pub(super) fn open(ctx: &RtContext, a: &[Variant]) -> R {
     if access != 0 && access != want && mode != Mode::Binary && mode != Mode::Random {
         return Err(err(54));
     }
-    if with(|st| {
+    if with(ctx, |st| {
         st.files.values().any(|f| {
             f.key == key
                 && (matches!(f.mode, Mode::Output | Mode::Append)
@@ -219,7 +222,7 @@ pub(super) fn open(ctx: &RtContext, a: &[Variant]) -> R {
         }
     }
     let pos = 0;
-    with(|st| {
+    with(ctx, |st| {
         st.files.insert(
             num,
             Open {
@@ -246,7 +249,7 @@ pub(super) fn close(ctx: &RtContext, a: &[Variant]) -> R {
     for v in a {
         nums.push(long(ctx, v)?);
     }
-    with(|st| {
+    with(ctx, |st| {
         if nums.is_empty() {
             st.files.clear();
         } else {
@@ -264,7 +267,7 @@ pub(super) fn freefile(ctx: &RtContext, a: &[Variant]) -> R {
         _ => 0,
     };
     let (lo, hi) = if range == 0 { (1, 255) } else { (256, 511) };
-    let n = with(|st| (lo..=hi).find(|n| !st.files.contains_key(n)));
+    let n = with(ctx, |st| (lo..=hi).find(|n| !st.files.contains_key(n)));
     match n {
         Some(n) => Ok(Variant::I2(n as i16)),
         None => Err(err(67)),
@@ -277,7 +280,7 @@ fn with_file<T>(
     f: impl FnOnce(&mut Open) -> Result<T, VbaError>,
 ) -> Result<T, VbaError> {
     let n = long(ctx, v).map_err(|_| err(52))?;
-    with(|st| f(get_file(st, n)?))
+    with(ctx, |st| f(get_file(st, n)?))
 }
 
 pub(super) fn eof(ctx: &RtContext, a: &[Variant]) -> R {
@@ -342,9 +345,9 @@ fn civil(days: i64) -> (i64, i64, i64) {
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let arith = (5 * doy + 2) / 153;
+    let d = doy - (153 * arith + 2) / 5 + 1;
+    let m = if arith < 10 { arith + 3 } else { arith - 9 };
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
@@ -426,7 +429,7 @@ fn text_file(ctx: &RtContext, v: &Variant) -> Result<i32, VbaError> {
 
 pub(super) fn print(ctx: &RtContext, a: &[Variant]) -> R {
     let n = text_file(ctx, &a[0])?;
-    with(|st| {
+    with(ctx, |st| {
         let f = get_file(st, n)?;
         if !matches!(f.mode, Mode::Output | Mode::Append) {
             return Err(err(54));
@@ -489,7 +492,7 @@ pub(super) fn print(ctx: &RtContext, a: &[Variant]) -> R {
 
 pub(super) fn write(ctx: &RtContext, a: &[Variant]) -> R {
     let n = text_file(ctx, &a[0])?;
-    with(|st| {
+    with(ctx, |st| {
         let f = get_file(st, n)?;
         if !matches!(f.mode, Mode::Output | Mode::Append) {
             return Err(err(54));
@@ -652,8 +655,8 @@ fn days_of(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
+    let arith = (m + 9) % 12;
+    let doy = (153 * arith + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468 + 25_569
 }
@@ -1203,7 +1206,7 @@ pub(super) fn kill(ctx: &RtContext, a: &[Variant]) -> R {
         return Err(err(53));
     }
     for path in hits {
-        if with(|st| is_open(st, &key_of(&path))) {
+        if with(ctx, |st| is_open(st, &key_of(&path))) {
             return Err(err(55));
         }
         let meta = fs::metadata(&path).map_err(|_| err(53))?;
@@ -1214,7 +1217,7 @@ pub(super) fn kill(ctx: &RtContext, a: &[Variant]) -> R {
             std::io::ErrorKind::NotFound => err(53),
             _ => io_error(&e, &path),
         })?;
-        with(|st| st.attrs.remove(&key_of(&path)));
+        with(ctx, |st| st.attrs.remove(&key_of(&path)));
     }
     Ok(Variant::Empty)
 }
@@ -1230,20 +1233,20 @@ pub(super) fn name(ctx: &RtContext, a: &[Variant]) -> R {
     if new.exists() {
         return Err(err(58));
     }
-    if with(|st| is_open(st, &key_of(&old))) {
+    if with(ctx, |st| is_open(st, &key_of(&old))) {
         return Err(err(55));
     }
     if new.parent().is_some_and(|d| !d.exists()) {
         return Err(err(53));
     }
     fs::rename(&old, &new).map_err(|e| io_error(&e, &new))?;
-    with(|st| st.attrs.remove(&key_of(&old)));
+    with(ctx, |st| st.attrs.remove(&key_of(&old)));
     Ok(Variant::Empty)
 }
 
 pub(super) fn file_copy(ctx: &RtContext, a: &[Variant]) -> R {
     let (src, dst) = (full_path(&text(ctx, &a[0])?), full_path(&text(ctx, &a[1])?));
-    if with(|st| is_open(st, &key_of(&dst))) {
+    if with(ctx, |st| is_open(st, &key_of(&dst))) {
         return Err(err(55));
     }
     fs::copy(&src, &dst).map_err(|e| io_error(&e, &src))?;
@@ -1290,7 +1293,7 @@ pub(super) fn get_attr(ctx: &RtContext, a: &[Variant]) -> R {
     let p = text(ctx, &a[0])?;
     let path = full_path(&p);
     let m = fs::metadata(&path).map_err(|e| io_error(&e, &path))?;
-    if let Some(n) = with(|st| st.attrs.get(&key_of(&path)).copied()) {
+    if let Some(n) = with(ctx, |st| st.attrs.get(&key_of(&path)).copied()) {
         return Ok(Variant::I2((n | if m.is_dir() { 16 } else { 0 }) as i16));
     }
     let mut n = 0;
@@ -1309,7 +1312,7 @@ pub(super) fn set_attr(ctx: &RtContext, a: &[Variant]) -> R {
     let mut perm = m.permissions();
     perm.set_readonly(attr & 1 != 0);
     fs::set_permissions(&path, perm).map_err(|e| io_error(&e, &path))?;
-    with(|st| st.attrs.insert(key_of(&path), attr & 0x27));
+    with(ctx, |st| st.attrs.insert(key_of(&path), attr & 0x27));
     Ok(Variant::Empty)
 }
 
@@ -1326,27 +1329,27 @@ pub(super) fn dir(ctx: &RtContext, a: &[Variant]) -> R {
         return Err(err(5));
     }
     if let Some(p) = given {
-        let names = list(&p, attr);
-        with(|st| st.dir = Some(names.into_iter()));
+        let names = list(ctx, &p, attr);
+        with(ctx, |st| st.dir = Some(names.into_iter()));
     }
-    let next = with(|st| st.dir.as_mut().map(Iterator::next));
+    let next = with(ctx, |st| st.dir.as_mut().map(Iterator::next));
     match next {
         None => Err(err(5)),
         Some(Some(n)) => text_out(n),
         Some(None) => {
-            with(|st| st.dir = None);
+            with(ctx, |st| st.dir = None);
             text_out(String::new())
         }
     }
 }
 
-fn dir_visible(path: &Path, is_dir: bool, attr: i32) -> bool {
-    let set = with(|st| st.attrs.get(&key_of(path)).copied()).unwrap_or(0);
+fn dir_visible(ctx: &RtContext, path: &Path, is_dir: bool, attr: i32) -> bool {
+    let set = with(ctx, |st| st.attrs.get(&key_of(path)).copied()).unwrap_or(0);
     let own = (set & 6) | if is_dir { 16 } else { 0 };
     own & !attr == 0
 }
 
-fn list(p: &str, attr: i32) -> Vec<String> {
+fn list(ctx: &RtContext, p: &str, attr: i32) -> Vec<String> {
     if p.is_empty() {
         return Vec::new();
     }
@@ -1355,7 +1358,7 @@ fn list(p: &str, attr: i32) -> Vec<String> {
     if !pat.contains(['*', '?']) {
         let path = dir.join(&pat);
         if let Ok(m) = fs::metadata(&path) {
-            if dir_visible(&path, m.is_dir(), attr) {
+            if dir_visible(ctx, &path, m.is_dir(), attr) {
                 let actual = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -1369,7 +1372,7 @@ fn list(p: &str, attr: i32) -> Vec<String> {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
             let path = e.path();
-            if dir_visible(&path, path.is_dir(), attr) && matches_pattern(&n, &pat) {
+            if dir_visible(ctx, &path, path.is_dir(), attr) && matches_pattern(&n, &pat) {
                 out.push(n);
             }
         }

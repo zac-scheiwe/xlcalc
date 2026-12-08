@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value as J;
-use xlcalc::{parse_cell_ref, parse_range_ref, SheetId, Value, Workbook};
+use xlcalc::{parse_cell_ref, parse_range_ref, Workbook};
+use xlcalc_core::address::SheetId;
+use xlcalc_core::Value;
 use xlcalc_om::{scode_error, OmError};
 use xlcalc_variant::{ObjectId, Variant};
 
@@ -65,7 +67,9 @@ fn to_value(v: &Variant) -> Value {
         Variant::I4(n) => Value::Number(f64::from(*n)),
         Variant::Bstr(s) => Value::from(s.as_str()),
         Variant::Bool(b) => Value::Bool(*b),
-        Variant::Error(code) => Value::Error(scode_error(*code).unwrap_or(xlcalc::XlError::VALUE)),
+        Variant::Error(code) => {
+            Value::Error(scode_error(*code).unwrap_or(xlcalc_core::XlError::VALUE))
+        }
         Variant::Array(sa) => {
             let (rows, cols) = match sa.bounds.as_slice() {
                 [(_, r), (_, c)] => (*r, *c),
@@ -75,9 +79,11 @@ fn to_value(v: &Variant) -> Value {
                 .flat_map(|r| (0..cols as usize).map(move |c| (r, c)))
                 .map(|(r, c)| to_value(&sa.data[c * rows as usize + r]))
                 .collect();
-            Value::Array(std::sync::Arc::new(xlcalc::Array::new(rows, cols, data)))
+            Value::Array(std::sync::Arc::new(xlcalc_core::Array::new(
+                rows, cols, data,
+            )))
         }
-        _ => Value::Error(xlcalc::XlError::VALUE),
+        _ => Value::Error(xlcalc_core::XlError::VALUE),
     }
 }
 
@@ -223,6 +229,7 @@ pub fn run(
     } = *cx;
     let excel_rejected = !rec["error"].is_null();
     let default = wb
+        .model()
         .sheet(default_sheet)
         .map(|s| s.name.clone())
         .unwrap_or_default();
@@ -294,7 +301,7 @@ pub fn run(
         "clear" => {
             let (sheet, a1) = place("range");
 
-            let scored = wb.has_data_tables();
+            let scored = wb.model().has_data_tables();
             let r = om.with(wb, |s| {
                 let range = s.range(&sheet, &a1)?;
                 s.method(range, "ClearContents")
@@ -459,8 +466,8 @@ fn read(
             eprintln!(
                 "dump {a1} = {} {:?} fmt={:?} engine={}",
                 show_value(&got),
-                wb.formula_text(addr),
-                wb.number_format(addr),
+                wb.book().formula_text(addr),
+                wb.model().number_format(addr),
                 show_value(&cell_result(wb, addr))
             );
         }

@@ -1,11 +1,13 @@
 use crate::package::{dir_of, resolve, Package, Rel};
 use crate::rawxml::{self, Tag};
 use crate::xml::{self, Node};
-use xlcalc::drawing::{
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_core::Value;
+use xlcalc_model::drawing::{
     Anchor, Chart, ChartAxis, Image, NameLink, Part, PointText, Pos, Series, SeriesFmt, Shape,
     ShapeKind, ShapeProps, SheetDrawing,
 };
-use xlcalc::{CellAddr, Rect, SheetId, Value, Workbook};
+use xlcalc_model::workbook::Model;
 
 pub(crate) const NS_XDR: &str =
     "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
@@ -188,16 +190,16 @@ fn body_text(obj: &Node) -> String {
     paras.join("\n")
 }
 
-fn anchor_pos(wb: &Workbook, sheet: SheetId, n: &Node) -> Option<Pos> {
+fn anchor_pos(md: &Model, sheet: SheetId, n: &Node) -> Option<Pos> {
     Some(match n.name.as_str() {
         "twoCellAnchor" => {
             let from = anchor_of(n.child("from")?);
             let to = anchor_of(n.child("to")?);
             let (from, to) = if n.attr("halfPt") == Some("1") {
                 let snap = |a: &Anchor| {
-                    let (x, y) = wb.anchor_xy(sheet, a);
+                    let (x, y) = md.anchor_xy(sheet, a);
                     let s = |v: i64| (v as f64 / 6350.0).round() as i64 * 6350;
-                    wb.xy_anchor(sheet, s(x), s(y))
+                    md.xy_anchor(sheet, s(x), s(y))
                 };
                 (snap(&from), snap(&to))
             } else {
@@ -206,11 +208,11 @@ fn anchor_pos(wb: &Workbook, sheet: SheetId, n: &Node) -> Option<Pos> {
             let both = Pos::Both { from, to };
             match n.attr("editAs") {
                 Some("oneCell") => {
-                    let (_, _, w, h) = wb.shape_rect_emu(sheet, &both);
+                    let (_, _, w, h) = md.shape_rect_emu(sheet, &both);
                     Pos::One { from, w, h }
                 }
                 Some("absolute") => {
-                    let (x, y, w, h) = wb.shape_rect_emu(sheet, &both);
+                    let (x, y, w, h) = md.shape_rect_emu(sheet, &both);
                     Pos::Abs { x, y, w, h }
                 }
                 _ => both,
@@ -275,7 +277,7 @@ struct Ctx<'a> {
 }
 
 fn parse_anchor(
-    wb: &Workbook,
+    md: &Model,
     sheet: SheetId,
     pkg: &Package,
     dpart: &str,
@@ -289,7 +291,7 @@ fn parse_anchor(
             .iter()
             .find(|k| is_object(k))
     })?;
-    let pos = anchor_pos(wb, sheet, n)?;
+    let pos = anchor_pos(md, sheet, n)?;
     let locked = n
         .child("clientData")
         .is_none_or(|d| d.attr("fLocksWithSheet") != Some("0"));
@@ -300,12 +302,12 @@ fn parse_anchor(
         dpart,
         rels,
     };
-    let (shape, chart) = build_shape(wb, &cx, obj, pos, locked, None, &mut members)?;
+    let (shape, chart) = build_shape(md, &cx, obj, pos, locked, None, &mut members)?;
     Some((shape, chart, members))
 }
 
 fn build_shape(
-    wb: &Workbook,
+    md: &Model,
     cx: &Ctx,
     obj: &Node,
     pos: Pos,
@@ -339,7 +341,7 @@ fn build_shape(
         "grpSp" => {
             let mut ids = Vec::new();
             let [_, _, _, _, chx, chy, chw, chh] = xfrm_of(obj)?;
-            let (gx, gy, gw, gh) = wb.shape_rect_emu(sheet, &pos);
+            let (gx, gy, gw, gh) = md.shape_rect_emu(sheet, &pos);
             let map = |v: i64, ch: i64, chl: i64, g: i64, gl: i64| -> i64 {
                 if chl == 0 {
                     g
@@ -364,9 +366,9 @@ fn build_shape(
                     scale(w, chw, gw),
                     scale(h, chh, gh),
                 );
-                let kpos = wb.pos_for(sheet, pos.placement(), r);
+                let kpos = md.pos_for(sheet, pos.placement(), r);
                 let mut inner = Vec::new();
-                if let Some((s, _)) = build_shape(wb, cx, k, kpos, true, Some(id), &mut inner) {
+                if let Some((s, _)) = build_shape(md, cx, k, kpos, true, Some(id), &mut inner) {
                     ids.push(s.id);
                     members.push(s);
                     members.extend(inner);
@@ -394,7 +396,7 @@ fn build_shape(
     let rotation = xfrm.map_or(0.0, |x| num(x, "rot") as f64 / 60000.0);
     let flip = |k: &str| xfrm.is_some_and(|x| x.attr(k) == Some("1"));
     let chart = if chart_ref.is_some() {
-        chart_ref.as_ref().and_then(|(p, _)| read_chart(wb, pkg, p))
+        chart_ref.as_ref().and_then(|(p, _)| read_chart(md, pkg, p))
     } else {
         None
     };
@@ -430,7 +432,7 @@ fn build_shape(
                         }
                     }
                     (!address.is_empty() || !sub_address.is_empty()).then(|| {
-                        xlcalc::drawing::ShapeLink {
+                        xlcalc_model::drawing::ShapeLink {
                             address,
                             sub_address,
                             screen_tip: Some(h.attr("tooltip").unwrap_or("").to_string()),
@@ -446,7 +448,7 @@ fn build_shape(
 }
 
 pub(crate) fn read_drawing(
-    wb: &Workbook,
+    md: &Model,
     sheet: SheetId,
     pkg: &Package,
     dpart: &str,
@@ -472,7 +474,7 @@ pub(crate) fn read_drawing(
                 n.name.as_str(),
                 "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor"
             ) {
-                parse_anchor(wb, sheet, pkg, dpart, &rels, n)
+                parse_anchor(md, sheet, pkg, dpart, &rels, n)
             } else {
                 None
             };
@@ -498,9 +500,15 @@ pub(crate) fn read_drawing(
 pub(crate) fn drawing_part_of(pkg: &Package, sheet_part: &str) -> Option<(String, String)> {
     let rels = pkg.rels(sheet_part);
     let bytes = pkg.part(sheet_part)?;
-    let split = rawxml::split(bytes).ok()?;
-    let d = split.kid("drawing")?;
-    let tag = Tag::parse(&d.raw).ok()?;
+
+    if !rawxml::contains(bytes, b"drawing") {
+        return None;
+    }
+
+    let text = std::str::from_utf8(bytes).ok()?;
+    let split = rawxml::split_ranges(text).ok()?;
+    let d = split.kids.iter().find(|(n, _)| n == "drawing")?;
+    let tag = Tag::parse(&text[d.1.clone()]).ok()?;
     let rid = tag
         .attrs
         .iter()
@@ -511,13 +519,13 @@ pub(crate) fn drawing_part_of(pkg: &Package, sheet_part: &str) -> Option<(String
 }
 
 pub(crate) fn read_sheet_drawing(
-    wb: &Workbook,
+    md: &Model,
     sheet: SheetId,
     pkg: &Package,
     sheet_part: &str,
 ) -> Option<SheetDrawing> {
     let (dpart, _) = drawing_part_of(pkg, sheet_part)?;
-    let p = read_drawing(wb, sheet, pkg, &dpart)?;
+    let p = read_drawing(md, sheet, pkg, &dpart)?;
     let mut shapes: Vec<Shape> = Vec::new();
     for i in p.items {
         if let Some(s) = i.shape {
@@ -572,7 +580,7 @@ fn split_top(s: &str) -> Vec<String> {
     out
 }
 
-pub(crate) fn parse_ref(wb: &Workbook, f: &str) -> Option<Part> {
+pub(crate) fn parse_ref(md: &Model, f: &str) -> Option<Part> {
     let f = f.trim();
     let inner = f
         .strip_prefix('(')
@@ -581,7 +589,7 @@ pub(crate) fn parse_ref(wb: &Workbook, f: &str) -> Option<Part> {
     let mut areas = Vec::new();
     for piece in split_top(inner) {
         let (sh, r) = piece.rsplit_once('!')?;
-        let id = wb.sheet_by_name(&unquote_sheet(sh))?.id;
+        let id = md.sheet_by_name(&unquote_sheet(sh))?.id;
         let (a, b) = r.split_once(':').unwrap_or((r, r));
         let (r0, c0) = parse_cell_ref(a)?;
         let (r1, c1) = parse_cell_ref(b)?;
@@ -590,7 +598,7 @@ pub(crate) fn parse_ref(wb: &Workbook, f: &str) -> Option<Part> {
     Some(Part::Refs(areas))
 }
 
-fn chart_formula(wb: &Workbook, f: &str) -> Option<Part> {
+fn chart_formula(md: &Model, f: &str) -> Option<Part> {
     let f = f.trim();
     let link = |scope: Option<SheetId>, name: &str| {
         let plain = name.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '\\')
@@ -599,7 +607,7 @@ fn chart_formula(wb: &Workbook, f: &str) -> Option<Part> {
         plain.then(|| {
             Part::Name(NameLink {
                 scope,
-                name: wb
+                name: md
                     .names()
                     .get(name, scope)
                     .map_or_else(|| name.to_string(), |d| d.name.clone()),
@@ -609,9 +617,9 @@ fn chart_formula(wb: &Workbook, f: &str) -> Option<Part> {
     if let Some(name) = f.strip_prefix("[0]!") {
         return link(None, name);
     }
-    parse_ref(wb, f).or_else(|| {
+    parse_ref(md, f).or_else(|| {
         let (sheet, name) = f.rsplit_once('!')?;
-        link(Some(wb.sheet_by_name(&unquote_sheet(sheet))?.id), name)
+        link(Some(md.sheet_by_name(&unquote_sheet(sheet))?.id), name)
     })
 }
 
@@ -626,20 +634,20 @@ fn literal_part(n: &Node) -> Part {
         Part::Text(format!(
             "{{{}}}",
             pts.iter()
-                .map(|p| xlcalc::drawing::quoted_item(p))
+                .map(|p| xlcalc_model::drawing::quoted_item(p))
                 .collect::<Vec<_>>()
                 .join(",")
         ))
     }
 }
 
-fn series_part(wb: &Workbook, n: &Node) -> Part {
+fn series_part(md: &Model, n: &Node) -> Part {
     for k in &n.kids {
         match k.name.as_str() {
             "strRef" | "numRef" | "multiLvlStrRef" => {
                 return k
                     .child("f")
-                    .and_then(|f| chart_formula(wb, &f.text))
+                    .and_then(|f| chart_formula(md, &f.text))
                     .unwrap_or(Part::Dead)
             }
             "numLit" | "strLit" => return literal_part(k),
@@ -752,16 +760,19 @@ fn legend_code(v: &str) -> i32 {
     }
 }
 
-fn text_link(wb: &Workbook, tx: &Node) -> Option<Part> {
+fn text_link(md: &Model, tx: &Node) -> Option<Part> {
     let f = &find(tx, "f")?.text;
     if let Some(t) = f.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
         return Some(Part::Text(t.replace("\"\"", "\"")));
     }
 
-    chart_formula(wb, f).or_else(|| f.contains('!').then(|| Part::External(f.clone())))
+    chart_formula(md, f).or_else(|| {
+        f.contains('!')
+            .then(|| Part::External(f.clone(), Vec::new()))
+    })
 }
 
-fn label_texts(wb: &Workbook, ser: &Node) -> Vec<PointText> {
+fn label_texts(md: &Model, ser: &Node) -> Vec<PointText> {
     let Some(labels) = ser.child("dLbls") else {
         return Vec::new();
     };
@@ -770,7 +781,7 @@ fn label_texts(wb: &Workbook, ser: &Node) -> Vec<PointText> {
         .filter_map(|l| {
             let idx: u16 = l.child("idx")?.attr("val")?.parse().ok()?;
             let tx = l.child("tx").filter(|tx| find(tx, "fld").is_none())?;
-            let link = text_link(wb, tx);
+            let link = text_link(md, tx);
             if link.is_none() && tx.child("rich").is_none() {
                 return None;
             }
@@ -784,14 +795,14 @@ fn label_texts(wb: &Workbook, ser: &Node) -> Vec<PointText> {
         .collect()
 }
 
-fn axis_of(wb: &Workbook, ax: &Node, value_axis: bool) -> ChartAxis {
+fn axis_of(md: &Model, ax: &Node, value_axis: bool) -> ChartAxis {
     let mut a = ChartAxis::new(false);
     a.grid_major = ax.child("majorGridlines").is_some();
     a.grid_minor = ax.child("minorGridlines").is_some();
     if let Some(t) = ax.child("title") {
         a.has_title = true;
         a.title = rich_text(t);
-        a.title_ref = text_link(wb, t);
+        a.title_ref = text_link(md, t);
     }
     if let Some(s) = ax.child("scaling") {
         let v = |n: &str| {
@@ -818,7 +829,7 @@ fn axis_of(wb: &Workbook, ax: &Node, value_axis: bool) -> ChartAxis {
     a
 }
 
-pub(crate) fn read_chart(wb: &Workbook, pkg: &Package, part: &str) -> Option<Chart> {
+pub(crate) fn read_chart(md: &Model, pkg: &Package, part: &str) -> Option<Chart> {
     let bytes = pkg.part(part)?;
     let tree = xml::parse(bytes).ok()?;
     let space = &tree;
@@ -854,16 +865,16 @@ pub(crate) fn read_chart(wb: &Workbook, pkg: &Package, part: &str) -> Option<Cha
         }
         for s in el.children("ser") {
             let tx = s.child("tx");
-            let name = tx.map_or(Part::None, |t| series_part(wb, t));
+            let name = tx.map_or(Part::None, |t| series_part(md, t));
             let (x, v) = if el.name == "scatterChart" || el.name == "bubbleChart" {
                 (
-                    s.child("xVal").map_or(Part::None, |n| series_part(wb, n)),
-                    s.child("yVal").map_or(Part::None, |n| series_part(wb, n)),
+                    s.child("xVal").map_or(Part::None, |n| series_part(md, n)),
+                    s.child("yVal").map_or(Part::None, |n| series_part(md, n)),
                 )
             } else {
                 (
-                    s.child("cat").map_or(Part::None, |n| series_part(wb, n)),
-                    s.child("val").map_or(Part::None, |n| series_part(wb, n)),
+                    s.child("cat").map_or(Part::None, |n| series_part(md, n)),
+                    s.child("val").map_or(Part::None, |n| series_part(md, n)),
                 )
             };
             let order = s
@@ -880,7 +891,7 @@ pub(crate) fn read_chart(wb: &Workbook, pkg: &Package, part: &str) -> Option<Cha
                     chart_type: t,
                     axis_group: group,
                     fmt: SeriesFmt {
-                        label_texts: label_texts(wb, s),
+                        label_texts: label_texts(md, s),
                         ..crate::serfmt_xml::read_fmt(s, &el.name, t)
                     },
                 },
@@ -893,14 +904,14 @@ pub(crate) fn read_chart(wb: &Workbook, pkg: &Package, part: &str) -> Option<Cha
         c.has_title = true;
         if find(t, "tx").is_some() {
             c.bag.insert(
-                xlcalc::drawing::TITLE_TYPED.into(),
-                xlcalc::drawing::BagVal::I(1),
+                xlcalc_model::drawing::TITLE_TYPED.into(),
+                xlcalc_model::drawing::BagVal::I(1),
             );
             c.title = rich_text(t);
         } else {
             c.title = "Chart Title".into();
         }
-        c.title_ref = text_link(wb, t);
+        c.title_ref = text_link(md, t);
     }
     if let Some(l) = chart_el.child("legend") {
         c.has_legend = true;
@@ -931,18 +942,18 @@ pub(crate) fn read_chart(wb: &Workbook, pkg: &Package, part: &str) -> Option<Cha
         .find(|a| id_of(a).as_ref() == secondary_ids.get(1))
         .or_else(|| sec.iter().find(|a| a.name == "valAx"))
     {
-        c.axes[2] = axis_of(wb, a, true);
+        c.axes[2] = axis_of(md, a, true);
 
         c.bag.insert(
-            xlcalc::drawing::SECONDARY_ZERO.into(),
-            xlcalc::drawing::BagVal::I(1),
+            xlcalc_model::drawing::SECONDARY_ZERO.into(),
+            xlcalc_model::drawing::BagVal::I(1),
         );
     }
     let axes = prim;
 
     c.bag.insert(
-        xlcalc::drawing::CAT_CROSS.into(),
-        xlcalc::drawing::BagVal::I(1),
+        xlcalc_model::drawing::CAT_CROSS.into(),
+        xlcalc_model::drawing::BagVal::I(1),
     );
 
     for (k, other) in [(0, "Axis2"), (1, "Axis1")] {
@@ -962,18 +973,20 @@ pub(crate) fn read_chart(wb: &Workbook, pkg: &Package, part: &str) -> Option<Cha
         };
         c.bag.insert(
             format!("{other}.Crosses"),
-            xlcalc::drawing::BagVal::I(crosses),
+            xlcalc_model::drawing::BagVal::I(crosses),
         );
         if let Some(v) = at {
-            c.bag
-                .insert(format!("{other}.CrossesAt"), xlcalc::drawing::BagVal::D(v));
+            c.bag.insert(
+                format!("{other}.CrossesAt"),
+                xlcalc_model::drawing::BagVal::D(v),
+            );
         }
     }
     if let Some(a) = axes.first() {
-        c.axes[0] = axis_of(wb, a, a.name == "valAx");
+        c.axes[0] = axis_of(md, a, a.name == "valAx");
     }
     if let Some(a) = axes.get(1) {
-        c.axes[1] = axis_of(wb, a, true);
+        c.axes[1] = axis_of(md, a, true);
     } else if axes.is_empty() {
         c.axes = [
             ChartAxis::new(false),
@@ -1011,15 +1024,15 @@ pub(crate) fn read_chart(wb: &Workbook, pkg: &Package, part: &str) -> Option<Cha
             .is_some_and(|v| v != "0")
     {
         c.bag.insert(
-            xlcalc::drawing::TITLE_DELETED.into(),
-            xlcalc::drawing::BagVal::I(1),
+            xlcalc_model::drawing::TITLE_DELETED.into(),
+            xlcalc_model::drawing::BagVal::I(1),
         );
     }
     Some(c)
 }
 
-pub(crate) fn cell_cache(wb: &Workbook, s: SheetId, row: u32, col: u32) -> Option<(bool, String)> {
-    match wb.value(CellAddr::new(s, row, col)) {
+pub(crate) fn cell_cache(md: &Model, s: SheetId, row: u32, col: u32) -> Option<(bool, String)> {
+    match md.value(CellAddr::new(s, row, col)) {
         Value::Number(n) => Some((true, crate::write::number_text(n))),
         Value::Bool(b) => Some((true, if b { "1" } else { "0" }.to_string())),
         Value::Text(t) => Some((false, t.to_string())),

@@ -11,6 +11,7 @@ name = "xlcalc-com"
 path = "src/main.rs"
 
 [dependencies]
+xlcalc-core.workspace = true
 xlcalc-om = { path = "../om" }
 xlcalc-variant = { path = "../variant" }
 xlcalc.workspace = true
@@ -28,3 +29,6 @@ windows = { version = "=0.62.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "=0.62.2"
+
+[package.metadata.xlcalc]
+role = "abi"

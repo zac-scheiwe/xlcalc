@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use xlcalc::{col_to_letters, letters_to_col};
+use xlcalc_core::address::{col_to_letters, letters_to_col};
 
 pub const ALIAS: &str = "_calc_wb_";
 
@@ -250,6 +250,9 @@ fn cell_text_len(chars: &[char], i: usize) -> usize {
 }
 
 pub fn dead_refs(text: &str, in_name: bool) -> String {
+    if !text.contains("#REF!") {
+        return text.to_string();
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut s = String::with_capacity(text.len());
     let mut i = 0;
@@ -280,6 +283,12 @@ pub fn dead_refs(text: &str, in_name: bool) -> String {
 }
 
 pub fn prepare(text: &str, aliases: &mut BTreeSet<String>) -> String {
+    if !["_xlpm.", "[0]!", "_xlfn.ANCHORARRAY(", "_xlfn.SINGLE("]
+        .iter()
+        .any(|p| text.contains(p))
+    {
+        return text.to_string();
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut s = String::with_capacity(text.len());
     let mut i = 0;
@@ -368,7 +377,7 @@ pub fn file_meaning(text: &str, tables: &[String]) -> String {
         }
         let prefixed = tok.len() > 3 && tok[..3].eq_ignore_ascii_case("_xl");
         if next == Some('(') {
-            return (!prefixed && !xlcalc::file_prefix(tok).is_empty())
+            return (!prefixed && !xlcalc_model::fileform::file_prefix(tok).is_empty())
                 .then(|| format!("{UDF}{tok}"));
         }
         (next != Some('[')
@@ -395,7 +404,7 @@ pub fn unescape_xstring(s: &str) -> String {
         if chars[i] == '_' && i + 6 < chars.len() && chars[i + 1] == 'x' && chars[i + 6] == '_' {
             let hex: String = chars[i + 2..i + 6].iter().collect();
             if let Ok(unit) = u16::from_str_radix(&hex, 16) {
-                out.push_str(&xlcalc::wide::from_units(&[unit]));
+                out.push_str(&xlcalc_core::text::wide::from_units(&[unit]));
                 i += 7;
                 continue;
             }
@@ -403,7 +412,7 @@ pub fn unescape_xstring(s: &str) -> String {
         out.push(chars[i]);
         i += 1;
     }
-    xlcalc::wide::join_halves(out)
+    xlcalc_core::text::wide::join_halves(out)
 }
 
 pub fn ext_index(text: &str, keys: &[String]) -> String {

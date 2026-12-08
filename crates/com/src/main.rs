@@ -1,4 +1,6 @@
 #[cfg(windows)]
+mod abi_state;
+#[cfg(windows)]
 mod dispatch;
 #[cfg(windows)]
 mod events;
@@ -16,9 +18,8 @@ fn main() -> std::process::ExitCode {
         .map(|a| a.trim_start_matches(['/', '-']).to_ascii_lowercase())
         .collect();
     let open_macros = args.iter().any(|a| a == "openmacros");
-    dispatch::set_open_macros(open_macros);
     let excel_books = args.iter().any(|a| a == "excelbooks");
-    dispatch::set_excel_books(excel_books);
+    abi_state::set_options(open_macros, excel_books);
     let r = match args.first().map_or("", String::as_str) {
         "regserver" => register::register(open_macros, excel_books)
             .map(|()| println!("registered {}", register::PROGID)),

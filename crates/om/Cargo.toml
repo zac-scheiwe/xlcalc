@@ -7,7 +7,16 @@ license.workspace = true
 publish = false
 
 [dependencies]
+xlcalc-fnlib.workspace = true
+xlcalc-calc.workspace = true
+xlcalc-core.workspace = true
+xlcalc-formula.workspace = true
+xlcalc-model.workspace = true
+xlcalc-numfmt.workspace = true
+xlcalc-parser.workspace = true
 xlcalc.workspace = true
+xlcalc-commands.workspace = true
+xlcalc-pivot.workspace = true
 xlcalc-variant = { path = "../variant" }
 xlcalc-xlsx = { path = "../xlsx" }
 xlcalc-vba = { path = "../vba" }

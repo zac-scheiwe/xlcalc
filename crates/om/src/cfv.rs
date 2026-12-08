@@ -1,6 +1,6 @@
 use crate::sheetprot::ProtObject;
-use xlcalc::cfv::{CfKind, CfRule, Dv, Dxf, IconSetSpec, ScaleCrit};
-use xlcalc::{CellAddr, Rect, SheetId};
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_model::cfv::{CfKind, CfRule, Dv, Dxf, IconSetSpec, ScaleCrit};
 use xlcalc_variant::{HResult, Variant};
 
 use crate::app::{unsupported, Application, BookId, Object, RangeRef};
@@ -8,6 +8,20 @@ use crate::conv::Args;
 use crate::error::OmError;
 use crate::style::StyleOwner;
 use crate::typelib::{InvokeKind, Member};
+
+fn to_relative(
+    b: xlcalc_calc::host::BookRef<'_>,
+    text: &str,
+    anchor: CellAddr,
+) -> Result<String, String> {
+    let hd = b.calc.host_display();
+    b.model.cfv_to_relative(
+        text,
+        anchor,
+        b.compile_env(),
+        hd.as_ref().map(|f| f as &dyn Fn(&str) -> Option<String>),
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CfIface {
@@ -54,7 +68,7 @@ impl Application<'_> {
     fn scale_of(&self, book: BookId, sheet: SheetId, id: u32) -> Result<Vec<ScaleCrit>, OmError> {
         let wb = &self.book(book)?.wb;
         let gone = OmError::bad_index;
-        let sh = wb.cfv_sheet(sheet).ok_or_else(gone)?;
+        let sh = wb.doc().cfv_sheet(sheet).ok_or_else(gone)?;
         let i = sh.index_of(id).ok_or_else(gone)?;
         match &sh.rules[i].kind {
             CfKind::ColorScale(c) => Ok(c.clone()),
@@ -224,7 +238,8 @@ impl Application<'_> {
                     Err(refused())
                 } else if t.starts_with('=') && t.len() > 1 {
                     let wb = &self.book(book)?.wb;
-                    wb.cfv_threshold_formula(t, anchor)
+                    wb.read()
+                        .cfv_threshold_formula(t, anchor)
                         .map(CfValue::Formula)
                         .ok_or_else(refused)
                 } else if let Ok(n) = bare.parse::<f64>() {
@@ -315,7 +330,7 @@ impl Application<'_> {
         let iface = self
             .book(book)
             .ok()
-            .and_then(|b| b.wb.cfv_sheet(sheet))
+            .and_then(|b| b.wb.doc().cfv_sheet(sheet))
             .and_then(|s| s.index_of(id).map(|i| CfIface::of(&s.rules[i].kind)))
             .unwrap_or(CfIface::Plain);
         let scope = scope.to_vec();
@@ -326,7 +341,7 @@ impl Application<'_> {
         let (r, c) = self
             .book(book)
             .ok()
-            .and_then(|b| b.wb.cfv_sheet(sheet))
+            .and_then(|b| b.wb.doc().cfv_sheet(sheet))
             .map(|s| s.anchor(id))
             .unwrap_or((0, 0));
         CellAddr::new(sheet, r, c)
@@ -340,6 +355,7 @@ impl Application<'_> {
         let (sheet, _) = self.cf_target(r)?;
         let wb = &self.book(r.book)?.wb;
         Ok(wb
+            .doc()
             .cfv_sheet(sheet)
             .map_or_else(Vec::new, |s| s.listing(rects)))
     }
@@ -387,7 +403,7 @@ impl Application<'_> {
             ("Delete", Func) => {
                 self.object_guard(r.book, sheet, ProtObject::FormatCondition, None)?;
                 let wb = &mut self.book_mut(r.book)?.wb;
-                wb.cfv_clear_range(sheet, &rects);
+                wb.own_mut()?.cfv_clear_range(sheet, &rects);
                 Ok(Variant::Empty)
             }
             ("Add", Func) => {
@@ -550,7 +566,7 @@ impl Application<'_> {
             let wb = &self.book(r.book)?.wb;
             let f2 = f2.filter(|_| matches!(op, Some(1 | 2)));
             for f in [&f1, &f2].into_iter().flatten() {
-                if wb.cfv_bare_area(f, anchor) {
+                if wb.read().cfv_bare_area(f, anchor) {
                     return Err(invalid());
                 }
             }
@@ -579,14 +595,13 @@ impl Application<'_> {
         let conv = |wb: &xlcalc::Workbook, f: Option<String>| -> Result<Option<String>, OmError> {
             match f {
                 None => Ok(None),
-                Some(t) => wb
-                    .cfv_to_relative(&t, anchor)
+                Some(t) => to_relative(wb.book(), &t, anchor)
                     .map(Some)
                     .map_err(|_| OmError::app_defined()),
             }
         };
-        let f1 = conv(wb, f1)?;
-        let f2 = conv(wb, f2)?;
+        let f1 = conv(wb.own()?, f1)?;
+        let f2 = conv(wb.own()?, f2)?;
         let rule = CfRule {
             id: 0,
             prio: 0,
@@ -607,7 +622,7 @@ impl Application<'_> {
             f2,
             dxf: Dxf::default(),
         };
-        let sh = wb.cfv_sheet_mut(sheet);
+        let sh = wb.own_mut()?.doc_mut().cfv_sheet_mut(sheet);
         let id = sh.add_on_range(rule, rects);
         Ok(self.cf_handle(book, sheet, id, rects))
     }
@@ -625,7 +640,7 @@ impl Application<'_> {
         let gone = || OmError::exception(crate::error::SCODE_BAD_INDEX, None);
         let (pos, rule, areas, at) = {
             let wb = &self.book(book)?.wb;
-            let sh = wb.cfv_sheet(sheet).ok_or_else(gone)?;
+            let sh = wb.doc().cfv_sheet(sheet).ok_or_else(gone)?;
             let pos = sh.index_of(id).ok_or_else(gone)?;
             (
                 pos,
@@ -651,14 +666,14 @@ impl Application<'_> {
                 }
                 self.object_guard(book, sheet, ProtObject::FormatCondition, None)?;
                 let wb = &mut self.book_mut(book)?.wb;
-                let sh = wb.cfv_sheet_mut(sheet);
+                let sh = wb.own_mut()?.doc_mut().cfv_sheet_mut(sheet);
                 sh.set_priority(pos, p);
                 Ok(Variant::Empty)
             }
             ("SetFirstPriority", Func) | ("SetLastPriority", Func) => {
                 self.object_guard(book, sheet, ProtObject::FormatCondition, None)?;
                 let wb = &mut self.book_mut(book)?.wb;
-                let sh = wb.cfv_sheet_mut(sheet);
+                let sh = wb.own_mut()?.doc_mut().cfv_sheet_mut(sheet);
 
                 let p = match m.name {
                     "SetFirstPriority" => 1,
@@ -692,8 +707,11 @@ impl Application<'_> {
                 );
                 let wb = &mut self.book_mut(book)?.wb;
                 let moved = [&rule.f1, &rule.f2].map(|f| {
-                    f.as_ref()
-                        .map(|t| wb.cfv_retarget(t, old, new).unwrap_or_else(|| t.clone()))
+                    f.as_ref().map(|t| {
+                        wb.read()
+                            .cfv_retarget(t, old, new)
+                            .unwrap_or_else(|| t.clone())
+                    })
                 });
                 let done = self.cf_edit(book, sheet, id, |r| {
                     let [f1, f2] = moved;
@@ -701,7 +719,10 @@ impl Application<'_> {
                     r.f2 = f2;
                 })?;
                 let wb = &mut self.book_mut(book)?.wb;
-                wb.cfv_sheet_mut(sheet).set_applies_to(id, &rects);
+                wb.own_mut()?
+                    .doc_mut()
+                    .cfv_sheet_mut(sheet)
+                    .set_applies_to(id, &rects);
                 Ok(done)
             }
             ("ReverseOrder" | "ShowIconOnly", Get) => Ok(Variant::Bool(false)),
@@ -727,13 +748,13 @@ impl Application<'_> {
                 let wb = &self.book(book)?.wb;
                 match f {
                     Some(f) => Ok(Variant::Bstr(
-                        wb.cfv_from_relative(f, anchor).unwrap_or_default(),
+                        wb.model().cfv_from_relative(f, anchor).unwrap_or_default(),
                     )),
                     None if matches!(&rule.kind, CfKind::Text { text, .. } if text.is_empty()) => {
                         Err(OmError::app_defined())
                     }
                     None if m.name == "Formula1" && !matches!(rule.kind, CfKind::CellValue(_)) => {
-                        Ok(Variant::Bstr(wb.cf_condition_text(sheet, &rule)))
+                        Ok(Variant::Bstr(wb.model().cf_condition_text(sheet, &rule)))
                     }
                     None => Err(OmError::app_defined()),
                 }
@@ -908,11 +929,13 @@ impl Application<'_> {
                 }
             }
             ("AppliesTo", Get) => self.new_multi(book, sheet, &areas, crate::app::Mode::Cells),
-            ("NumberFormat", Get) => match self.book(book)?.wb.cfv_number_format(&rule.dxf) {
-                xlcalc::CfNumberFormat::Code(f) => Ok(bstr(&f)),
-                xlcalc::CfNumberFormat::Unset => Ok(Variant::Empty),
-                xlcalc::CfNumberFormat::Gone => Err(OmError::app_defined()),
-            },
+            ("NumberFormat", Get) => {
+                match self.book(book)?.wb.read().cfv_number_format(&rule.dxf) {
+                    xlcalc_model::cellfmt::CfNumberFormat::Code(f) => Ok(bstr(&f)),
+                    xlcalc_model::cellfmt::CfNumberFormat::Unset => Ok(Variant::Empty),
+                    xlcalc_model::cellfmt::CfNumberFormat::Gone => Err(OmError::app_defined()),
+                }
+            }
             ("NumberFormat", Put) => {
                 let f = match Application::put_value(a).get(0) {
                     None | Some(Variant::Empty) => ";;".to_string(),
@@ -924,7 +947,10 @@ impl Application<'_> {
                 self.object_guard(book, sheet, ProtObject::FormatCondition, None)?;
 
                 self.cf_edit(book, sheet, id, |_| ())?;
-                self.book_mut(book)?.wb.cfv_put_number_format(sheet, id, &f);
+                self.book_mut(book)?
+                    .wb
+                    .own_mut()?
+                    .cfv_put_number_format(sheet, id, &f);
                 Ok(Variant::Empty)
             }
             ("Font", Get) => Ok(self.alloc(Object::Font(owner))),
@@ -939,7 +965,7 @@ impl Application<'_> {
             ("Delete", Func) => {
                 self.object_guard(book, sheet, ProtObject::FormatCondition, None)?;
                 let wb = &mut self.book_mut(book)?.wb;
-                wb.cfv_delete_rule_at(sheet, id, scope);
+                wb.own_mut()?.cfv_delete_rule_at(sheet, id, scope);
                 Ok(Variant::Empty)
             }
             ("Modify" | "_Modify", Func) => self.cf_modify(book, sheet, scope, &rule, anchor, a),
@@ -999,10 +1025,10 @@ impl Application<'_> {
                     let t = cf_formula_arg(a, i)
                         .map_err(|_| invalid())?
                         .ok_or_else(invalid)?;
-                    if wb.cfv_bare_area(&t, anchor) {
+                    if wb.read().cfv_bare_area(&t, anchor) {
                         return Err(invalid());
                     }
-                    wb.cfv_to_relative(&t, anchor).map_err(|_| invalid())
+                    to_relative(wb.read(), &t, anchor).map_err(|_| invalid())
                 };
                 let f1 = conv(2)?;
                 let f2 = if ty == 1 && matches!(op, 1 | 2) {
@@ -1016,14 +1042,15 @@ impl Application<'_> {
                     CfKind::Expression
                 };
                 let wb = &mut self.book_mut(book)?.wb;
-                let prio = wb.cfv_sheet_mut(sheet).next_priority();
-                wb.cfv_put_on_scope(sheet, id, scope, None, |sh| {
-                    if let Some(pos) = sh.index_of(id) {
-                        let r = &mut sh.rules[pos];
-                        (r.kind, r.f1, r.f2, r.stop, r.prio) = (kind, Some(f1), f2, true, prio);
-                        sh.rules.sort_by_key(|r| r.prio);
-                    }
-                });
+                let prio = wb.own_mut()?.doc_mut().cfv_sheet_mut(sheet).next_priority();
+                wb.own_mut()?
+                    .cfv_put_on_scope(sheet, id, scope, None, |sh| {
+                        if let Some(pos) = sh.index_of(id) {
+                            let r = &mut sh.rules[pos];
+                            (r.kind, r.f1, r.f2, r.stop, r.prio) = (kind, Some(f1), f2, true, prio);
+                            sh.rules.sort_by_key(|r| r.prio);
+                        }
+                    });
                 Ok(Variant::Empty)
             }
             9 => {
@@ -1067,7 +1094,7 @@ impl Application<'_> {
         f: impl FnOnce(&mut CfRule),
     ) -> Result<Variant, OmError> {
         let wb = &mut self.book_mut(book)?.wb;
-        let sh = wb.cfv_sheet_mut(sheet);
+        let sh = wb.own_mut()?.doc_mut().cfv_sheet_mut(sheet);
         let pos = sh
             .index_of(id)
             .ok_or_else(|| OmError::exception(crate::error::SCODE_BAD_INDEX, None))?;
@@ -1116,7 +1143,7 @@ impl Application<'_> {
     fn agree_display<T: PartialEq>(
         &self,
         r: &RangeRef,
-        f: impl Fn(&xlcalc::style::Style) -> T,
+        f: impl Fn(&xlcalc_core::style::Style) -> T,
     ) -> Result<Option<T>, OmError> {
         self.agree_on(&StyleOwner::Display(*r), f)
     }
@@ -1125,8 +1152,11 @@ impl Application<'_> {
         let Ok((sheet, rect)) = self.resolve(r) else {
             return false;
         };
-        self.book(r.book)
-            .is_ok_and(|b| b.wb.dv_at(CellAddr::new(sheet, rect.r0, rect.c0)).is_some())
+        self.book(r.book).is_ok_and(|b| {
+            b.wb.model()
+                .dv_at(CellAddr::new(sheet, rect.r0, rect.c0))
+                .is_some()
+        })
     }
 
     pub(crate) fn validation_multi_member(
@@ -1139,7 +1169,8 @@ impl Application<'_> {
                 let (sheet, rect) = self.resolve(r).map_err(|_| OmError::app_defined())?;
                 let wb = &self.book(r.book)?.wb;
                 Ok(Variant::Bool(
-                    wb.dv_value(CellAddr::new(sheet, rect.r0, rect.c0))
+                    wb.read()
+                        .dv_value(CellAddr::new(sheet, rect.r0, rect.c0))
                         .unwrap_or(true),
                 ))
             }
@@ -1160,7 +1191,7 @@ impl Application<'_> {
         let top = CellAddr::new(sheet, rect.r0, rect.c0);
         let none = || OmError::app_defined();
         let find = |app: &Self| -> Result<Option<Dv>, OmError> {
-            Ok(app.book(r.book)?.wb.dv_at(top).cloned())
+            Ok(app.book(r.book)?.wb.model().dv_at(top).cloned())
         };
         match (m.name, m.kind) {
             ("Add" | "Modify", Func) => {
@@ -1174,7 +1205,7 @@ impl Application<'_> {
                     let wb = &self.book(r.book)?.wb;
                     let all = (rect.r0..=rect.r1.min(rect.r0 + 10_000)).all(|row| {
                         (rect.c0..=rect.c1.min(rect.c0 + 1_000))
-                            .all(|col| wb.dv_at(CellAddr::new(sheet, row, col)).is_some())
+                            .all(|col| wb.model().dv_at(CellAddr::new(sheet, row, col)).is_some())
                     });
                     if !all {
                         return Err(none());
@@ -1182,7 +1213,7 @@ impl Application<'_> {
                 }
                 {
                     let wb = &self.book(r.book)?.wb;
-                    let sh = wb.cfv_sheet(sheet);
+                    let sh = wb.doc().cfv_sheet(sheet);
                     if !modify
                         && sh.is_some_and(|s| {
                             s.dvs
@@ -1210,10 +1241,11 @@ impl Application<'_> {
 
                 if modify {
                     let wb = &self.book(r.book)?.wb;
-                    if let Some(d0) = wb.dv_at(top) {
+                    if let Some(d0) = wb.model().dv_at(top) {
                         let same = (rect.r0..=rect.r1.min(rect.r0 + 10_000)).all(|row| {
                             (rect.c0..=rect.c1.min(rect.c0 + 1_000)).all(|col| {
-                                wb.dv_at(CellAddr::new(sheet, row, col))
+                                wb.model()
+                                    .dv_at(CellAddr::new(sheet, row, col))
                                     .is_some_and(|d| std::ptr::eq(d, d0))
                             })
                         });
@@ -1243,6 +1275,7 @@ impl Application<'_> {
                     && !self
                         .book(r.book)?
                         .wb
+                        .read()
                         .dv_list_source_ok(f1.as_deref().unwrap_or_default(), top)
                 {
                     return Err(OmError::app_defined());
@@ -1251,7 +1284,9 @@ impl Application<'_> {
                     let wb = &self.book(r.book)?.wb;
                     let limits = [(&f1, true), (&f2, two)];
                     if limits.iter().any(|(f, used)| {
-                        *used && f.as_deref().is_some_and(|t| !wb.dv_limit_ok(ty, t, top))
+                        *used
+                            && f.as_deref()
+                                .is_some_and(|t| !wb.read().dv_limit_ok(ty, t, top))
                     }) {
                         return Err(none());
                     }
@@ -1259,15 +1294,15 @@ impl Application<'_> {
                 let wb = &mut self.book_mut(r.book)?.wb;
 
                 if ty != 0 && (ty != 3 || f1.as_deref().is_some_and(|t| t.starts_with('='))) {
-                    wb.note_number_format(None);
+                    wb.own_mut()?.note_number_format(None);
                 }
                 let conv = |f: Option<String>| -> Result<Option<String>, OmError> {
                     match f {
-                        Some(t) if t.starts_with('=') => wb
-                            .cfv_to_relative(&t, top)
+                        Some(t) if t.starts_with('=') => to_relative(wb.read(), &t, top)
                             .map(Some)
                             .map_err(|_| OmError::app_defined()),
                         Some(t) if matches!(ty, 1 | 2 | 4 | 5 | 6) => wb
+                            .read()
                             .dv_literal(ty, &t)
                             .map(|n| Some(n.to_string()))
                             .ok_or_else(OmError::app_defined),
@@ -1329,7 +1364,7 @@ impl Application<'_> {
                     error_title: String::new(),
                     error_message: String::new(),
                 };
-                let sh = wb.cfv_sheet_mut(sheet);
+                let sh = wb.own_mut()?.doc_mut().cfv_sheet_mut(sheet);
                 match keep {
                     Some(o) => {
                         let dv = Dv {
@@ -1364,7 +1399,7 @@ impl Application<'_> {
             }
             ("Delete", Func) => {
                 let wb = &mut self.book_mut(r.book)?.wb;
-                let mut dvs = wb.cfv_sheet_mut(sheet).dvs.clone();
+                let mut dvs = wb.own_mut()?.doc_mut().cfv_sheet_mut(sheet).dvs.clone();
                 for d in &mut dvs {
                     let (r0, c0) = d.anchor();
                     d.applies = d.applies.iter().flat_map(|x| x.subtract(&rect)).collect();
@@ -1378,7 +1413,7 @@ impl Application<'_> {
                             (CellAddr::new(sheet, r0, c0), CellAddr::new(sheet, r1, c1));
                         for f in [&mut d.f1, &mut d.f2] {
                             if let Some(t) = f.as_deref().filter(|t| t.starts_with('=')) {
-                                if let Some(n) = wb.cfv_retarget(t, from, to) {
+                                if let Some(n) = wb.read().cfv_retarget(t, from, to) {
                                     *f = Some(n);
                                 }
                             }
@@ -1386,13 +1421,13 @@ impl Application<'_> {
                     }
                 }
                 dvs.retain(|d| !d.applies.is_empty());
-                wb.cfv_sheet_mut(sheet).dvs = dvs;
+                wb.own_mut()?.doc_mut().cfv_sheet_mut(sheet).dvs = dvs;
                 Ok(Variant::Empty)
             }
 
             ("Value", Get) => {
                 let wb = &self.book(r.book)?.wb;
-                Ok(Variant::Bool(wb.dv_value(top).unwrap_or(true)))
+                Ok(Variant::Bool(wb.read().dv_value(top).unwrap_or(true)))
             }
             ("ErrorTitle" | "InputTitle", Get) if find(self)?.is_none() => Ok(Variant::BstrNull),
 
@@ -1413,14 +1448,15 @@ impl Application<'_> {
 
                 let covered = {
                     let wb = &self.book(r.book)?.wb;
-                    let Some(dv_ref) = wb.dv_at(top) else {
+                    let Some(dv_ref) = wb.model().dv_at(top) else {
                         return Err(none());
                     };
                     let area = u64::from(rect.r1 - rect.r0 + 1) * u64::from(rect.c1 - rect.c0 + 1);
                     area > 100_000
                         || (rect.r0..=rect.r1).all(|row| {
                             (rect.c0..=rect.c1).all(|col| {
-                                wb.dv_at(CellAddr::new(sheet, row, col))
+                                wb.model()
+                                    .dv_at(CellAddr::new(sheet, row, col))
                                     .is_some_and(|d| std::ptr::eq(d, dv_ref))
                             })
                         })
@@ -1443,22 +1479,23 @@ impl Application<'_> {
                             Some(f) if f.starts_with('=') => {
                                 let wb = &self.book(r.book)?.wb;
                                 Ok(Variant::Bstr(
-                                    wb.cfv_retarget(f, anchor, reader)
+                                    wb.read()
+                                        .cfv_retarget(f, anchor, reader)
                                         .unwrap_or_else(|| f.clone()),
                                 ))
                             }
                             Some(f) if matches!(dv.kind, 4 | 5) => {
                                 let wb = &self.book(r.book)?.wb;
                                 Ok(Variant::Bstr(match f.parse::<f64>() {
-                                    Ok(n) => wb.dv_literal_shown(dv.kind, n),
+                                    Ok(n) => wb.read().dv_literal_shown(dv.kind, n),
                                     Err(_) => f.clone(),
                                 }))
                             }
 
                             Some(f) if dv.kind == 3 && f.contains(['/', '-']) => {
                                 let wb = &self.book(r.book)?.wb;
-                                Ok(Variant::Bstr(match wb.dv_literal(4, f) {
-                                    Some(n) => wb.dv_literal_shown(4, n),
+                                Ok(Variant::Bstr(match wb.read().dv_literal(4, f) {
+                                    Some(n) => wb.read().dv_literal_shown(4, n),
                                     None => f.clone(),
                                 }))
                             }
@@ -1479,7 +1516,7 @@ impl Application<'_> {
                     ("InputMessage", Get) => Ok(bstr(&dv.input_message)),
                     ("Value", Get) => {
                         let wb = &self.book(r.book)?.wb;
-                        Ok(Variant::Bool(wb.dv_value(top).unwrap_or(true)))
+                        Ok(Variant::Bool(wb.read().dv_value(top).unwrap_or(true)))
                     }
                     ("IgnoreBlank" | "InCellDropdown" | "ShowInput" | "ShowError", Put) => {
                         let b = Application::put_value(a).bool(0)?.unwrap_or(false);
@@ -1522,7 +1559,7 @@ impl Application<'_> {
         f: impl FnOnce(&mut Dv),
     ) -> Result<Variant, OmError> {
         let wb = &mut self.book_mut(r.book)?.wb;
-        let sh = wb.cfv_sheet_mut(sheet);
+        let sh = wb.own_mut()?.doc_mut().cfv_sheet_mut(sheet);
         let d = sh
             .dvs
             .iter_mut()

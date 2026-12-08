@@ -54,7 +54,7 @@ impl<'a> Cur<'a> {
                 .iter()
                 .map(|c| u16::from_le_bytes(*c))
                 .collect();
-            Ok(xlcalc::wide::from_units(&u))
+            Ok(xlcalc_core::text::wide::from_units(&u))
         } else {
             let t = self.take(n)?;
             let _ = cp;

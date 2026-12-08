@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use xlcalc::{
-    Arg, CallContext, CellAddr, Evaluated, FunctionHost, ParamKind, RuntimeError, Signature,
-};
-use xlcalc::{SheetId, Value, Workbook, XlError};
+use xlcalc_calc::host::{Arg, CallContext, FunctionHost, ParamKind, RuntimeError, Signature};
+use xlcalc_core::address::CellAddr;
+use xlcalc_core::address::SheetId;
+use xlcalc_core::{Value, XlError};
+use xlcalc_model::evaluated::Evaluated;
 use xlcalc_variant::{change_type, HResult, Locale, ObjectId, VarType, Variant};
 use xlcalc_vba::{ExcelNames, InvokeKind, MacroLookup, ObjectHost, Project, SourceModule};
 use xlcalc_vba::{Sink, VbaError};
@@ -194,6 +195,7 @@ fn param_kind(p: &xlcalc_vba::ParamSig) -> ParamKind {
     }
 }
 
+impl xlcalc_model::workbook::HostNames for VbaHost {}
 impl FunctionHost for VbaHost {
     fn signature(&self, name: &str) -> Option<Signature> {
         self.functions.get(name).cloned()
@@ -224,7 +226,7 @@ impl VbaHost {
         let view = cx.view();
         let project = &self.project;
         let mut app = Application::view_from(
-            view.workbook(),
+            view.book(),
             &self.book_name,
             caller.filter(|c| !c.eq_ignore_ascii_case(&self.book_name)),
             view.caller(),
@@ -250,12 +252,16 @@ impl VbaHost {
 }
 
 impl<'v> Application<'v> {
-    pub fn view(wb: &'v Workbook, name: &str, caller: CellAddr) -> Application<'v> {
+    pub fn view(
+        wb: xlcalc_calc::host::BookRef<'v>,
+        name: &str,
+        caller: CellAddr,
+    ) -> Application<'v> {
         Application::view_from(wb, name, None, caller)
     }
 
     fn view_from(
-        wb: &'v Workbook,
+        wb: xlcalc_calc::host::BookRef<'v>,
         name: &str,
         active: Option<&str>,
         caller: CellAddr,
@@ -283,7 +289,7 @@ impl<'v> Application<'v> {
             module.source = strip_class_header(&module.source);
         }
 
-        let ids: Vec<SheetId> = self.book(book)?.wb.sheets().map(|s| s.id).collect();
+        let ids: Vec<SheetId> = self.book(book)?.wb.model().sheets().map(|s| s.id).collect();
         for s in ids {
             self.ensure_code_name(book, s)?;
         }
@@ -396,7 +402,8 @@ impl<'v> Application<'v> {
                             });
                         }
                     }
-                    return xlcalc::Array::new(inner.len() as u32, n as u32, data).into_value();
+                    return xlcalc_core::Array::new(inner.len() as u32, n as u32, data)
+                        .into_value();
                 }
                 let (rows, cols) = match a.bounds.as_slice() {
                     [(_, n)] => (1, *n),
@@ -418,7 +425,7 @@ impl<'v> Application<'v> {
                         });
                     }
                 }
-                xlcalc::Array::new(rows, cols, data).into_value()
+                xlcalc_core::Array::new(rows, cols, data).into_value()
             }
             Variant::Dispatch(_) | Variant::Unknown(_) | Variant::Array(_) => {
                 Value::Error(XlError::VALUE)
@@ -437,8 +444,9 @@ impl<'v> Application<'v> {
         let book = self.active.ok_or_else(OmError::object_required)?;
         let wb = &self.book(book)?.wb;
         let rect = wb
+            .model()
             .current_array(caller)
-            .unwrap_or(xlcalc::Rect::cell(caller.row, caller.col));
+            .unwrap_or(xlcalc_core::address::Rect::cell(caller.row, caller.col));
         self.new_range(book, caller.sheet, rect, Mode::Cells)
     }
 
@@ -522,8 +530,8 @@ impl<'v> Application<'v> {
         {
             let wb = &self.book(book)?.wb;
             let key = proc.to_uppercase();
-            if let Some(def) = wb.names().lookup(&key, wb.active_sheet()) {
-                let refers = wb.name_refers_to(def);
+            if let Some(def) = wb.model().names().lookup(&key, wb.model().active_sheet()) {
+                let refers = wb.read().name_refers_to(def);
                 return if refers.trim_start().to_uppercase().starts_with("LAMBDA(") {
                     Err(cannot())
                 } else {
@@ -618,8 +626,8 @@ impl Application<'_> {
 
         let name = m.name.trim_start_matches('_');
         let upper = name.to_uppercase();
-        if let Some((min, max)) = xlcalc::function_arity(&upper)
-            .or_else(|| xlcalc::function_arity(&upper.replace('_', ".")))
+        if let Some((min, max)) = xlcalc_formula::meta::arity(&upper)
+            .or_else(|| xlcalc_formula::meta::arity(&upper.replace('_', ".")))
         {
             if args.len() < min || args.len() > max {
                 return Err(wsf_arguments());
@@ -637,8 +645,8 @@ impl Application<'_> {
         let at = match &self.view {
             Some(v) if home == book => v.caller,
             _ => {
-                let sheet = wb.active_sheet();
-                let (row, col) = wb.active_cell_of(sheet);
+                let sheet = wb.model().active_sheet();
+                let (row, col) = wb.model().active_cell_of(sheet);
                 CellAddr::new(sheet, row, col)
             }
         };
@@ -647,7 +655,7 @@ impl Application<'_> {
             if let Some(Arg::Ref(areas)) = args.get(2) {
                 if let Some(area) = areas.first() {
                     let first = CellAddr::new(area.sheet, area.rect.r0, area.rect.c0);
-                    args[2] = Arg::Value(wb.value(first));
+                    args[2] = Arg::Value(wb.read().value(first));
                 }
             }
         }
@@ -664,10 +672,14 @@ impl Application<'_> {
             return wsf_error(raise, name, XlError::VALUE);
         }
 
-        let us = xlcalc::Locale::en_us();
+        let us = xlcalc_core::locale::Locale::en_us();
         let r = wb
+            .read()
             .call_function_in(at, name, &args, &us)
-            .or_else(|| wb.call_function_in(at, &name.replace('_', "."), &args, &us))
+            .or_else(|| {
+                wb.read()
+                    .call_function_in(at, &name.replace('_', "."), &args, &us)
+            })
             .ok_or_else(|| crate::app::unsupported("WorksheetFunction", m))?;
 
         let r = match r {
@@ -796,13 +808,13 @@ impl Application<'_> {
         if let Variant::Dispatch(Some(id)) = v {
             if let Some(crate::app::Object::Range(r)) = self.arena.get(*id) {
                 let (sheet, rect) = self.resolve(r)?;
-                return Ok(Arg::Ref(vec![xlcalc::Area { sheet, rect }]));
+                return Ok(Arg::Ref(vec![xlcalc_fnlib::types::Area { sheet, rect }]));
             }
             if let Some(crate::app::Object::Multi(rs)) = self.arena.get(*id) {
                 let mut areas = Vec::with_capacity(rs.len());
                 for r in rs {
                     let (sheet, rect) = self.resolve(r)?;
-                    areas.push(xlcalc::Area { sheet, rect });
+                    areas.push(xlcalc_fnlib::types::Area { sheet, rect });
                 }
                 return Ok(Arg::Ref(areas));
             }
@@ -817,7 +829,7 @@ fn cell_text<'v>(v: &'v Variant) -> std::borrow::Cow<'v, Variant> {
         Variant::Cy(c) => (
             *c as f64 / 10_000.0,
             "$#,##0.00_);($#,##0.00)".to_string(),
-            xlcalc::Locale::en_us(),
+            xlcalc_core::locale::Locale::en_us(),
         ),
         Variant::Date(d) if *d >= 0.0 => {
             let secs = ((d - d.trunc()) * 86_400.0).round();
@@ -826,13 +838,16 @@ fn cell_text<'v>(v: &'v Variant) -> std::borrow::Cow<'v, Variant> {
                 (false, true) => "[$-409]m/d/yyyy",
                 (false, false) => "[$-409]m/d/yyyy  h:mm:ss AM/PM",
             };
-            (*d, code.to_string(), xlcalc::Locale::en_us())
+            (*d, code.to_string(), xlcalc_core::locale::Locale::en_us())
         }
         v => return std::borrow::Cow::Borrowed(v),
     };
-    let text = xlcalc::NumberFormat::parse(&code)
+    let text = xlcalc_numfmt::NumberFormat::parse(&code)
         .ok()
-        .and_then(|f| f.format_number(x, &loc, xlcalc::DateSystem::D1900).ok())
+        .and_then(|f| {
+            f.format_number(x, &loc, xlcalc_core::datetime::DateSystem::D1900)
+                .ok()
+        })
         .map(|r| r.text);
     match text {
         Some(t) => std::borrow::Cow::Owned(Variant::Bstr(t)),
@@ -888,7 +903,7 @@ pub(crate) fn variant_value(v: &Variant) -> Result<Value, OmError> {
                     c => variant_value(c),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            xlcalc::Array::new(rows, cols, data).into_value()
+            xlcalc_core::Array::new(rows, cols, data).into_value()
         }
         other => match change_type(other, VarType::R8, Locale::EN_US, 0) {
             Ok(Variant::R8(n)) => Value::Number(n),
@@ -944,13 +959,22 @@ struct Objects<'a, 'v> {
     app: &'a mut Application<'v>,
 
     made: Vec<ObjectId>,
+
+    error_source: Option<(i32, String, String)>,
 }
 
 impl<'a, 'v> Objects<'a, 'v> {
+    fn raise(&mut self, e: OmError) -> VbaError {
+        let (e, source) = vba_error(e);
+        self.error_source = source.map(|s| (e.number, e.description.clone(), s.to_string()));
+        e
+    }
+
     fn new(app: &'a mut Application<'v>) -> Objects<'a, 'v> {
         Objects {
             app,
             made: Vec::new(),
+            error_source: None,
         }
     }
 }
@@ -1002,7 +1026,7 @@ fn early_bound_failure(class: &str, member: &str, e: &OmError) -> Option<VbaErro
     })
 }
 
-fn vba_error(e: OmError) -> VbaError {
+fn vba_error(e: OmError) -> (VbaError, Option<&'static str>) {
     let number = match e.hresult {
         DISP_E_EXCEPTION => match e.scode as u32 {
             0x8002_0005 => 13,
@@ -1030,16 +1054,22 @@ fn vba_error(e: OmError) -> VbaError {
                 description: d,
             };
 
-            if e.source.is_some() && !e2.description.starts_with("Method '") {
-                xlcalc_vba::note_error_source(&e2, "Microsoft Excel");
-            }
-            e2
+            let source = (e.source.is_some() && !e2.description.starts_with("Method '"))
+                .then_some("Microsoft Excel");
+            (e2, source)
         }
-        None => VbaError::new(number),
+        None => (VbaError::new(number), None),
     }
 }
 
 impl ObjectHost for Objects<'_, '_> {
+    fn take_error_source(&mut self, e: &VbaError) -> Option<String> {
+        self.error_source
+            .take()
+            .filter(|(n, d, _)| *n == e.number && *d == e.description)
+            .map(|(_, _, src)| src)
+    }
+
     fn global(&mut self) -> Result<ObjectId, VbaError> {
         Ok(self.app.handle())
     }
@@ -1122,8 +1152,15 @@ impl ObjectHost for Objects<'_, '_> {
             self.app.invoke(obj, member, call, positional, named)
         };
         let class = self.app.type_name(obj).unwrap_or("");
-        let v =
-            r.map_err(|e| early_bound_failure(class, member, &e).unwrap_or_else(|| vba_error(e)))?;
+        let v = match r {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(match early_bound_failure(class, member, &e) {
+                    Some(f) => f,
+                    None => self.raise(e),
+                })
+            }
+        };
 
         if let (InvokeKind::Get, Variant::R8(x), true) = (
             kind,
@@ -1161,7 +1198,7 @@ impl ObjectHost for Objects<'_, '_> {
                 Ok(Variant::Empty)
             }
         }
-        .map_err(vba_error)
+        .map_err(|e| self.raise(e))
     }
 
     fn dll_call(&mut self, lib: &str, name: &str, args: &[Variant]) -> Result<Variant, VbaError> {
@@ -1197,9 +1234,15 @@ impl ObjectHost for Objects<'_, '_> {
     fn document(&mut self, module: &str) -> Result<ObjectId, VbaError> {
         let book = match self.app.running {
             Some(b) => b,
-            None => self.app.active_book().map_err(vba_error)?.id,
+            None => match self.app.active_book() {
+                Ok(b) => b.id,
+                Err(e) => return Err(self.raise(e)),
+            },
         };
-        let vba = &self.app.book(book).map_err(vba_error)?.vba;
+        let vba = match self.app.book(book) {
+            Ok(b) => &b.vba,
+            Err(e) => return Err(self.raise(e)),
+        };
         let wb_name = vba.workbook_code_name.as_deref().unwrap_or("ThisWorkbook");
         let obj = if module.eq_ignore_ascii_case(wb_name) {
             Object::Workbook(book)
@@ -1232,7 +1275,7 @@ impl ObjectHost for Objects<'_, '_> {
         let e = match self.app.invoke(obj, "_NewEnum", call, &[], &[]) {
             Ok(Variant::Unknown(Some(e)) | Variant::Dispatch(Some(e))) => e,
             Ok(_) => return Err(VbaError::new(438)),
-            Err(e) => return Err(vba_error(e)),
+            Err(e) => return Err(self.raise(e)),
         };
         let items = self.app.enum_next(e, usize::MAX);
         self.app.release(e);

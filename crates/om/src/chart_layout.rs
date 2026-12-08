@@ -78,12 +78,12 @@ pub(crate) struct Layout {
 const TITLE_H: i64 = 317_119;
 
 const PLOT_INSET: i64 = 63_500;
-fn legend_entry_h() -> i64 {
-    76_200 + legend_line_h()
+fn legend_entry_h(fonts: crate::chartfont::Fonts) -> i64 {
+    76_200 + legend_line_h(fonts)
 }
 
-fn legend_line_h() -> i64 {
-    crate::chartfont::legend_line_emu(crate::chartfont::fonts().legend)
+fn legend_line_h(fonts: crate::chartfont::Fonts) -> i64 {
+    crate::chartfont::legend_line_emu(fonts.legend)
 }
 
 fn legend_pad() -> i64 {
@@ -101,34 +101,41 @@ pub(crate) const AXIS_TITLE: i64 = 193_104;
 
 pub(crate) const TITLE_EXTRA: i64 = 76_200;
 
-pub(crate) fn label_gap() -> i64 {
-    crate::chartfont::side_gap_emu(crate::chartfont::fonts().val)
+pub(crate) fn label_gap(fonts: crate::chartfont::Fonts) -> i64 {
+    crate::chartfont::side_gap_emu(fonts.val)
 }
 
-pub(crate) fn cat_label_gap() -> i64 {
-    crate::chartfont::side_gap_emu(crate::chartfont::fonts().cat)
+pub(crate) fn cat_label_gap(fonts: crate::chartfont::Fonts) -> i64 {
+    crate::chartfont::side_gap_emu(fonts.cat)
 }
 
-pub(crate) fn cat_foot() -> i64 {
-    crate::chartfont::foot_emu(crate::chartfont::fonts().cat)
+pub(crate) fn cat_foot(fonts: crate::chartfont::Fonts) -> i64 {
+    crate::chartfont::foot_emu(fonts.cat)
 }
 
-fn val_foot() -> i64 {
-    crate::chartfont::foot_emu(crate::chartfont::fonts().val)
+fn val_foot(fonts: crate::chartfont::Fonts) -> i64 {
+    crate::chartfont::foot_emu(fonts.val)
 }
-pub(crate) fn half_tick() -> i64 {
-    crate::chartfont::half_tick_emu(crate::chartfont::fonts().val)
+pub(crate) fn half_tick(fonts: crate::chartfont::Fonts) -> i64 {
+    crate::chartfont::half_tick_emu(fonts.val)
 }
 
-fn table_base() -> i64 {
+fn table_base(fonts: crate::chartfont::Fonts) -> i64 {
     let (_, fy) = crate::chart_lobj::border();
-    cat_text_h() + crate::chartfont::label_offset_emu(crate::chartfont::fonts().cat) - fy
+    cat_text_h(fonts) + crate::chartfont::label_offset_emu(fonts.cat) - fy
 }
 
-fn table_row() -> i64 {
+pub(crate) fn table_dock_h(fonts: crate::chartfont::Fonts, i: &LayoutIn) -> i64 {
+    let (_, fy) = crate::chart_lobj::border();
+    i.table.map_or(0, |(_, rows)| {
+        table_base(fonts) + table_row(fonts) * rows + fy
+    })
+}
+
+fn table_row(fonts: crate::chartfont::Fonts) -> i64 {
     let (bx, by) = crate::chart_lobj::border();
     let px = (914_400.0_f64 / 96.0) as i64;
-    (bx / 4) * 2 + cat_text_h() - 1 + px.max(by / 4) / 4
+    (bx / 4) * 2 + cat_text_h(fonts) - 1 + px.max(by / 4) / 4
 }
 
 pub(crate) fn table_head_pad() -> i64 {
@@ -145,11 +152,16 @@ fn half(x: i64) -> i64 {
     x / 2
 }
 
-fn legend_size(l: &LegendIn, chart_w: i64, chart_h: i64) -> (i64, i64) {
+fn legend_size(
+    fonts: crate::chartfont::Fonts,
+    l: &LegendIn,
+    chart_w: i64,
+    chart_h: i64,
+) -> (i64, i64) {
     let key = l.key;
     let n = l.texts.len() as i64;
     let pad = legend_pad();
-    let line = legend_line_h();
+    let line = legend_line_h(fonts);
     let dy = crate::chart_lobj::border().1;
     match l.at {
         LegendAt::Right | LegendAt::Left => {
@@ -180,7 +192,10 @@ fn legend_size(l: &LegendIn, chart_w: i64, chart_h: i64) -> (i64, i64) {
             let entries: Vec<i64> = l.texts.iter().map(|t| t + key).collect();
             let sum: i64 = entries.iter().sum();
             if sum < room {
-                return ((sum as f64 * 1.2).min(room as f64) as i64, legend_entry_h());
+                return (
+                    (sum as f64 * 1.2).min(room as f64) as i64,
+                    legend_entry_h(fonts),
+                );
             }
             let widest = entries.iter().copied().max().unwrap_or(1).clamp(1, room);
             let mut cols = ((room - pad) / widest).min(n).max(1);
@@ -210,8 +225,8 @@ fn legend_size(l: &LegendIn, chart_w: i64, chart_h: i64) -> (i64, i64) {
     }
 }
 
-pub(crate) fn cat_text_h() -> i64 {
-    crate::chartfont::line_emu(crate::chartfont::fonts().cat)
+pub(crate) fn cat_text_h(fonts: crate::chartfont::Fonts) -> i64 {
+    crate::chartfont::line_emu(fonts.cat)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -220,7 +235,13 @@ pub(crate) struct LabelPlan {
     pub step: i64,
 }
 
-pub(crate) fn label_plan(labels: &[String], w: i64, room: i64, pad: bool) -> LabelPlan {
+pub(crate) fn label_plan(
+    fonts: crate::chartfont::Fonts,
+    labels: &[String],
+    w: i64,
+    room: i64,
+    pad: bool,
+) -> LabelPlan {
     let named = labels.iter().filter(|s| !s.is_empty()).count();
     let n = if named > 0 { named } else { labels.len() } as i64;
     let plain = LabelPlan { angle: 0, step: 1 };
@@ -235,21 +256,28 @@ pub(crate) fn label_plan(labels: &[String], w: i64, room: i64, pad: bool) -> Lab
 
     let widest = sampled()
         .flat_map(|s| s.split(char::is_whitespace))
-        .map(legend_text_emu)
+        .map(|w| legend_text_emu(fonts, w))
         .max()
         .unwrap_or(0);
     let widest = grow(widest).max(1);
-    let h = grow(cat_text_h());
+    let h = grow(cat_text_h(fonts));
     let r12 = (w / widest).clamp(1, n);
     if r12 >= n {
         return plain;
     }
-    let limit = if pad { i64::MAX } else { limit_45(w, room) };
+    let limit = if pad {
+        i64::MAX
+    } else {
+        limit_45(fonts, w, room)
+    };
     let sin45 = sin45();
 
-    let first = sampled().map(|t| first_line(t, limit)).max().unwrap_or(0);
+    let first = sampled()
+        .map(|t| first_line(fonts, t, limit))
+        .max()
+        .unwrap_or(0);
     let ext_raw = if pad {
-        grow(((first + cat_text_h()) as f64 * sin45) as i64) as f64
+        grow(((first + cat_text_h(fonts)) as f64 * sin45) as i64) as f64
     } else {
         (first + h) as f64 * sin45
     };
@@ -357,20 +385,26 @@ fn max_rotated_box(angle: f64, w: i64, h: i64, line: i64) -> (i64, i64) {
     by_height
 }
 
-fn limit_45(w: i64, room: i64) -> i64 {
-    max_rotated_box(-45.0, w, room, cat_text_h()).0
+fn limit_45(fonts: crate::chartfont::Fonts, w: i64, room: i64) -> i64 {
+    max_rotated_box(-45.0, w, room, cat_text_h(fonts)).0
 }
 
 fn flat_limit(n: i64, w: i64, step: i64) -> i64 {
     w / ((n - 1) / step.max(1) + 1)
 }
 
-fn flat_layouts(labels: &[String], which: &[usize], limit: i64, room: i64) -> Vec<Lines> {
+fn flat_layouts(
+    fonts: crate::chartfont::Fonts,
+    labels: &[String],
+    which: &[usize],
+    limit: i64,
+    room: i64,
+) -> Vec<Lines> {
     let lay = |w: i64| -> (Vec<Lines>, bool) {
         let w = if w < 1 { i64::from(i32::MAX) } else { w };
         let all: Vec<(Lines, bool)> = which
             .iter()
-            .map(|&k| art_layout(&labels[k], w, room))
+            .map(|&k| art_layout(fonts, &labels[k], w, room))
             .collect();
         let cut = all.iter().any(|l| l.1);
         (all.into_iter().map(|l| l.0).collect(), cut)
@@ -399,140 +433,102 @@ pub(crate) fn side_label_step(n: i64, len: i64, size: i64) -> i64 {
     (n - 1) / fit + 1
 }
 
-fn wrapped_lines(text: &str, limit: i64) -> (i64, i64) {
-    let l = wrapped_line_widths(text, limit);
-    (l.len() as i64, l.iter().copied().max().unwrap_or(0))
-}
-
-fn wrapped_line_widths(text: &str, limit: i64) -> Vec<i64> {
-    let widest_char = text
-        .chars()
-        .map(|c| legend_text_emu(c.encode_utf8(&mut [0; 4])))
-        .max()
-        .unwrap_or(0);
-    if widest_char > limit {
-        let mut w: Vec<i64> = text
-            .chars()
-            .take(3)
-            .map(|c| legend_text_emu(c.encode_utf8(&mut [0; 4])))
-            .collect();
-        w.resize(3, 0);
-        return w;
-    }
-    let space = legend_text_emu(" ");
-    let mut done: Vec<i64> = Vec::new();
-    let mut cur = -1;
-    let put = |piece: &str, cur: &mut i64, done: &mut Vec<i64>| {
-        let w = legend_text_emu(piece);
-        let next = if *cur < 0 { w } else { *cur + space + w };
-        if *cur >= 0 && next > limit {
-            done.push(*cur);
-            *cur = w;
-        } else {
-            *cur = next;
-        }
-    };
-    for word in text.split(' ') {
-        if legend_text_emu(word) <= limit {
-            put(word, &mut cur, &mut done);
-            continue;
-        }
-
-        if cur >= 0 {
-            done.push(cur);
-            cur = -1;
-        }
-        let mut part = String::new();
-        for ch in word.chars() {
-            let mut next = part.clone();
-            next.push(ch);
-            if !part.is_empty() && legend_text_emu(&next) > limit {
-                put(&part, &mut cur, &mut done);
-                done.push(cur);
-                cur = -1;
-                part = ch.to_string();
-            } else {
-                part = next;
-            }
-        }
-        put(&part, &mut cur, &mut done);
-    }
-    done.push(cur.max(0));
-    done
-}
-
-pub(crate) fn table_label_lines(labels: &[String], avail: i64) -> (i64, bool, i64) {
+pub(crate) fn table_label_lines(
+    fonts: crate::chartfont::Fonts,
+    labels: &[String],
+    avail: i64,
+    room: i64,
+) -> (i64, bool, i64) {
     let n = labels.len() as i64;
-    let last_full = labels.last().map_or(0, |s| legend_text_emu(s));
+    let last_full = labels.last().map_or(0, |s| legend_text_emu(fonts, s));
     if avail < 0 || n < 1 {
         return (1, false, last_full);
     }
-    let widest = labels.iter().map(|s| legend_text_emu(s)).max().unwrap_or(0);
-    if avail >= n * widest {
-        return (1, false, last_full);
+    let step = |line: i64| (n - 1) / (avail / line.max(1)).clamp(1, n) + 1;
+    let widest = |l: &Lines| l.widths.iter().copied().max().unwrap_or(0);
+    let plan = |lay: &[Lines]| {
+        let lines = lay.iter().map(|l| l.widths.len() as i64).max().unwrap_or(1);
+        (lines, lay.last().map_or(0, widest))
+    };
+    let flat = step(
+        labels
+            .iter()
+            .map(|s| legend_text_emu(fonts, s))
+            .max()
+            .unwrap_or(0),
+    );
+    if flat > 1 {
+        let limit = cat_text_h(fonts).max(avail / n);
+        let lay: Vec<Lines> = labels
+            .iter()
+            .map(|s| art_layout(fonts, s, limit, room).0)
+            .collect();
+        if step(lay.iter().map(widest).max().unwrap_or(0)) < flat {
+            let (lines, last) = plan(&lay);
+            return (lines, true, last);
+        }
     }
-    let limit = cat_text_h().max(avail / n);
-    let wrapped: Vec<(i64, i64)> = labels.iter().map(|s| wrapped_lines(s, limit)).collect();
-    let line = wrapped.iter().map(|w| w.1).max().unwrap_or(1).max(1);
-    let fit = |w: i64| (avail / w.max(1)).min(n).max(1);
-    if fit(line) > fit(widest) {
-        let lines = wrapped.iter().map(|w| w.0).max().unwrap_or(1);
-        return (lines, true, wrapped.last().map_or(0, |w| w.1));
-    }
-    let wrapped: Vec<(i64, i64)> = labels.iter().map(|s| wrapped_lines(s, avail * 5)).collect();
-    let lines = wrapped.iter().map(|w| w.0).max().unwrap_or(1);
-    (lines, false, wrapped.last().map_or(0, |w| w.1))
+    let which: Vec<usize> = (0..labels.len()).collect();
+    let limit = flat_limit(n, avail, flat);
+    let (lines, last) = plan(&flat_layouts(fonts, labels, &which, limit, room));
+    (lines, false, last)
 }
 
-pub(crate) fn inside_out_room(chart_h: i64, inner: Rect) -> i64 {
+pub(crate) fn inside_out_room(fonts: crate::chartfont::Fonts, chart_h: i64, inner: Rect) -> i64 {
     let (_, fy) = crate::chart_lobj::border();
     let below = chart_h - (inner[1] + inner[3] + OUTSIDE);
-    below.min(chart_h / 2) - (fy + cat_foot() - cat_text_h())
+    below.min(chart_h / 2) - (fy + cat_foot(fonts) - cat_text_h(fonts))
 }
 
-fn first_line(text: &str, limit: i64) -> i64 {
-    first_line_size(text, limit).0
+fn first_line(fonts: crate::chartfont::Fonts, text: &str, limit: i64) -> i64 {
+    first_line_size(fonts, text, limit).0
 }
 
-fn first_line_size(text: &str, limit: i64) -> (i64, i64) {
-    let lay = art_layout(text, limit, cat_text_h()).0;
+fn first_line_size(fonts: crate::chartfont::Fonts, text: &str, limit: i64) -> (i64, i64) {
+    let lay = art_layout(fonts, text, limit, cat_text_h(fonts)).0;
     (
         lay.widths.first().copied().unwrap_or(0),
-        lay.heights.first().copied().unwrap_or(cat_text_h()),
+        lay.heights.first().copied().unwrap_or(cat_text_h(fonts)),
     )
 }
 
-pub(crate) fn label_extent(i: &LayoutIn, w: i64, room: i64) -> i64 {
-    labels_extent(&i.cat_labels, i.cat_pad, w, room)
+pub(crate) fn label_extent(fonts: crate::chartfont::Fonts, i: &LayoutIn, w: i64, room: i64) -> i64 {
+    labels_extent(fonts, &i.cat_labels, i.cat_pad, w, room)
 }
 
-pub(crate) fn labels_extent(labels: &[String], cat_pad: bool, w: i64, room: i64) -> i64 {
+pub(crate) fn labels_extent(
+    fonts: crate::chartfont::Fonts,
+    labels: &[String],
+    cat_pad: bool,
+    w: i64,
+    room: i64,
+) -> i64 {
     let n = labels.len();
     if n < 2 {
-        return cat_text_h();
+        return cat_text_h(fonts);
     }
-    let plan = label_plan(labels, w, room, cat_pad);
+    let plan = label_plan(fonts, labels, w, room, cat_pad);
     let sin45 = sin45();
     let limit = match plan.angle {
-        0 if cat_pad => return cat_text_h(),
+        0 if cat_pad => return cat_text_h(fonts),
         0 => {
             let limit = flat_limit(n as i64, w, plan.step);
             let which: Vec<usize> = (0..n).step_by(plan.step as usize).collect();
-            let lay = flat_layouts(labels, &which, limit, room);
+            let lay = flat_layouts(fonts, labels, &which, limit, room);
             return lay
                 .iter()
                 .map(|l| l.heights.iter().sum::<i64>())
                 .max()
-                .unwrap_or(cat_text_h());
+                .unwrap_or(cat_text_h(fonts));
         }
         _ if cat_pad => i64::MAX,
-        45 => limit_45(w, room),
+        45 => limit_45(fonts, w, room),
         _ => room,
     };
     (0..n)
         .step_by(plan.step as usize)
         .map(|k| {
-            let (fw, pitch) = first_line_size(&labels[k], limit);
+            let (fw, pitch) = first_line_size(fonts, &labels[k], limit);
             if plan.angle == 45 {
                 ((fw + pitch) as f64 * sin45) as i64
             } else {
@@ -540,20 +536,30 @@ pub(crate) fn labels_extent(labels: &[String], cat_pad: bool, w: i64, room: i64)
             }
         })
         .max()
-        .unwrap_or(cat_text_h())
+        .unwrap_or(cat_text_h(fonts))
 }
 
-pub(crate) fn cat_overhang(i: &LayoutIn, w: i64, plan_w: i64, room: i64) -> (i64, i64) {
+pub(crate) fn cat_overhang(
+    fonts: crate::chartfont::Fonts,
+    i: &LayoutIn,
+    w: i64,
+    plan_w: i64,
+    room: i64,
+) -> (i64, i64) {
     let n = i.cat_labels.len() as i64;
     if n < 1 {
         return (0, 0);
     }
-    let widths: Vec<i64> = i.cat_labels.iter().map(|s| legend_text_emu(s)).collect();
+    let widths: Vec<i64> = i
+        .cat_labels
+        .iter()
+        .map(|s| legend_text_emu(fonts, s))
+        .collect();
 
     let plan = if i.table.is_some() {
         LabelPlan { angle: 0, step: 1 }
     } else {
-        label_plan(&i.cat_labels, plan_w, room, i.cat_pad)
+        label_plan(fonts, &i.cat_labels, plan_w, room, i.cat_pad)
     };
     let slot = w / n;
     let flat_width = |k: usize| {
@@ -561,7 +567,7 @@ pub(crate) fn cat_overhang(i: &LayoutIn, w: i64, plan_w: i64, room: i64) -> (i64
             return widths[k];
         }
         let limit = flat_limit(n, plan_w, plan.step);
-        let lay = flat_layouts(&i.cat_labels, &[k], limit, room);
+        let lay = flat_layouts(fonts, &i.cat_labels, &[k], limit, room);
         lay[0].widths.iter().copied().max().unwrap_or(0)
     };
     let half_width = |k: usize| flat_width(k) / 2;
@@ -572,17 +578,17 @@ pub(crate) fn cat_overhang(i: &LayoutIn, w: i64, plan_w: i64, room: i64) -> (i64
         90 => (0, pad(0)),
         _ => {
             let sin45 = sin45();
-            let limit = (plan_w.min(room) as f64 / sin45 - cat_text_h() as f64) as i64;
-            let fw = first_line(&i.cat_labels[0], limit);
+            let limit = (plan_w.min(room) as f64 / sin45 - cat_text_h(fonts) as f64) as i64;
+            let fw = first_line(fonts, &i.cat_labels[0], limit);
             (
                 pad((sin45 * fw as f64) as i64),
-                pad((sin45 * cat_text_h() as f64) as i64),
+                pad((sin45 * cat_text_h(fonts) as f64) as i64),
             )
         }
     }
 }
 
-pub(crate) fn reserves(i: &LayoutIn) -> [i64; 4] {
+pub(crate) fn reserves(fonts: crate::chartfont::Fonts, i: &LayoutIn) -> [i64; 4] {
     if i.pie {
         return [0; 4];
     }
@@ -600,7 +606,7 @@ pub(crate) fn reserves(i: &LayoutIn) -> [i64; 4] {
         } else {
             (0, 0)
         };
-        let cat = i.cat_width + cat_label_gap();
+        let cat = i.cat_width + cat_label_gap(fonts);
         let near = i.cat_labels_on && !i.crosses_inside;
         let title = if i.side_title { TITLE_EXTRA } else { 0 };
 
@@ -611,12 +617,12 @@ pub(crate) fn reserves(i: &LayoutIn) -> [i64; 4] {
             (false, true, true) => (hl, 0),
             (false, _, false) => (hl, hr),
         };
-        let bottom = if i.val_labels_on { val_foot() } else { 0 };
+        let bottom = if i.val_labels_on { val_foot(fonts) } else { 0 };
         let foot = if i.foot_title { TITLE_EXTRA } else { 0 };
         return [left, 0, right, bottom + foot];
     }
     let mut left = if i.val_labels_on {
-        widest + label_gap()
+        widest + label_gap(fonts)
     } else {
         0
     };
@@ -624,19 +630,19 @@ pub(crate) fn reserves(i: &LayoutIn) -> [i64; 4] {
         left = left.max(head);
     }
     let left = left + if i.side_title { TITLE_EXTRA } else { 0 };
-    let top = if i.val_labels_on { half_tick() } else { 0 };
+    let top = if i.val_labels_on { half_tick(fonts) } else { 0 };
     let bottom = if let Some((_, rows)) = i.table {
-        table_base() + table_row() * rows
+        table_base(fonts) + table_row(fonts) * rows
     } else if i.cat_labels_on && !i.crosses_inside {
-        cat_foot()
+        cat_foot(fonts)
     } else if i.val_labels_on {
-        half_tick()
+        half_tick(fonts)
     } else {
         0
     } + if i.foot_title { TITLE_EXTRA } else { 0 };
 
     let right = match i.sec_labels.iter().copied().max() {
-        Some(w) => i.right_overhang.max(w + label_gap()),
+        Some(w) => i.right_overhang.max(w + label_gap(fonts)),
         None => i.right_overhang,
     };
     [left, top, right, bottom]
@@ -663,13 +669,13 @@ pub(crate) fn value_cross_width(w: i64, frac: f64, len: i64) -> i64 {
     ((w as f64 - len as f64 * f) / (1.0 - f)) as i64
 }
 
-pub(crate) fn plot_frame(i: &LayoutIn) -> (Rect, Option<Rect>) {
+pub(crate) fn plot_frame(fonts: crate::chartfont::Fonts, i: &LayoutIn) -> (Rect, Option<Rect>) {
     let mut root = LObj::new([-OUTSIDE, -OUTSIDE, i.w, i.h]);
     if i.title {
         root.dock([-1, TITLE_H], Dock::Top, 0, [0; 4], true, true);
     }
     let leg = i.legend.as_ref().map(|l| {
-        let size = legend_size(l, root.hard[2], root.hard[3]);
+        let size = legend_size(fonts, l, root.hard[2], root.hard[3]);
         let dock = match l.at {
             LegendAt::Right => Dock::Right,
             LegendAt::Left => Dock::Left,
@@ -684,8 +690,8 @@ pub(crate) fn plot_frame(i: &LayoutIn) -> (Rect, Option<Rect>) {
     (plot.soft, leg)
 }
 
-pub(crate) fn auto_layout(i: &LayoutIn) -> Layout {
-    let (psoft, leg) = plot_frame(i);
+pub(crate) fn auto_layout(fonts: crate::chartfont::Fonts, i: &LayoutIn) -> Layout {
+    let (psoft, leg) = plot_frame(fonts, i);
 
     let [mut l, mut t, mut w, mut h] = psoft;
     let side = i.side_title.then_some(AXIS_TITLE);
@@ -702,10 +708,15 @@ pub(crate) fn auto_layout(i: &LayoutIn) -> Layout {
             t += s;
         }
     }
-    finish(i, [l, t, w, h], psoft, [side, foot], leg)
+    finish(fonts, i, [l, t, w, h], psoft, [side, foot], leg)
 }
 
-pub(crate) fn axis_layout(i: &LayoutIn, soft: Rect, titles: [Option<i64>; 2]) -> Rect {
+pub(crate) fn axis_layout(
+    fonts: crate::chartfont::Fonts,
+    i: &LayoutIn,
+    soft: Rect,
+    titles: [Option<i64>; 2],
+) -> Rect {
     let (fx, fy) = crate::chart_lobj::border();
     let s = [
         soft[0] - fx,
@@ -732,22 +743,26 @@ pub(crate) fn axis_layout(i: &LayoutIn, soft: Rect, titles: [Option<i64>; 2]) ->
     if let Some(t) = titles[1] {
         o.dock([-1, t], th, 1, [0; 4], true, true);
     }
-    lay_axes(i, &mut o, s)
+    lay_axes(fonts, i, &mut o, s)
 }
 
-pub(crate) fn outer_axis_layout(i: &LayoutIn, outer: Rect) -> Rect {
+pub(crate) fn outer_axis_layout(fonts: crate::chartfont::Fonts, i: &LayoutIn, outer: Rect) -> Rect {
     let mut o = LObj::new(outer);
-    lay_axes(i, &mut o, outer)
+    lay_axes(fonts, i, &mut o, outer)
 }
 
-fn inner_axis_layout(i: &LayoutIn, inner: Rect) -> Rect {
+fn inner_axis_layout(fonts: crate::chartfont::Fonts, i: &LayoutIn, inner: Rect) -> Rect {
     let mut o = LObj::new(inner);
     o.grow = true;
-    lay_axes(i, &mut o, inner)
+    lay_axes(fonts, i, &mut o, inner)
 }
 
-pub(crate) fn inner_target_layout(i: &LayoutIn, inner: Rect) -> (Rect, Rect) {
-    let g = inner_axis_layout(i, inner);
+pub(crate) fn inner_target_layout(
+    fonts: crate::chartfont::Fonts,
+    i: &LayoutIn,
+    inner: Rect,
+) -> (Rect, Rect) {
+    let g = inner_axis_layout(fonts, i, inner);
     let (x, y, w, h) = (g[0] + OUTSIDE, g[1] + OUTSIDE, g[2], g[3]);
     let (mut nx, mut nw) = (x.max(0), w);
     let mut flag = x < 0;
@@ -776,47 +791,54 @@ pub(crate) fn inner_target_layout(i: &LayoutIn, inner: Rect) -> (Rect, Rect) {
         return (g, inner);
     }
     let held = [nx - OUTSIDE, ty - OUTSIDE, nw, nh];
-    (held, outer_axis_layout(i, held))
+    (held, outer_axis_layout(fonts, i, held))
 }
 
-fn lay_axes(i: &LayoutIn, o: &mut LObj, s: Rect) -> Rect {
+fn lay_axes(fonts: crate::chartfont::Fonts, i: &LayoutIn, o: &mut LObj, s: Rect) -> Rect {
     let vdock = if i.far_x { Dock::Right } else { Dock::Left };
     let hdock = if i.far_y { Dock::Top } else { Dock::Bottom };
     if i.bar {
-        bar_axes(i, o, s, vdock, hdock);
+        bar_axes(fonts, i, o, s, vdock, hdock);
     } else {
-        column_axes(i, o, s, vdock, hdock);
+        column_axes(fonts, i, o, s, vdock, hdock);
     }
     o.hard
 }
 
-pub(crate) fn value_box(i: &LayoutIn) -> i64 {
+pub(crate) fn value_box(fonts: crate::chartfont::Fonts, i: &LayoutIn) -> i64 {
     if !i.val_labels_on {
         return 0;
     }
     let (fx, _) = crate::chart_lobj::border();
-    i.val_labels.iter().copied().max().unwrap_or(0) + label_gap() + fx
+    i.val_labels.iter().copied().max().unwrap_or(0) + label_gap(fonts) + fx
 }
 
-fn column_axes(i: &LayoutIn, o: &mut LObj, s: Rect, vdock: Dock, hdock: Dock) {
+fn column_axes(
+    fonts: crate::chartfont::Fonts,
+    i: &LayoutIn,
+    o: &mut LObj,
+    s: Rect,
+    vdock: Dock,
+    hdock: Dock,
+) {
     if o.grow {
-        column_cat(i, o, s, hdock);
-        column_values(i, o, s, vdock);
+        column_cat(fonts, i, o, s, hdock);
+        column_values(fonts, i, o, s, vdock);
     } else {
-        column_values(i, o, s, vdock);
-        column_cat(i, o, s, hdock);
+        column_values(fonts, i, o, s, vdock);
+        column_cat(fonts, i, o, s, hdock);
     }
 }
 
-fn column_values(i: &LayoutIn, o: &mut LObj, s: Rect, vdock: Dock) {
+fn column_values(fonts: crate::chartfont::Fonts, i: &LayoutIn, o: &mut LObj, s: Rect, vdock: Dock) {
     let (fx, _) = crate::chart_lobj::border();
 
     let vpad = if i.val_labels_on {
-        cat_line_of(crate::chartfont::fonts().val) / 2
+        cat_line_of(fonts.val) / 2
     } else {
         0
     };
-    let vbox = value_box(i);
+    let vbox = value_box(fonts, i);
     match i.val_cross {
         Some(frac) => {
             let w = value_cross_width(vbox, frac, s[2]);
@@ -828,7 +850,7 @@ fn column_values(i: &LayoutIn, o: &mut LObj, s: Rect, vdock: Dock) {
     }
     if let Some(w) = i.sec_labels.iter().copied().max() {
         o.dock(
-            [w + label_gap() + fx, -1],
+            [w + label_gap(fonts) + fx, -1],
             Dock::Right,
             0,
             [0, 0, vpad, vpad],
@@ -838,20 +860,22 @@ fn column_values(i: &LayoutIn, o: &mut LObj, s: Rect, vdock: Dock) {
     }
 }
 
-fn column_cat(i: &LayoutIn, o: &mut LObj, s: Rect, hdock: Dock) {
+fn column_cat(fonts: crate::chartfont::Fonts, i: &LayoutIn, o: &mut LObj, s: Rect, hdock: Dock) {
     let (_, fy) = crate::chart_lobj::border();
 
     let plan_w = o.hard[2];
 
     let room = if o.grow {
-        inside_out_room(i.h, s)
+        inside_out_room(fonts, i.h, s)
     } else {
         o.hard[3] / 2
     };
-    let (pl, pr) = cat_pads(i, plan_w, s[2], room);
+    let (pl, pr) = cat_pads(fonts, i, plan_w, s[2], room);
     if let Some((_, rows)) = i.table {
-        let lines = table_label_lines(&i.cat_labels, plan_w - pl).0.max(1);
-        let h = table_base() + table_row() * rows + fy + (lines - 1) * cat_text_h();
+        let lines = table_label_lines(fonts, &i.cat_labels, plan_w - pl, room)
+            .0
+            .max(1);
+        let h = table_base(fonts) + table_row(fonts) * rows + fy + (lines - 1) * cat_text_h(fonts);
 
         let dock_h = if o.grow { h.min(o.hard[3]) } else { h };
         o.dock([-1, dock_h], hdock, 1, [pl, pr, 0, 0], false, true);
@@ -859,11 +883,11 @@ fn column_cat(i: &LayoutIn, o: &mut LObj, s: Rect, hdock: Dock) {
     }
     let h = if i.cat_labels_on {
         let extent = if i.cat_labels.is_empty() {
-            cat_text_h()
+            cat_text_h(fonts)
         } else {
-            label_extent(i, plan_w, room).min(room)
+            label_extent(fonts, i, plan_w, room).min(room)
         };
-        cat_foot() + extent - cat_text_h() + fy
+        cat_foot(fonts) + extent - cat_text_h(fonts) + fy
     } else {
         0
     };
@@ -880,17 +904,24 @@ fn column_cat(i: &LayoutIn, o: &mut LObj, s: Rect, hdock: Dock) {
     o.dock([-1, size], hdock, 1, [pl, pr, 0, 0], false, grown > 0);
 }
 
-fn bar_axes(i: &LayoutIn, o: &mut LObj, s: Rect, vdock: Dock, hdock: Dock) {
+fn bar_axes(
+    fonts: crate::chartfont::Fonts,
+    i: &LayoutIn,
+    o: &mut LObj,
+    s: Rect,
+    vdock: Dock,
+    hdock: Dock,
+) {
     if o.grow {
-        bar_cat(i, o, s, vdock);
-        bar_values(i, o, hdock);
+        bar_cat(fonts, i, o, s, vdock);
+        bar_values(fonts, i, o, hdock);
     } else {
-        bar_values(i, o, hdock);
-        bar_cat(i, o, s, vdock);
+        bar_values(fonts, i, o, hdock);
+        bar_cat(fonts, i, o, s, vdock);
     }
 }
 
-fn bar_values(i: &LayoutIn, o: &mut LObj, hdock: Dock) {
+fn bar_values(fonts: crate::chartfont::Fonts, i: &LayoutIn, o: &mut LObj, hdock: Dock) {
     let (fx, fy) = crate::chart_lobj::border();
 
     let first = i.val_labels.first().copied().unwrap_or(0);
@@ -905,22 +936,26 @@ fn bar_values(i: &LayoutIn, o: &mut LObj, hdock: Dock) {
     } else {
         (0, 0)
     };
-    let hbox = if i.val_labels_on { val_foot() + fy } else { 0 };
+    let hbox = if i.val_labels_on {
+        val_foot(fonts) + fy
+    } else {
+        0
+    };
     o.dock([-1, hbox], hdock, 1, [pl, pr, 0, 0], false, true);
 }
 
-fn bar_cat(i: &LayoutIn, o: &mut LObj, s: Rect, vdock: Dock) {
+fn bar_cat(fonts: crate::chartfont::Fonts, i: &LayoutIn, o: &mut LObj, s: Rect, vdock: Dock) {
     let (fx, fy) = crate::chart_lobj::border();
     if !i.cat_labels_on {
         return;
     }
-    let vbox = i.cat_width + cat_label_gap() + fx;
+    let vbox = i.cat_width + cat_label_gap(fonts) + fx;
 
     let n = i.cat_labels.len().max(1) as i64;
     let vpad = if i.between {
-        (fy + cat_text_h() / 2 - s[2] / n / 2).max(0)
+        (fy + cat_text_h(fonts) / 2 - s[2] / n / 2).max(0)
     } else {
-        fy + cat_text_h() / 2
+        fy + cat_text_h(fonts) / 2
     };
     let pads = [0, 0, vpad, vpad];
     if !i.crosses_inside {
@@ -934,17 +969,22 @@ fn bar_cat(i: &LayoutIn, o: &mut LObj, s: Rect, vdock: Dock) {
     o.dock([grown.max(0), -1], vdock, 0, pads, false, true);
 }
 
-pub(crate) fn cat_pads(i: &LayoutIn, plan_w: i64, len: i64, room: i64) -> (i64, i64) {
+pub(crate) fn cat_pads(
+    fonts: crate::chartfont::Fonts,
+    i: &LayoutIn,
+    plan_w: i64,
+    len: i64,
+    room: i64,
+) -> (i64, i64) {
     let (fx, _) = crate::chart_lobj::border();
     if let Some((head, _)) = i.table {
-        let Some(last) = i.cat_labels.last() else {
+        if i.cat_labels.is_empty() {
             return (fx + head, fx + i.right_overhang);
-        };
+        }
         let n = i.cat_labels.len() as i64;
         let adj = if i.between { len / n / 2 } else { 0 };
 
-        let (_, _, held) = table_label_lines(&i.cat_labels, plan_w - head - fx);
-        let _ = last;
+        let (_, _, held) = table_label_lines(fonts, &i.cat_labels, plan_w - head - fx, room);
         return (fx + head, (fx + held / 2 - adj).max(0));
     }
     if !i.cat_labels_on {
@@ -954,19 +994,19 @@ pub(crate) fn cat_pads(i: &LayoutIn, plan_w: i64, len: i64, room: i64) -> (i64, 
         return (fx + i.left_overhang, fx + i.right_overhang);
     }
     let n = i.cat_labels.len() as i64;
-    let plan = label_plan(&i.cat_labels, plan_w, room, i.cat_pad);
+    let plan = label_plan(fonts, &i.cat_labels, plan_w, room, i.cat_pad);
     let last = ((n - 1) / plan.step * plan.step) as usize;
     let (el, er) = match plan.angle {
         0 => {
             let limit = flat_limit(n, plan_w, plan.step);
             if i.cat_pad {
                 (
-                    legend_text_emu(&i.cat_labels[0]) / 2,
-                    legend_text_emu(&i.cat_labels[last]) / 2,
+                    legend_text_emu(fonts, &i.cat_labels[0]) / 2,
+                    legend_text_emu(fonts, &i.cat_labels[last]) / 2,
                 )
             } else {
                 let which: Vec<usize> = (0..n as usize).step_by(plan.step as usize).collect();
-                let lay = flat_layouts(&i.cat_labels, &which, limit, room);
+                let lay = flat_layouts(fonts, &i.cat_labels, &which, limit, room);
                 let widest = |k: usize| {
                     let at = which.iter().position(|&x| x == k).unwrap_or(0);
                     lay[at].widths.iter().copied().max().unwrap_or(0)
@@ -979,12 +1019,12 @@ pub(crate) fn cat_pads(i: &LayoutIn, plan_w: i64, len: i64, room: i64) -> (i64, 
             let limit = if i.cat_pad {
                 i64::MAX
             } else {
-                limit_45(plan_w, room)
+                limit_45(fonts, plan_w, room)
             };
-            let fw = first_line(&i.cat_labels[0], limit);
+            let fw = first_line(fonts, &i.cat_labels[0], limit);
             (
                 (cos45() * fw as f64) as i64,
-                (cos45() * cat_text_h() as f64) as i64,
+                (cos45() * cat_text_h(fonts) as f64) as i64,
             )
         }
     };
@@ -1025,13 +1065,17 @@ pub(crate) fn radar_layout(soft: Rect, labels: (i64, i64)) -> (Rect, Rect) {
     ([x, y, outer, outer], [x, y, side, side])
 }
 
-pub(crate) fn radar_label_box(labels: &[String], hard: (i64, i64)) -> (i64, i64) {
+pub(crate) fn radar_label_box(
+    fonts: crate::chartfont::Fonts,
+    labels: &[String],
+    hard: (i64, i64),
+) -> (i64, i64) {
     if labels.is_empty() {
         return (0, 0);
     }
-    let fh = cat_text_h();
-    let pad_and_spacer = 2 * crate::chartfont::label_offset_emu(crate::chartfont::fonts().cat)
-        + crate::chart_lobj::border().1 / 4;
+    let fh = cat_text_h(fonts);
+    let pad_and_spacer =
+        2 * crate::chartfont::label_offset_emu(fonts.cat) + crate::chart_lobj::border().1 / 4;
     let line_box = fh + pad_and_spacer / 2;
     let limit = hard.0 / 4;
 
@@ -1039,14 +1083,19 @@ pub(crate) fn radar_label_box(labels: &[String], hard: (i64, i64)) -> (i64, i64)
     let height = (2 * left / labels.len() as i64).max(fh);
     let widest = labels
         .iter()
-        .map(|t| art_lines(t, limit, height).into_iter().max().unwrap_or(0))
+        .map(|t| {
+            art_lines(fonts, t, limit, height)
+                .into_iter()
+                .max()
+                .unwrap_or(0)
+        })
         .max()
         .unwrap_or(0);
     (widest + 76_851, line_box)
 }
 
-pub(crate) fn art_lines(text: &str, w: i64, h: i64) -> Vec<i64> {
-    art_layout(text, w, h).0.widths
+pub(crate) fn art_lines(fonts: crate::chartfont::Fonts, text: &str, w: i64, h: i64) -> Vec<i64> {
+    art_layout(fonts, text, w, h).0.widths
 }
 
 fn symbol_face(cp: u32) -> Option<u8> {
@@ -1065,8 +1114,8 @@ fn script_rule(cp: u32) -> Option<u8> {
     }
 }
 
-fn text_pitch(text: &str) -> i64 {
-    let cat = crate::chartfont::fonts().cat;
+fn text_pitch(fonts: crate::chartfont::Fonts, text: &str) -> i64 {
+    let cat = fonts.cat;
 
     type Face = (i64, i64, i64, i64, bool);
     const YU: Face = (2017, 619, 0, 2048, true);
@@ -1170,7 +1219,7 @@ fn text_pitch(text: &str) -> i64 {
         other = true;
     }
     if !other {
-        return cat_text_h();
+        return cat_text_h(fonts);
     }
     if latin {
         let (a, d) = crate::chartfont::asc_desc_units(cat);
@@ -1185,18 +1234,18 @@ struct Lines {
     heights: Vec<i64>,
 }
 
-fn art_layout(text: &str, w: i64, h: i64) -> (Lines, bool) {
+fn art_layout(fonts: crate::chartfont::Fonts, text: &str, w: i64, h: i64) -> (Lines, bool) {
     let chars: Vec<char> = text.chars().collect();
     let wid: Vec<i64> = chars
         .iter()
-        .map(|c| legend_text_emu(c.encode_utf8(&mut [0; 4])))
+        .map(|c| legend_text_emu(fonts, c.encode_utf8(&mut [0; 4])))
         .collect();
     let sum_rounded = chars.iter().any(|&c| c as u32 > 0x17F);
     let n = chars.len() + 1;
     let adv = |i: usize| wid.get(i).copied().unwrap_or(0);
     let is_nl = |i: usize| i < chars.len() && (chars[i] == '\r' || chars[i] == '\n');
     let is_ws = |i: usize| i < chars.len() && chars[i].is_whitespace();
-    let ell = legend_text_emu("\u{2026}");
+    let ell = legend_text_emu(fonts, "\u{2026}");
     let (mut lines, mut heights, mut used, mut cut) = (Vec::new(), Vec::new(), 0, false);
     let (mut start, mut i, mut width, mut cap, mut ellipsis) = (0usize, 0usize, 0i64, w, 0i64);
     while i < n {
@@ -1232,7 +1281,8 @@ fn art_layout(text: &str, w: i64, h: i64) -> (Lines, bool) {
             }
         }
 
-        let pitch = |a: usize, b: usize| text_pitch(&chars[a.min(b)..b].iter().collect::<String>());
+        let pitch =
+            |a: usize, b: usize| text_pitch(fonts, &chars[a.min(b)..b].iter().collect::<String>());
         let own = pitch(start, next.min(chars.len()));
         let after = pitch(next.min(chars.len()), chars.len());
         if ellipsis == 0 && used + own + after > h && next + 1 < n {
@@ -1251,7 +1301,7 @@ fn art_layout(text: &str, w: i64, h: i64) -> (Lines, bool) {
         let end = shown.min(chars.len());
         if sum_rounded && start < end {
             let line: String = chars[start..end].iter().collect();
-            width = legend_text_emu(&line);
+            width = legend_text_emu(fonts, &line);
         }
         lines.push(width);
         heights.push(own);
@@ -1276,6 +1326,7 @@ fn art_layout(text: &str, w: i64, h: i64) -> (Lines, bool) {
 }
 
 fn finish(
+    fonts: crate::chartfont::Fonts,
     i: &LayoutIn,
     [l, t, w, h]: Rect,
     soft: Rect,
@@ -1283,7 +1334,7 @@ fn finish(
     legend: Option<Rect>,
 ) -> Layout {
     if let Some(labels) = &i.radar {
-        let p = radar_layout(soft, radar_label_box(labels, (soft[2], soft[3])));
+        let p = radar_layout(soft, radar_label_box(fonts, labels, (soft[2], soft[3])));
         return Layout {
             plot: p.0,
             inside: p.1,
@@ -1300,7 +1351,7 @@ fn finish(
     }
     Layout {
         plot: [l, t, w, h],
-        inside: axis_layout(i, soft, titles),
+        inside: axis_layout(fonts, i, soft, titles),
         legend,
     }
 }
@@ -1311,19 +1362,27 @@ mod tests {
 
     #[test]
     fn art_first_line_keeps_sup() {
+        let fonts = crate::chartfont::Fonts::DEFAULT;
         let t = "Sup Supercalifragilistic x";
-        assert_eq!(first_line(t, 1_163_521), legend_text_emu("Sup"));
-        assert!(first_line(t, 1_238_637) > legend_text_emu("Sup Supercalifragilistic") - 10);
+        assert_eq!(
+            first_line(fonts, t, 1_163_521),
+            legend_text_emu(fonts, "Sup")
+        );
+        assert!(
+            first_line(fonts, t, 1_238_637)
+                > legend_text_emu(fonts, "Sup Supercalifragilistic") - 10
+        );
     }
 
     #[test]
     fn art_layout_cut_flag_and_remeasure() {
-        assert_eq!(art_layout("Qa", 12_700, 2_000_000).0.widths.len(), 3);
-        assert!(art_layout("Qa", 12_700, 2_000_000).1);
-        assert!(art_layout("Qa", 12_700, 400_000).1);
-        assert_eq!(art_layout("Qa", 63_500, 400_000).0.widths.len(), 2);
+        let fonts = crate::chartfont::Fonts::DEFAULT;
+        assert_eq!(art_layout(fonts, "Qa", 12_700, 2_000_000).0.widths.len(), 3);
+        assert!(art_layout(fonts, "Qa", 12_700, 2_000_000).1);
+        assert!(art_layout(fonts, "Qa", 12_700, 400_000).1);
+        assert_eq!(art_layout(fonts, "Qa", 63_500, 400_000).0.widths.len(), 2);
         let labels = vec!["Qa".to_string()];
-        let lay = flat_layouts(&labels, &[0], 12_700, 400_000);
+        let lay = flat_layouts(fonts, &labels, &[0], 12_700, 400_000);
         assert_eq!(lay[0].widths.len(), 2);
     }
 
@@ -1342,6 +1401,7 @@ mod tests {
 
     #[test]
     fn art_lines_traced() {
+        let fonts = crate::chartfont::Fonts::DEFAULT;
         let cases: [(&str, &[i64]); 5] = [
             ("Supercalifragilistic", &[257684, 100140]),
             ("Incomprehensibilities", &[220282, 99568]),
@@ -1350,12 +1410,13 @@ mod tests {
             ("Antidisestablishment", &[198311, 149987]),
         ];
         for (t, want) in cases {
-            assert_eq!(art_lines(t, 260_422, 405_749), want, "{t}");
+            assert_eq!(art_lines(fonts, t, 260_422, 405_749), want, "{t}");
         }
     }
 
     #[test]
     fn label_plan_long_names() {
+        let fonts = crate::chartfont::Fonts::DEFAULT;
         let labels: Vec<String> = [
             "Northern region",
             "Southern region",
@@ -1367,22 +1428,23 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let p = label_plan(&labels, 2_117_889, 2_003_996 / 2, false);
+        let p = label_plan(fonts, &labels, 2_117_889, 2_003_996 / 2, false);
         assert_eq!((p.angle, p.step), (45, 1));
-        let p = label_plan(&labels, 4_611_719, 2_892_996 / 2, false);
+        let p = label_plan(fonts, &labels, 4_611_719, 2_892_996 / 2, false);
         assert_eq!((p.angle, p.step), (0, 1));
         let limit = flat_limit(6, 4_611_719, 1);
         assert_eq!(limit, 768_619);
         let all: Vec<usize> = (0..labels.len()).collect();
-        let lay = flat_layouts(&labels, &all, limit, 1_446_498);
+        let lay = flat_layouts(fonts, &labels, &all, limit, 1_446_498);
         let lines = lay.iter().map(|l| l.widths.len()).max();
         let widest = lay.iter().flat_map(|l| l.widths.iter().copied()).max();
         assert_eq!((lines, widest), (Some(2), Some(762_828)));
-        assert_eq!(legend_text_emu("Overseas"), 474_347);
+        assert_eq!(legend_text_emu(fonts, "Overseas"), 474_347);
     }
 
     #[test]
     fn label_plan_wrapped_labels_stay_at_45() {
+        let fonts = crate::chartfont::Fonts::DEFAULT;
         let labels: Vec<String> = [
             "Internationalization day",
             "Fig Internationalization",
@@ -1394,33 +1456,35 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        let p = label_plan(&labels, 3_341_719, 932_338, false);
+        let p = label_plan(fonts, &labels, 3_341_719, 932_338, false);
         assert_eq!((p.angle, p.step), (45, 1));
     }
 
     #[test]
     fn label_plan_counts_named_labels_and_samples_many() {
+        let fonts = crate::chartfont::Fonts::DEFAULT;
         let mut labels = vec![String::new(); 10];
         for k in [0, 2, 4, 6] {
             labels[k] = "Southern".to_string();
         }
-        let wide = legend_text_emu("Southern");
-        let p = label_plan(&labels, 4 * wide, 1_000_000, false);
+        let wide = legend_text_emu(fonts, "Southern");
+        let p = label_plan(fonts, &labels, 4 * wide, 1_000_000, false);
         assert_eq!((p.angle, p.step), (0, 1));
-        let p = label_plan(&labels, 4 * wide - 1, 1_000_000, false);
+        let p = label_plan(fonts, &labels, 4 * wide - 1, 1_000_000, false);
         assert_ne!((p.angle, p.step), (0, 1));
 
         for (n, skipped) in [(100, false), (101, true)] {
             let mut labels = vec!["a".to_string(); n];
             labels[3] = "Wwwwwwwwwwwwwwwwwwww".to_string();
-            let w = n as i64 * legend_text_emu("a");
-            let p = label_plan(&labels, w, 1_500_000, false);
+            let w = n as i64 * legend_text_emu(fonts, "a");
+            let p = label_plan(fonts, &labels, w, 1_500_000, false);
             assert_eq!((p.angle, p.step) == (0, 1), skipped, "{n}");
         }
     }
 
     #[test]
     fn label_plan_matches_traced_widths() {
+        let fonts = crate::chartfont::Fonts::DEFAULT;
         let labels: Vec<String> = ["Apple", "Pear", "Fig", "Kiwi", "Plum"]
             .iter()
             .map(|s| s.to_string())
@@ -1437,18 +1501,44 @@ mod tests {
             (100, 45, 1),
         ];
         for (pt, angle, step) in want {
-            let p = label_plan(&labels, pt * 12_700, 218_504, false);
+            let p = label_plan(fonts, &labels, pt * 12_700, 218_504, false);
             assert_eq!((p.angle, p.step), (angle, step), "{pt} pt");
         }
     }
 
     #[test]
+    fn table_label_plan_traced() {
+        let fonts = crate::chartfont::Fonts::DEFAULT;
+        let labels: Vec<String> = ["Apple", "Pear", "Fig", "Plum"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        assert_eq!(table_label_lines(fonts, &labels, 47_567, 595_184).0, 2);
+        assert!(!table_label_lines(fonts, &labels, 47_567, 595_184).1);
+
+        assert_eq!(
+            table_label_lines(fonts, &labels, 174_567, 595_184),
+            (1, false, legend_text_emu(fonts, "Plum"))
+        );
+
+        assert_eq!(table_label_lines(fonts, &labels, 301_567, 595_184).0, 3);
+        assert!(table_label_lines(fonts, &labels, 301_567, 595_184).1);
+
+        assert_eq!(
+            table_label_lines(fonts, &labels, 2_431_932, 595_184),
+            (1, false, legend_text_emu(fonts, "Plum"))
+        );
+    }
+
+    #[test]
     fn first_line_matches_traced_wraps() {
-        assert_eq!(first_line("Apple", 154_007), 67_818);
-        assert_eq!(first_line("Fig", 154_007), 146_495);
-        assert_eq!(first_line("Plum", 154_007), 67_183);
-        assert_eq!(first_line("Plum", 218_504), 97_981);
-        assert_eq!(first_line("Kiwi", 218_504), 206_566);
+        let fonts = crate::chartfont::Fonts::DEFAULT;
+        assert_eq!(first_line(fonts, "Apple", 154_007), 67_818);
+        assert_eq!(first_line(fonts, "Fig", 154_007), 146_495);
+        assert_eq!(first_line(fonts, "Plum", 154_007), 67_183);
+        assert_eq!(first_line(fonts, "Plum", 218_504), 97_981);
+        assert_eq!(first_line(fonts, "Kiwi", 218_504), 206_566);
     }
 
     #[test]
@@ -1480,8 +1570,9 @@ mod tests {
 
     #[test]
     fn legend_rows_when_entries_pass_the_room() {
+        let fonts = crate::chartfont::Fonts::DEFAULT;
         let texts = vec![743_207, 752_859, 676_469, 714_759, 376_049, 684_024];
-        let line = legend_line_h();
+        let line = legend_line_h(fonts);
         let l = |w: i64| {
             let li = LegendIn {
                 at: LegendAt::Top,
@@ -1489,7 +1580,7 @@ mod tests {
                 texts: texts.clone(),
                 key: 139_503,
             };
-            legend_size(&li, w * 12_700, 200 * 12_700)
+            legend_size(fonts, &li, w * 12_700, 200 * 12_700)
         };
         assert_eq!(l(180), (2 * 892_362, 2 * (line + 76_200) + line + 57_150));
         assert_eq!(l(260), (3 * 892_362, (line + 76_200) + line + 57_150));
@@ -1497,6 +1588,7 @@ mod tests {
 
     #[test]
     fn rotated_box_bounds() {
+        let fonts = crate::chartfont::Fonts::DEFAULT;
         assert_eq!(
             max_rotated_box(-45.0, 3_342_743, 932_338, 155_004),
             (1_163_521, 155_004)
@@ -1505,7 +1597,7 @@ mod tests {
             max_rotated_box(45.0, 3_342_743, 932_338, 155_004),
             (1_163_521, 155_004)
         );
-        assert_eq!(limit_45(372_653, 600_000), 372_006);
+        assert_eq!(limit_45(fonts, 372_653, 600_000), 372_006);
         assert_eq!(
             max_rotated_box(-45.0, 3_342_743, 932_338, -1),
             (659_262, 659_262)

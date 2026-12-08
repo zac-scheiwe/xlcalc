@@ -1,8 +1,12 @@
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 mod cellsteps;
@@ -23,7 +27,9 @@ mod wbsuite;
 use golden::{compact_golden, expand_golden, is_compact, load_golden, load_golden_text};
 use minimize::SuiteSel;
 use serde_json::{json, Value as J};
-use xlcalc::{parse_cell_ref, parse_range_ref, CellAddr, Value, Workbook, XlError};
+use xlcalc::{parse_cell_ref, parse_range_ref, Workbook};
+use xlcalc_core::address::CellAddr;
+use xlcalc_core::{Value, XlError};
 use xlcalc_om::flags;
 use xlcalc_variant::Variant;
 
@@ -154,16 +160,53 @@ fn selected(args: &[String]) -> Vec<String> {
     if names.is_empty() {
         return all.keys().cloned().collect();
     }
+    let mut out: Vec<String> = Vec::new();
     for n in &names {
-        if !all.contains_key(n) {
-            eprintln!(
-                "unknown suite '{n}' (have: {})",
-                all.keys().cloned().collect::<Vec<_>>().join(", ")
-            );
+        let found: Vec<String> = if all.contains_key(n) {
+            vec![n.clone()]
+        } else if let Some(sub) = n.strip_prefix('~') {
+            all.keys().filter(|k| k.contains(sub)).cloned().collect()
+        } else if n.contains(['*', '?']) {
+            all.keys().filter(|k| glob_match(n, k)).cloned().collect()
+        } else {
+            all.keys()
+                .filter(|k| k.starts_with(n.as_str()))
+                .cloned()
+                .collect()
+        };
+        if found.is_empty() {
+            eprintln!("unknown suite '{n}' (no exact, prefix, ~substring or glob match)");
             std::process::exit(2);
         }
+        for f in found {
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        }
     }
-    names
+    out
+}
+
+fn glob_match(pat: &str, s: &str) -> bool {
+    let (p, s): (Vec<char>, Vec<char>) = (pat.chars().collect(), s.chars().collect());
+    let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = si;
+            pi += 1;
+        } else if let Some(st) = star {
+            pi = st + 1;
+            mark += 1;
+            si = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == '*')
 }
 
 fn workbook_path(suite: &str) -> PathBuf {
@@ -499,7 +542,9 @@ fn compare_scalar(t: &J, v: &Value) -> Outcome {
         }
         ("s", Value::Text(s))
             if t["v"].as_str().map(sheetsteps::norm_book).as_deref()
-                == Some(&sheetsteps::norm_book(&xlcalc::wide::well_formed(s))) =>
+                == Some(&sheetsteps::norm_book(
+                    &xlcalc_core::text::wide::well_formed(s),
+                )) =>
         {
             Outcome::Exact
         }
@@ -561,27 +606,27 @@ fn pinned_to_clock(wb: &mut Workbook, addr: CellAddr, want: &J, got: &Value) -> 
         return None;
     }
 
-    if wb.settings().iteration {
+    if wb.model().settings().iteration {
         return None;
     }
 
-    xlcalc::testing::set_fixed_now(wb, Some(now));
-    xlcalc::testing::recalc(wb);
+    wb.set_fixed_now(Some(now));
+    wb.calculate();
     let v = cell_result(wb, addr);
-    xlcalc::testing::set_fixed_now(wb, None);
-    xlcalc::testing::recalc(wb);
+    wb.set_fixed_now(None);
+    wb.calculate();
     matches!(compare_value(want, &v), Outcome::Exact).then_some(v)
 }
 
 fn cell_result(wb: &Workbook, addr: CellAddr) -> Value {
-    if let Some(fid) = wb.formula_at(addr) {
-        let f = wb.formula(fid);
+    if let Some(fid) = wb.model().formula_at(addr) {
+        let f = wb.model().formula(fid);
 
         if f.spill.is_some() && !f.is_legacy_array() {
             return f.value.clone();
         }
     }
-    wb.value(addr)
+    wb.book().value(addr)
 }
 
 struct Tally {
@@ -708,17 +753,31 @@ impl Tally {
     }
 }
 
-fn run_formulas(golden: &J, grep: Option<&str>, check_text: bool, sel: &SuiteSel) -> Tally {
+pub(crate) const REPLAY_DIRECTORY: &str = "@out";
+
+pub(crate) fn env_options(wb: &mut Workbook) {
+    wb.set_options_from_env();
+    wb.set_directory(REPLAY_DIRECTORY);
+}
+
+fn run_formulas(
+    golden: &J,
+    grep: Option<&str>,
+    check_text: bool,
+    sel: &SuiteSel,
+    rec: Option<&minimize::Recorder>,
+) -> Tally {
     let mut wb = Workbook::empty();
-    xlcalc::testing::set_fixed_now(&mut wb, None);
+    env_options(&mut wb);
+    wb.set_fixed_now(None);
     load_fixture(&mut wb);
     let t_id = wb.add_sheet("T").unwrap();
     wb.add_sheet("S").unwrap();
     if golden["date1904"].as_bool().unwrap_or(false) {
-        wb.set_date_system(xlcalc::DateSystem::D1904);
+        wb.set_date_system(xlcalc_core::datetime::DateSystem::D1904);
     }
 
-    wb.set_mode(xlcalc::CalcMode::Manual);
+    wb.set_mode(xlcalc_model::workbook::CalcMode::Manual);
     let mut tally = Tally::new();
     let mut occ = minimize::OccCounter::default();
 
@@ -730,21 +789,22 @@ fn run_formulas(golden: &J, grep: Option<&str>, check_text: bool, sel: &SuiteSel
     });
     let whole = batch_layout.then(|| {
         let mut bw = Workbook::empty();
-        xlcalc::testing::set_fixed_now(&mut bw, None);
+        env_options(&mut bw);
+        bw.set_fixed_now(None);
         load_fixture(&mut bw);
         let bt = bw.add_sheet("T").unwrap();
         bw.add_sheet("S").unwrap();
         if golden["date1904"].as_bool().unwrap_or(false) {
-            bw.set_date_system(xlcalc::DateSystem::D1904);
+            bw.set_date_system(xlcalc_core::datetime::DateSystem::D1904);
         }
-        bw.set_mode(xlcalc::CalcMode::Manual);
+        bw.set_mode(xlcalc_model::workbook::CalcMode::Manual);
         bw.bulk_entry(|bw| {
             for (i, it) in items.iter().enumerate() {
                 if it["invalid"].as_bool().unwrap_or(false) {
                     continue;
                 }
                 let f = it["formula"].as_str().unwrap();
-                let at = xlcalc::CellAddr::new(bt, i as u32, 0);
+                let at = xlcalc_core::address::CellAddr::new(bt, i as u32, 0);
                 let _ = if !f.starts_with('=') || f == "=" {
                     bw.set_input(at, f)
                 } else {
@@ -766,7 +826,7 @@ fn run_formulas(golden: &J, grep: Option<&str>, check_text: bool, sel: &SuiteSel
             }
             tally.ran.insert(formula.to_string());
         }
-        minimize::item_begin();
+        minimize::item_begin(rec);
         let bad_before = tally.close + tally.near + tally.wrong;
         let host = parse_cell_ref(&wb, it["host"].as_str().unwrap(), t_id).unwrap();
         let invalid = it["invalid"].as_bool().unwrap_or(false);
@@ -800,7 +860,7 @@ fn run_formulas(golden: &J, grep: Option<&str>, check_text: bool, sel: &SuiteSel
             }
             Ok(_) if check_text => {
                 let want = it["normalized"].as_str().map(str::to_string);
-                let got = wb.formula_text(host);
+                let got = wb.book().formula_text(host);
                 let o = if want.is_none() || want == got {
                     Outcome::Exact
                 } else {
@@ -834,7 +894,12 @@ fn run_formulas(golden: &J, grep: Option<&str>, check_text: bool, sel: &SuiteSel
             }
         }
         wb.clear(host);
-        minimize::item_end(it, idx, tally.close + tally.near + tally.wrong > bad_before);
+        minimize::item_end(
+            rec,
+            it,
+            idx,
+            tally.close + tally.near + tally.wrong > bad_before,
+        );
     }
     tally
 }
@@ -849,9 +914,10 @@ fn truncate_at(tally: &mut Tally, n: usize, results: &[J], steps: &J) {
     tally.truncated = Some((n, what));
 }
 
-fn run_scenario(golden: &J, suite: &str) -> Tally {
+fn run_scenario(harness: &Harness, golden: &J, suite: &str) -> Tally {
     let sc = &golden["scenario"];
     let mut wb = Workbook::empty();
+    env_options(&mut wb);
     if sc["use_fixture"].as_bool().unwrap_or(false) {
         load_fixture(&mut wb);
     }
@@ -863,9 +929,9 @@ fn run_scenario(golden: &J, suite: &str) -> Tally {
         wb.add_sheet(s).unwrap();
     }
     if sc["date1904"].as_bool().unwrap_or(false) {
-        wb.set_date_system(xlcalc::DateSystem::D1904);
+        wb.set_date_system(xlcalc_core::datetime::DateSystem::D1904);
     }
-    let default_sheet = wb.sheet_by_name(&sheets[0]).unwrap().id;
+    let default_sheet = wb.model().sheet_by_name(&sheets[0]).unwrap().id;
     let mut tally = Tally::new();
     let check_format = sc["check_format"].as_bool().unwrap_or(false);
     let check_empty_formats = sc["check_empty_formats"].as_bool().unwrap_or(false);
@@ -874,13 +940,15 @@ fn run_scenario(golden: &J, suite: &str) -> Tally {
     let steps_text = sc["steps"].to_string().to_ascii_uppercase();
     let uses_clock = steps_text.contains("NOW(") || steps_text.contains("TODAY(");
     let mut typed: BTreeMap<String, String> = BTreeMap::new();
-    omsteps::OmSession::set_sheets_in_new(sc["sheets_in_new_workbook"].as_u64().unwrap_or(1) as u32);
-    omsteps::OmSession::set_fresh_sheet_base(
-        sc["sheets_in_new_workbook"].as_u64().unwrap_or(2) as u32
-    );
-    let mut om: Option<omsteps::OmSession> = None;
+    let cx = omsteps::ScenarioCx {
+        harness,
+        sheets_in_new: sc["sheets_in_new_workbook"].as_u64().unwrap_or(1) as u32,
+        fresh_sheet_base: sc["sheets_in_new_workbook"].as_u64().unwrap_or(2) as u32,
+    };
+    let cx = &cx;
+    let mut om = omsteps::OmSlot::new(cx);
     if sc["fresh_excel"].as_bool().unwrap_or(false) {
-        om = Some(omsteps::OmSession::fresh(&mut wb));
+        om.start_fresh(&mut wb);
     }
     tally.command_tier = sc["steps"]
         .as_array()
@@ -901,18 +969,18 @@ fn run_scenario(golden: &J, suite: &str) -> Tally {
                 let mut out = Vec::new();
                 for row in rect.r0..=rect.r1 {
                     for col in rect.c0..=rect.c1 {
-                        let a = xlcalc::CellAddr::new(s, row, col);
-                        out.push(format!("{}={}", a.a1(), wb.debug_format(a)));
+                        let a = xlcalc_core::address::CellAddr::new(s, row, col);
+                        out.push(format!("{}={}", a.a1(), wb.model().debug_format(a)));
                     }
                 }
                 eprintln!("step {i} fmt {}", out.join(" | "));
             }
         }
         if std::env::var("CONF_MERGES").is_ok() {
-            eprintln!("step {i} merges {:?}", wb.merges(default_sheet));
+            eprintln!("step {i} merges {:?}", wb.model().merges(default_sheet));
         }
         if std::env::var("CONF_TABLES").is_ok() {
-            for t in wb.tables() {
+            for t in wb.model().tables() {
                 eprintln!(
                     "step {i} table {} {} totals={} calc={:?} key={:?} snap={:?}",
                     t.name,
@@ -930,7 +998,7 @@ fn run_scenario(golden: &J, suite: &str) -> Tally {
                     eprintln!(
                         "  [{}] {a1}: {:?} = {}",
                         i + 1,
-                        wb.formula_text(ad),
+                        wb.book().formula_text(ad),
                         show_value(&cell_result(&wb, ad))
                     );
                 }
@@ -948,7 +1016,7 @@ fn run_scenario(golden: &J, suite: &str) -> Tally {
                 .or(step["range"].as_str())
                 .and_then(|c| c.split_once('!'))
             {
-                if wb.sheet_by_name(sn.trim_matches('\'')).is_none() {
+                if wb.model().sheet_by_name(sn.trim_matches('\'')).is_none() {
                     tally.add(Outcome::Exact, String::new);
                     continue;
                 }
@@ -957,7 +1025,7 @@ fn run_scenario(golden: &J, suite: &str) -> Tally {
         match op {
             "set" | "typel" | "setl" | "array" | "setv" | "clear" | "clear_formats"
             | "clear_all" | "format" | "precision" | "read" | "read_text" => {
-                let session = om.get_or_insert_with(|| omsteps::OmSession::new(&mut wb));
+                let session = om.session(&mut wb);
                 let cx = cellsteps::Ctx {
                     op,
                     step,
@@ -1150,7 +1218,8 @@ fn run_scenario(golden: &J, suite: &str) -> Tally {
                     )
                 } else {
                     let letters = |n: u64| {
-                        u32::try_from(n - 1).map_or("ZZZZ".to_string(), xlcalc::col_to_letters)
+                        u32::try_from(n - 1)
+                            .map_or("ZZZZ".to_string(), xlcalc_core::address::col_to_letters)
                     };
                     let text = format!("{}1:{}1", letters(at), letters(last));
                     format!(
@@ -1201,7 +1270,7 @@ fn run_scenario(golden: &J, suite: &str) -> Tally {
             }
 
             "vba_module" | "vba_doc_module" | "run" => {
-                let session = om.get_or_insert_with(|| omsteps::OmSession::new(&mut wb));
+                let session = om.session(&mut wb);
                 let check = !matches!(
                     sc["steps"].get(i + 1).and_then(|s| s["op"].as_str()),
                     Some("vba_module" | "vba_doc_module")
@@ -1226,7 +1295,7 @@ fn run_scenario(golden: &J, suite: &str) -> Tally {
                 }
             }
             other @ ("com_advise" | "com_events") => {
-                let session = om.get_or_insert_with(|| omsteps::OmSession::new(&mut wb));
+                let session = om.session(&mut wb);
                 comsteps::run(session, &mut wb, other, step, rec, i + 1, &mut tally);
             }
             other if viewsteps::run(&mut om, &mut wb, other, step, rec, i + 1, &mut tally) => {}
@@ -1260,12 +1329,17 @@ fn run_scenario(golden: &J, suite: &str) -> Tally {
                 ) => {}
             other
                 if om
-                    .get_or_insert_with(|| omsteps::OmSession::new(&mut wb))
+                    .session(&mut wb)
                     .run(&mut wb, other, step, rec, i + 1, &mut tally) => {}
             other
-                if om
-                    .get_or_insert_with(|| omsteps::OmSession::new(&mut wb))
-                    .run_file_step(&mut wb, other, step, rec, i + 1, &mut tally) => {}
+                if om.session(&mut wb).run_file_step(
+                    &mut wb,
+                    other,
+                    step,
+                    rec,
+                    i + 1,
+                    &mut tally,
+                ) => {}
             other => {
                 tally.add(Outcome::Wrong, || {
                     format!("step {}: unsupported op '{other}'", i + 1)
@@ -1277,18 +1351,14 @@ fn run_scenario(golden: &J, suite: &str) -> Tally {
             break;
         }
 
-        assert!(
-            xlcalc::testing::ops_idle(&wb),
-            "step {}: operation state left set",
-            i + 1
-        );
+        assert!(wb.is_idle(), "step {}: operation state left set", i + 1);
         if let Ok(w) = std::env::var("CONF_WATCH") {
             if let Some(a) = parse_cell_ref(&wb, &w, default_sheet) {
                 eprintln!(
                     "watch step {} {w} = {} {:?}",
                     i + 1,
                     show_value(&cell_result(&wb, a)),
-                    wb.formula_text(a)
+                    wb.book().formula_text(a)
                 );
             }
         }
@@ -1302,6 +1372,7 @@ fn run_scenario(golden: &J, suite: &str) -> Tally {
 }
 
 fn run_suite(
+    harness: &Harness,
     n: &str,
     grep: Option<&str>,
     check_text: bool,
@@ -1319,8 +1390,8 @@ fn run_suite(
     } else {
         bytes.len() as u64
     };
-    let _held = GoldenBudget::acquire(weight);
-    let mut t = run_suite_bytes(n, &path, &bytes, grep, check_text, &sel, false);
+    let _held = GoldenBudget::acquire(harness, weight);
+    let mut t = run_suite_bytes(harness, n, (&path, &bytes), grep, check_text, &sel, None);
     if let Some(t) = t.as_mut() {
         t.secs = t0.elapsed().as_secs_f64();
     }
@@ -1329,41 +1400,45 @@ fn run_suite(
 
 const GOLDEN_BUDGET: u64 = 400_000_000;
 
-static GOLDEN_IN_FLIGHT: (Mutex<u64>, std::sync::Condvar) =
-    (Mutex::new(0), std::sync::Condvar::new());
+#[derive(Default)]
+pub struct Harness {
+    next_out_dir: AtomicU32,
 
-struct GoldenBudget(u64);
+    golden_in_flight: (Mutex<u64>, std::sync::Condvar),
+}
 
-impl GoldenBudget {
-    fn acquire(weight: u64) -> GoldenBudget {
-        let (m, cv) = &GOLDEN_IN_FLIGHT;
+struct GoldenBudget<'a>(&'a Harness, u64);
+
+impl<'a> GoldenBudget<'a> {
+    fn acquire(harness: &'a Harness, weight: u64) -> GoldenBudget<'a> {
+        let (m, cv) = &harness.golden_in_flight;
         let mut used = m.lock().unwrap();
         while *used > 0 && *used + weight > GOLDEN_BUDGET {
             used = cv.wait(used).unwrap();
         }
         *used += weight;
-        GoldenBudget(weight)
+        GoldenBudget(harness, weight)
     }
 }
 
-impl Drop for GoldenBudget {
+impl Drop for GoldenBudget<'_> {
     fn drop(&mut self) {
-        let (m, cv) = &GOLDEN_IN_FLIGHT;
+        let (m, cv) = &self.0.golden_in_flight;
 
         let mut used = m.lock().unwrap_or_else(|e| e.into_inner());
-        *used -= self.0;
+        *used -= self.1;
         cv.notify_all();
     }
 }
 
 fn run_suite_bytes(
+    harness: &Harness,
     n: &str,
-    path: &Path,
-    bytes: &[u8],
+    (path, bytes): (&Path, &[u8]),
     grep: Option<&str>,
     check_text: bool,
     sel: &SuiteSel,
-    record: bool,
+    rec: Option<&minimize::Recorder>,
 ) -> Option<Tally> {
     if matches!(sel, SuiteSel::Skip) {
         let mut t = Tally::new();
@@ -1374,18 +1449,18 @@ fn run_suite_bytes(
     let golden: J = load_golden_text(path, std::str::from_utf8(bytes).ok()?);
     let load_secs = tl.elapsed().as_secs_f64();
     let kind = golden["kind"].as_str().unwrap_or("formulas").to_string();
-    if record && kind != "formulas" {
-        minimize::suite_begin();
+    if rec.is_some() && kind != "formulas" {
+        minimize::suite_begin(rec);
     }
     let t = if kind == "scenario" {
-        run_scenario(&golden, n)
+        run_scenario(harness, &golden, n)
     } else if kind == "workbook" {
         wbsuite::run_workbook(&golden, &workbook_path(n), check_text)
     } else {
-        run_formulas(&golden, grep, check_text, sel)
+        run_formulas(&golden, grep, check_text, sel, rec)
     };
-    if record && kind != "formulas" {
-        minimize::suite_end(&kind, t.close + t.near + t.wrong > 0);
+    if rec.is_some() && kind != "formulas" {
+        minimize::suite_end(rec, &kind, t.close + t.near + t.wrong > 0);
     }
     let mut t = t;
     t.load_secs = load_secs;
@@ -1394,6 +1469,7 @@ fn run_suite_bytes(
 }
 
 fn run_suites(
+    harness: &Harness,
     names: &[String],
     jobs: usize,
     grep: Option<&str>,
@@ -1402,16 +1478,24 @@ fn run_suites(
 ) -> Vec<Option<Tally>> {
     let next = AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<Tally>>> = names.iter().map(|_| Mutex::new(None)).collect();
+
+    let mut order: Vec<usize> = (0..names.len()).collect();
+    let size_of = |n: &String| {
+        fs::metadata(conf_dir().join("golden").join(format!("{n}.json"))).map_or(0, |m| m.len())
+    };
+    let sizes: Vec<u64> = names.iter().map(size_of).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(sizes[i]));
     std::thread::scope(|sc| {
         let workers: Vec<_> = (0..jobs.clamp(1, names.len().max(1)))
             .map(|_| {
                 std::thread::Builder::new()
                     .stack_size(256 * 1024 * 1024)
-                    .spawn_scoped(sc, || loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(n) = names.get(i) else { break };
-                        let t = run_suite(n, grep, check_text, man);
-                        *slots[i].lock().unwrap() = t;
+                    .spawn_scoped(sc, || {
+                        while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let n = &names[i];
+                            let t = run_suite(harness, n, grep, check_text, man);
+                            *slots[i].lock().unwrap() = t;
+                        }
                     })
                     .unwrap()
             })
@@ -1550,7 +1634,15 @@ fn run(args: &[String]) -> ExitCode {
         "{:<20} {:>7} {:>7} {:>7} {:>7} {:>8}",
         "suite", "exact", "close", "near", "wrong", "score"
     );
-    let results = run_suites(&names, jobs, grep.as_deref(), check_text, man.as_ref());
+    let harness = Harness::default();
+    let results = run_suites(
+        &harness,
+        &names,
+        jobs,
+        grep.as_deref(),
+        check_text,
+        man.as_ref(),
+    );
     for (n, tally) in names.iter().zip(results) {
         let Some(tally) = tally else {
             println!("{n:<20} (no golden — run `conform record {n}`)");
@@ -2291,7 +2383,8 @@ fn main() -> ExitCode {
 
 fn eval_file(path: &str) -> ExitCode {
     let mut wb = Workbook::empty();
-    xlcalc::testing::set_fixed_now(&mut wb, None);
+    env_options(&mut wb);
+    wb.set_fixed_now(None);
     load_fixture(&mut wb);
     let t_id = wb.add_sheet("T").unwrap();
     wb.add_sheet("S").unwrap();
@@ -2336,20 +2429,21 @@ mod vba_code_tests {
 
 #[cfg(test)]
 mod golden_budget_tests {
-    use super::{GoldenBudget, GOLDEN_BUDGET};
+    use super::{GoldenBudget, Harness, GOLDEN_BUDGET};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     #[test]
     fn two_huge_goldens_never_load_together() {
         let big = GOLDEN_BUDGET / 2 + 1;
-        let first = GoldenBudget::acquire(big);
+        let harness = Harness::default();
+        let first = GoldenBudget::acquire(&harness, big);
 
-        drop(GoldenBudget::acquire(1_000));
+        drop(GoldenBudget::acquire(&harness, 1_000));
         let second_in = AtomicBool::new(false);
         std::thread::scope(|s| {
             s.spawn(|| {
-                let _g = GoldenBudget::acquire(big);
+                let _g = GoldenBudget::acquire(&harness, big);
                 second_in.store(true, Ordering::SeqCst);
             });
             std::thread::sleep(Duration::from_millis(200));
@@ -2358,7 +2452,7 @@ mod golden_budget_tests {
         });
         assert!(second_in.load(Ordering::SeqCst));
 
-        drop(GoldenBudget::acquire(GOLDEN_BUDGET * 2));
+        drop(GoldenBudget::acquire(&harness, GOLDEN_BUDGET * 2));
     }
 
     #[test]

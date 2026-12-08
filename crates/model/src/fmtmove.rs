@@ -1,0 +1,274 @@
+use crate::cellfmt::Sty;
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+
+pub type Line = (u64, Sty);
+
+pub const CELL_LIMIT: u64 = 1 << 20;
+impl crate::workbook::Model {
+    pub fn fmt_at(&self, a: CellAddr) -> Option<Sty> {
+        self.cellfmt.get(a).cloned()
+    }
+}
+impl crate::workbook::Model {
+    pub fn put_style(&mut self, a: CellAddr, f: Option<Sty>) {
+        let s = match f {
+            Some(f) => (*f).clone(),
+            None => (**self.cellfmt.base()).clone(),
+        };
+        self.store_style(a, s);
+    }
+}
+impl crate::workbook::Model {
+    pub fn fmt_copy_pairs(&mut self, pairs: &[(CellAddr, CellAddr)]) {
+        if !self.cellfmt.any() {
+            return;
+        }
+        let snap: Vec<Option<Sty>> = pairs.iter().map(|(f, _)| self.fmt_at(*f)).collect();
+        for ((_, to), f) in pairs.iter().zip(snap) {
+            self.put_style(*to, f);
+        }
+    }
+}
+impl crate::workbook::Model {
+    pub fn fmt_move_pairs(&mut self, pairs: &[(CellAddr, CellAddr)]) {
+        if !self.cellfmt.any() {
+            return;
+        }
+        let snap: Vec<Option<Sty>> = pairs.iter().map(|(f, _)| self.fmt_at(*f)).collect();
+        self.fmt_put_pairs(pairs, snap);
+    }
+
+    pub fn fmt_sort_pairs(&mut self, pairs: &[(CellAddr, CellAddr)]) {
+        if !self.cellfmt.any() {
+            return;
+        }
+        let snap: Vec<Option<Sty>> = pairs
+            .iter()
+            .map(|(f, t)| {
+                let src = self.cellfmt.style(*f);
+                let kept = &self.cellfmt.style(*t).borders;
+                if src.borders == *kept {
+                    return self.fmt_at(*f);
+                }
+                let mut s = (**src).clone();
+                s.borders = kept.clone();
+                Some(self.cellfmt.intern(s))
+            })
+            .collect();
+        self.fmt_put_pairs(pairs, snap);
+    }
+}
+impl crate::workbook::Model {
+    pub fn fmt_put_pairs(&mut self, pairs: &[(CellAddr, CellAddr)], snap: Vec<Option<Sty>>) {
+        for ((_, to), f) in pairs.iter().zip(snap) {
+            let key = (to.sheet, to.row, to.col);
+            let line = self.cellfmt.line(*to).cloned();
+            match f {
+                Some(f) if line.as_deref() != Some(&*f) && *f != **self.cellfmt.base() => {
+                    self.cellfmt.map.insert(key, f);
+                }
+                f => self.put_style(*to, f),
+            }
+        }
+    }
+
+    pub fn fmt_move_block(&mut self, ss: SheetId, src: Rect, ds: SheetId, dst: (u32, u32)) {
+        if !self.cellfmt.any() {
+            return;
+        }
+        if src.is_full_columns() || src.is_full_rows() {
+            let cols = src.is_full_columns();
+            let (a0, a1, d0) = if cols {
+                (src.c0, src.c1, dst.1)
+            } else {
+                (src.r0, src.r1, dst.0)
+            };
+            self.fmt_lines(ss, ds, cols, a0..=a1, d0, true);
+            return;
+        }
+        if src.rows() as u64 * src.cols() as u64 > CELL_LIMIT {
+            return;
+        }
+        let mut pairs = Vec::new();
+        for r in src.r0..=src.r1 {
+            for c in src.c0..=src.c1 {
+                pairs.push((
+                    CellAddr::new(ss, r, c),
+                    CellAddr::new(ds, dst.0 + r - src.r0, dst.1 + c - src.c0),
+                ));
+            }
+        }
+        let snap: Vec<Option<Sty>> = pairs.iter().map(|(f, _)| self.fmt_at(*f)).collect();
+        for (f, _) in &pairs {
+            self.cellfmt.map.remove(&(f.sheet, f.row, f.col));
+        }
+        for ((_, to), f) in pairs.iter().zip(snap) {
+            self.put_style(*to, f);
+        }
+    }
+}
+impl crate::workbook::Model {
+    pub fn fmt_copy_block(&mut self, ss: SheetId, src: Rect, dst: CellAddr) {
+        if !self.cellfmt.any() {
+            return;
+        }
+        if src.is_full_columns() || src.is_full_rows() {
+            let cols = src.is_full_columns();
+            let (a0, a1, d0) = if cols {
+                (src.c0, src.c1, dst.col)
+            } else {
+                (src.r0, src.r1, dst.row)
+            };
+            self.fmt_lines(ss, dst.sheet, cols, a0..=a1, d0, false);
+            return;
+        }
+        if src.rows() as u64 * src.cols() as u64 > CELL_LIMIT {
+            return;
+        }
+        let mut pairs = Vec::new();
+        for r in src.r0..=src.r1 {
+            for c in src.c0..=src.c1 {
+                pairs.push((
+                    CellAddr::new(ss, r, c),
+                    CellAddr::new(dst.sheet, dst.row + r - src.r0, dst.col + c - src.c0),
+                ));
+            }
+        }
+        self.fmt_copy_pairs(&pairs);
+    }
+}
+impl crate::workbook::Model {
+    pub fn fmt_lines(
+        &mut self,
+        ss: SheetId,
+        ds: SheetId,
+        cols: bool,
+        span: std::ops::RangeInclusive<u32>,
+        d0: u32,
+        mv: bool,
+    ) {
+        let (a0, a1) = (*span.start(), *span.end());
+        let n = a1 - a0 + 1;
+        let f = &mut self.cellfmt;
+        let line_map = |f: &mut crate::cellfmt::CellFormats| {
+            if cols {
+                std::mem::take(&mut f.cols)
+            } else {
+                std::mem::take(&mut f.rows)
+            }
+        };
+        let mut lines = line_map(f);
+        let snap_lines: Vec<Option<Line>> =
+            (0..n).map(|i| lines.get(&(ss, a0 + i)).cloned()).collect();
+        let key = |k: &(SheetId, u32, u32)| if cols { k.2 } else { k.1 };
+        let snap_cells: Vec<((SheetId, u32, u32), Sty)> = f
+            .map
+            .iter()
+            .filter(|(k, _)| k.0 == ss && (a0..=a1).contains(&key(k)))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        if mv {
+            for i in 0..n {
+                lines.remove(&(ss, a0 + i));
+            }
+            f.map
+                .retain(|k, _| !(k.0 == ss && (a0..=a1).contains(&key(k))));
+        }
+        for i in 0..n {
+            lines.remove(&(ds, d0 + i));
+        }
+        f.map
+            .retain(|k, _| !(k.0 == ds && (d0..d0 + n).contains(&key(k))));
+        for (i, l) in snap_lines.into_iter().enumerate() {
+            if let Some(l) = l {
+                lines.insert((ds, d0 + i as u32), l);
+            }
+        }
+        for (k, v) in snap_cells {
+            let off = key(&k) - a0;
+            let nk = if cols {
+                (ds, k.1, d0 + off)
+            } else {
+                (ds, d0 + off, k.2)
+            };
+            f.map.insert(nk, v);
+        }
+        if cols {
+            f.cols = lines;
+        } else {
+            f.rows = lines;
+        }
+    }
+
+    pub fn fmt_copy_sheet(&mut self, src: SheetId, new: SheetId) {
+        let f = &mut self.cellfmt;
+        let cells: Vec<_> = f
+            .map
+            .iter()
+            .filter(|(k, _)| k.0 == src)
+            .map(|(k, v)| ((new, k.1, k.2), v.clone()))
+            .collect();
+        f.map.extend(cells);
+        let rows: Vec<_> = f
+            .rows
+            .iter()
+            .filter(|(k, _)| k.0 == src)
+            .map(|(k, v)| ((new, k.1), v.clone()))
+            .collect();
+        f.rows.extend(rows);
+        let cols: Vec<_> = f
+            .cols
+            .iter()
+            .filter(|(k, _)| k.0 == src)
+            .map(|(k, v)| ((new, k.1), v.clone()))
+            .collect();
+        f.cols.extend(cols);
+        if let Some(l) = f.sheets.get(&src).cloned() {
+            f.sheets.insert(new, l);
+        }
+    }
+}
+impl crate::workbook::Model {
+    pub fn fmt_shift_rows_del_multi(
+        &mut self,
+        sheet: SheetId,
+        dels: &xlcalc_formula::edit_geom::DelRows,
+    ) {
+        let old = self
+            .cellfmt
+            .row_marks
+            .get(&sheet)
+            .cloned()
+            .unwrap_or_default();
+        let mut new = std::collections::BTreeMap::new();
+        for (r, hard) in old {
+            let e: &mut bool = new.entry(r - dels.below(r)).or_insert(hard);
+            *e |= hard;
+        }
+        if new.is_empty() {
+            self.cellfmt.row_marks.remove(&sheet);
+        } else {
+            self.cellfmt.row_marks.insert(sheet, new);
+        }
+        if !self.cellfmt.any() {
+            return;
+        }
+        let f = &mut self.cellfmt;
+        let old = std::mem::take(&mut f.map);
+        for (k, v) in old {
+            if k.0 != sheet {
+                f.map.insert(k, v);
+            } else if let Some(i) = dels.map_row(k.1) {
+                f.map.insert((k.0, i, k.2), v);
+            }
+        }
+        let old = std::mem::take(&mut f.rows);
+        for (k, v) in old {
+            if k.0 != sheet {
+                f.rows.insert(k, v);
+            } else if let Some(i) = dels.map_row(k.1) {
+                f.rows.insert((k.0, i), v);
+            }
+        }
+    }
+}

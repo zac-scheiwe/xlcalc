@@ -1,0 +1,115 @@
+=== 1 const A1 3
+=== 2 set B1 =A1/3+1
+  @ start 0,0 B1:f
+  @ end rerun=1 next=0,0 valid=0 st=7 B1:0
+  | B1
+=== 3 set C1 =B1*2
+  @ start 0,0 C1:f B1:0
+  @ end rerun=2 next=0,0 valid=0 st=7 C1:0 B1:0
+  | C1
+=== 4 set B2 =A1/3+2
+  @ start 0,0 B2:f C1:0 B1:0
+  @ end rerun=3 next=0,0 valid=0 st=7 B2:0 C1:0 B1:0
+  | B2
+=== 5 set C2 =B2*2
+  @ start 0,0 C2:f B2:0 C1:0 B1:0
+  @ end rerun=4 next=0,0 valid=0 st=7 C2:0 B2:0 C1:0 B1:0
+  | C2
+=== 6 set B3 =A1/3+3
+  @ start 0,0 B3:f C2:0 B2:0 C1:0 B1:0
+  @ end rerun=5 next=0,0 valid=0 st=7 B3:0 C2:0 B2:0 C1:0 B1:0
+  | B3
+=== 7 set C3 =B3*2
+  @ start 0,0 C3:f B3:0 C2:0 B2:0 C1:0 B1:0
+  @ end rerun=6 next=0,0 valid=0 st=7 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  | C3
+=== 8 set B4 =A1/3+4
+  @ start 0,0 B4:f C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  @ end rerun=7 next=0,0 valid=0 st=7 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  | B4
+=== 9 set C4 =B4*2
+  @ start 0,0 C4:f B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  @ end rerun=8 next=0,0 valid=0 st=7 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  | C4
+=== 10 set B5 =A1/3+5
+  @ start 0,0 B5:f C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  @ end rerun=9 next=0,0 valid=0 st=7 B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  | B5
+=== 11 set C5 =B5*2
+  @ start 0,0 C5:f B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  @ end rerun=10 next=0,0 valid=0 st=7 C5:0 B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  | C5
+=== 12 set B6 =A1/3+6
+  @ start 0,0 B6:f C5:0 B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  @ end rerun=11 next=0,0 valid=0 st=7 B6:0 C5:0 B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  | B6
+=== 13 set C6 =B6*2
+  @ start 0,0 C6:f B6:0 C5:0 B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  @ end rerun=12 next=0,0 valid=0 st=7 C6:0 B6:0 C5:0 B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  | C6
+=== 14 set K2 =SUM(C1:C6,B1:B6)
+  @ start 0,0 K2:f C6:0 B6:0 C5:0 B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  @ end rerun=13 next=0,0 valid=0 st=7 K2:0 C6:0 B6:0 C5:0 B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  | K2
+=== 15 const A1 5
+  @ start 0,0 K2:f C6:f B6:f C5:f B5:f C4:f B4:f C3:f B3:f C2:f B2:f C1:f B1:f
+  @ end rerun=35 next=0,0 valid=0 st=7 B1:0 C1:0 B2:0 C2:0 B3:0 C3:0 B4:0 C4:0 B6:0 B5:0 C6:0 C5:0 K2:0
+  | K2? +S:K2 +S:C1 C1? +S:B1 B1 ^B1 -S:- C1 ^C1 -S:- K2? +S:C2 C2? +S:B2 B2 ^B2 -S:- C2 ^C2 -S:- K2? +S:C3 C3? +S:B3 B3 ^B3 -S:- C3 ^C3 -S:- K2? +S:C4 C4? +S:B4 B4 ^B4 -S:- C4 ^C4 -S:- K2? +S:C5 +S:C6 +S:B5 +S:B6 move:0xffffffff B6 ^B6 -S:- B5 ^B5 -S:- C6 ^C6 -S:- C5 ^C5 -S:- K2 ^K2 -S:-
+=== 16 new
+=== 17 const A1 3
+=== 18 set B1 =A1/3+1
+  @ start 0,0 B1:f
+  @ end rerun=36 next=0,0 valid=0 st=7 B1:0
+  | B1
+=== 19 set C1 =B1*2
+  @ start 0,0 C1:f B1:0
+  @ end rerun=37 next=0,0 valid=0 st=7 C1:0 B1:0
+  | C1
+=== 20 set B2 =A1/3+2
+  @ start 0,0 B2:f C1:0 B1:0
+  @ end rerun=38 next=0,0 valid=0 st=7 B2:0 C1:0 B1:0
+  | B2
+=== 21 set C2 =B2*2
+  @ start 0,0 C2:f B2:0 C1:0 B1:0
+  @ end rerun=39 next=0,0 valid=0 st=7 C2:0 B2:0 C1:0 B1:0
+  | C2
+=== 22 set B3 =A1/3+3
+  @ start 0,0 B3:f C2:0 B2:0 C1:0 B1:0
+  @ end rerun=40 next=0,0 valid=0 st=7 B3:0 C2:0 B2:0 C1:0 B1:0
+  | B3
+=== 23 set C3 =B3*2
+  @ start 0,0 C3:f B3:0 C2:0 B2:0 C1:0 B1:0
+  @ end rerun=41 next=0,0 valid=0 st=7 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  | C3
+=== 24 set B4 =A1/3+4
+  @ start 0,0 B4:f C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  @ end rerun=42 next=0,0 valid=0 st=7 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  | B4
+=== 25 set C4 =B4*2
+  @ start 0,0 C4:f B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  @ end rerun=43 next=0,0 valid=0 st=7 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  | C4
+=== 26 set B5 =A1/3+5
+  @ start 0,0 B5:f C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  @ end rerun=44 next=0,0 valid=0 st=7 B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  | B5
+=== 27 set C5 =B5*2
+  @ start 0,0 C5:f B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  @ end rerun=45 next=0,0 valid=0 st=7 C5:0 B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  | C5
+=== 28 set B6 =A1/3+6
+  @ start 0,0 B6:f C5:0 B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  @ end rerun=46 next=0,0 valid=0 st=7 B6:0 C5:0 B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  | B6
+=== 29 set C6 =B6*2
+  @ start 0,0 C6:f B6:0 C5:0 B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  @ end rerun=47 next=0,0 valid=0 st=7 C6:0 B6:0 C5:0 B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  | C6
+=== 30 set K2 =C1+C2+C3+C4+C5+C6+B1
+  @ start 0,0 K2:f C6:0 B6:0 C5:0 B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  @ end rerun=48 next=0,0 valid=0 st=7 K2:0 C6:0 B6:0 C5:0 B5:0 C4:0 B4:0 C3:0 B3:0 C2:0 B2:0 C1:0 B1:0
+  | K2
+=== 31 const A1 5
+  @ start 0,0 K2:f C6:f B6:f C5:f B5:f C4:f B4:f C3:f B3:f C2:f B2:f C1:f B1:f
+  @ end rerun=72 next=0,0 valid=0 st=7 B1:0 C1:0 B2:0 C2:0 B3:0 C3:0 B4:0 C4:0 B6:0 C6:0 B5:0 C5:0 K2:0
+  | K2? +S:K2 +S:C1 C1? +S:B1 B1 ^B1 -S:- C1 ^C1 -S:- K2? +S:C2 C2? +S:B2 B2 ^B2 -S:- C2 ^C2 -S:- K2? +S:C3 C3? +S:B3 B3 ^B3 -S:- C3 ^C3 -S:- K2? +S:C4 C4? +S:B4 B4 ^B4 -S:- C4 ^C4 -S:- K2? +S:C5 +S:C6 C6? +S:B6 B6 ^B6 -S:- C6 ^C6 -S:- C5? +S:B5 B5 ^B5 -S:- C5 ^C5 -S:- K2 ^K2 -S:-

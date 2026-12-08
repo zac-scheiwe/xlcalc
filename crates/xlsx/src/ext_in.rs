@@ -1,5 +1,6 @@
 use crate::xml::Node;
-use xlcalc::{ExtName, ExtSheetData, Value, XlError};
+use xlcalc_core::{Value, XlError};
+use xlcalc_model::workbook::ext::{ExtName, ExtSheetData};
 
 #[derive(Clone, Debug, Default)]
 pub struct FileLink {
@@ -15,10 +16,26 @@ pub struct FileLink {
 
     pub names: Vec<ExtName>,
 
+    pub table: Vec<(String, Option<String>)>,
+
     pub part: String,
 }
 
 impl FileLink {
+    pub fn refused_name(&self) -> Option<&str> {
+        let mut sheetless = std::collections::HashSet::new();
+        for (name, sheet) in &self.table {
+            let key = name.to_uppercase();
+            if sheetless.contains(&key) {
+                return Some(name);
+            }
+            if sheet.is_none() {
+                sheetless.insert(key);
+            }
+        }
+        None
+    }
+
     pub fn key(&self) -> String {
         self.target.clone()
     }
@@ -101,22 +118,25 @@ pub fn read_link(part: &str, root: &Node, rels: &[(String, String, String)]) -> 
             }
         }
     }
-    link.names = book
+    for n in book
         .child("definedNames")
-        .map(|d| {
-            d.children("definedName")
-                .filter_map(|n| {
-                    let mut name = ExtName::parse(n.attr("name")?, n.attr("refersTo")?)?;
+        .into_iter()
+        .flat_map(|d| d.children("definedName"))
+    {
+        let Some(name) = n.attr("name") else {
+            continue;
+        };
 
-                    name.scope = n
-                        .attr("sheetId")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .and_then(|i| names.get(i).cloned());
-                    Some(name)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+        let scope = n
+            .attr("sheetId")
+            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|i| names.get(i).cloned());
+        link.table.push((name.to_string(), scope.clone()));
+        if let Some(mut def) = n.attr("refersTo").and_then(|r| ExtName::parse(name, r)) {
+            def.scope = scope;
+            link.names.push(def);
+        }
+    }
     link.sheets = sheets;
     Some(link)
 }
@@ -124,7 +144,7 @@ pub fn read_link(part: &str, root: &Node, rels: &[(String, String, String)]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xlcalc::ExtLink;
+    use xlcalc_model::workbook::ext::{ExtEntry, ExtLink};
 
     #[test]
     fn scoped_name_round_trips_through_sheet_id() {
@@ -142,7 +162,13 @@ mod tests {
                 cells: Vec::new(),
             })
             .collect();
-        let part = crate::ext_out::link_part(&link, &sheets, &[local.clone(), global.clone()], "");
+        let entry = |d: &ExtName| ExtEntry {
+            name: d.name.clone(),
+            sheet_id: d.scope.clone(),
+            def: Some(d.clone()),
+        };
+        let entries = [entry(&local), entry(&global)];
+        let part = crate::ext_out::link_part(&link, &sheets, &entries, "");
         let xml = String::from_utf8(part.xml).unwrap();
         assert!(
             xml.contains("<definedName name=\"loc\" sheetId=\"1\""),
@@ -157,5 +183,28 @@ mod tests {
         assert_eq!(back.names[0], local);
         assert_eq!(back.names[1].scope, None);
         assert_eq!(back.names[1], global);
+        assert_eq!(back.refused_name(), None);
+    }
+
+    #[test]
+    fn refused_name_is_found() {
+        let refused = |entries: &str| {
+            let xml = format!(
+                "<externalLink><externalBook id=\"rId1\"><sheetNames><sheetName val=\"Aa\"/>\
+                 </sheetNames><definedNames>{entries}</definedNames></externalBook></externalLink>"
+            );
+            let root = crate::xml::parse(xml.as_bytes()).unwrap();
+            let rels = vec![("rId1".to_string(), String::new(), "src.xlsx".to_string())];
+            let link = read_link("externalLink1.xml", &root, &rels).unwrap();
+            link.refused_name().map(String::from)
+        };
+        let global = "<definedName name=\"q\"/>";
+        let local = |i: u32| format!("<definedName name=\"q\" sheetId=\"{i}\"/>");
+        let q = Some("q".to_string());
+        assert_eq!(refused(&format!("{global}{global}")), q);
+        assert_eq!(refused(&format!("{global}{}", local(0))), q);
+        assert_eq!(refused(&format!("{}{global}", local(0))), None);
+        assert_eq!(refused(&format!("{}{}", local(0), local(0))), None);
+        assert_eq!(refused(global), None);
     }
 }

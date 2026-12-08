@@ -1,5 +1,6 @@
 use crate::xml::Node;
-use xlcalc::{CellAddr, SheetId, Workbook};
+use xlcalc_core::address::{CellAddr, SheetId};
+use xlcalc_model::{workbook::Model, ModelBuilder};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NoteDef {
@@ -99,8 +100,9 @@ fn shape_ids(vml: &str) -> Vec<((u32, u32), u32)> {
     out
 }
 
-pub(crate) fn from_model(wb: &Workbook, sheet: SheetId) -> Vec<NoteDef> {
-    wb.notes(sheet)
+pub(crate) fn from_model(md: &Model, sheet: SheetId) -> Vec<NoteDef> {
+    md.doc()
+        .notes(sheet)
         .map(|((row, col), n)| NoteDef {
             row,
             col,
@@ -112,9 +114,9 @@ pub(crate) fn from_model(wb: &Workbook, sheet: SheetId) -> Vec<NoteDef> {
         .collect()
 }
 
-pub(crate) fn apply(wb: &mut Workbook, sheet: SheetId, defs: &[NoteDef]) {
+pub(crate) fn apply(b: &mut ModelBuilder, sheet: SheetId, defs: &[NoteDef]) {
     for d in defs {
-        wb.note_load(
+        b.note(
             CellAddr::new(sheet, d.row, d.col),
             &d.text,
             &d.author,
@@ -131,7 +133,7 @@ fn esc(s: &str) -> String {
 }
 
 fn cell_ref(row: u32, col: u32) -> String {
-    crate::write::rect_text(&xlcalc::Rect::cell(row, col))
+    crate::write::rect_text(&xlcalc_core::address::Rect::cell(row, col))
 }
 
 pub(crate) fn comments_xml(notes: &[NoteDef]) -> String {
@@ -196,7 +198,7 @@ pub(crate) fn idmap(listed: &str, ids: impl IntoIterator<Item = u32>) -> String 
         .split(',')
         .filter_map(|x| x.trim().parse().ok())
         .collect();
-    v.extend(xlcalc::spid::clusters(ids));
+    v.extend(xlcalc_model::spid::clusters(ids));
     v.sort_unstable();
     v.dedup();
     let v: Vec<String> = v.iter().map(u32::to_string).collect();

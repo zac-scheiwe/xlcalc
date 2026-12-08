@@ -83,6 +83,7 @@ struct ErrState {
 
 #[derive(Debug, Default)]
 pub(crate) struct State {
+    session: std::sync::Arc<crate::rt::Session>,
     globals: Vec<Cell>,
     consts: Vec<Option<Variant>>,
     err: ErrState,
@@ -500,7 +501,7 @@ impl<'a> Exec<'a> {
             source: self
                 .raise_source
                 .take()
-                .or_else(|| crate::take_error_source(e))
+                .or_else(|| self.host.take_error_source(e))
                 .unwrap_or_else(|| "VBAProject".to_string()),
             help_file: help.0,
             help_context: help.1,
@@ -1430,6 +1431,7 @@ impl<'a> Exec<'a> {
             compare_text: self.text(),
             locale: self.cv.locale,
             clock: self.settings.clock,
+            session: self.st.session.clone(),
         };
         let r = (b.call)(&ctx, &vals)?;
 
@@ -2272,7 +2274,7 @@ impl<'a> Exec<'a> {
 
 fn for_done(cv: &Conv, cur: &Variant, to: &Variant, step: &Variant) -> Result<bool, VbaError> {
     let num = |v: &Variant| cv.to_f80(&Val::V(v.clone()));
-    let zero = xlcalc::f80::F80::from_i64(0);
+    let zero = xlcalc_core::f80::F80::from_i64(0);
     let up = num(step)?.compare(zero) != Some(Ordering::Less);
     let o = num(cur)?
         .compare(num(to)?)

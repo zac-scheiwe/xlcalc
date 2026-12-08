@@ -1,0 +1,65 @@
+{
+ "sheets": [
+  "Sheet1",
+  "Sheet2",
+  "Sheet3"
+ ],
+ "steps": [
+  {
+   "op": "set",
+   "cell": "Sheet1!A1",
+   "input": "=SUM($2:$3)"
+  },
+  {
+   "op": "set",
+   "cell": "Sheet1!B1",
+   "input": "=SUM($B:$C)"
+  },
+  {
+   "op": "set",
+   "cell": "Sheet1!C1",
+   "input": "=SUM($1:2)"
+  },
+  {
+   "op": "set",
+   "cell": "Sheet1!A2",
+   "input": "=SUM(Sheet2!$1:$2)"
+  },
+  {
+   "op": "set",
+   "cell": "Sheet1!B2",
+   "input": "=SUM($D:$E)"
+  },
+  {
+   "op": "set",
+   "cell": "Sheet1!C2",
+   "input": "=SUM($B:D)"
+  },
+  {
+   "op": "set",
+   "cell": "Sheet1!A3",
+   "input": "=SUM($C$3:$E$5)"
+  },
+  {
+   "op": "set",
+   "cell": "Sheet1!B3",
+   "input": "=SUM($D$4:$E$5)"
+  },
+  {
+   "op": "set",
+   "cell": "Sheet1!C3",
+   "input": "=SUM($A$4:C5)"
+  },
+  {
+   "op": "paste_special",
+   "from": "Sheet1!A1:C3",
+   "to": "Sheet1!H10",
+   "paste": "all",
+   "transpose": true
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!H10:J12"
+  }
+ ]
+}

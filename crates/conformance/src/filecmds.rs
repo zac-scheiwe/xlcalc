@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use xlcalc::{col_to_letters, CellAddr, Value, Workbook};
+use xlcalc::Workbook;
+use xlcalc_core::address::{col_to_letters, CellAddr};
+use xlcalc_core::Value;
 use xlcalc_xlsx::{canonical_xml, check_package, save, FileKind, Package, SaveOptions};
 
 pub fn pkgdiff(args: &[String]) -> ExitCode {
@@ -87,7 +89,8 @@ struct Input {
 
 fn new_book(name: &str) -> Option<Workbook> {
     let mut wb = Workbook::new();
-    let s = wb.sheet_at(0).id;
+    crate::env_options(&mut wb);
+    let s = wb.model().sheet_at(0).id;
     let mut put = |r: u32, c: u32, t: &str| {
         wb.set_input(CellAddr::new(s, r, c), t)
             .unwrap_or_else(|e| panic!("{t}: {e:?}"));
@@ -398,7 +401,13 @@ pub fn crossread(args: &[String]) -> ExitCode {
 fn save_one(inp: &Input, out_dir: &Path) -> Result<(PathBuf, Vec<String>), String> {
     if let Some(b) = &inp.new {
         let wb = new_book(b).ok_or_else(|| format!("no new book {b:?} (numbers, basic)"))?;
-        let saved = save(&wb, None, &SaveOptions::default()).map_err(|e| format!("save: {e}"))?;
+        let saved = save(
+            wb.model(),
+            &wb.book().save_data(),
+            None,
+            &SaveOptions::default(),
+        )
+        .map_err(|e| format!("save: {e}"))?;
         let problems = check_package(&saved.bytes);
         if !problems.is_empty() {
             return Err(format!("package check (Excel not run): {problems:?}"));
@@ -411,7 +420,7 @@ fn save_one(inp: &Input, out_dir: &Path) -> Result<(PathBuf, Vec<String>), Strin
         ));
     }
     let bytes = fs::read(&inp.src).map_err(|e| format!("{}: {e}", inp.src.display()))?;
-    let imp = xlcalc_xlsx::import_bytes(bytes).map_err(|e| format!("import: {e}"))?;
+    let imp = xlcalc_om::load::import_bytes(bytes).map_err(|e| format!("import: {e}"))?;
     let ext = inp
         .src
         .extension()
@@ -428,7 +437,13 @@ fn save_one(inp: &Input, out_dir: &Path) -> Result<(PathBuf, Vec<String>), Strin
         fresh_styles: inp.fresh,
         ..SaveOptions::default()
     };
-    let saved = save(&imp.workbook, Some(&imp.package), &opts).map_err(|e| format!("save: {e}"))?;
+    let saved = save(
+        imp.workbook.model(),
+        &imp.workbook.book().save_data(),
+        Some(&imp.package),
+        &opts,
+    )
+    .map_err(|e| format!("save: {e}"))?;
     let problems = check_package(&saved.bytes);
     if !problems.is_empty() {
         return Err(format!("package check (Excel not run): {problems:?}"));
@@ -443,14 +458,14 @@ fn save_one(inp: &Input, out_dir: &Path) -> Result<(PathBuf, Vec<String>), Strin
 
 fn engine_record(wb: &Workbook) -> J {
     let mut items = Vec::new();
-    for sh in wb.sheets() {
+    for sh in wb.model().sheets() {
         let mut cells = Vec::new();
-        if let Some(u) = wb.used_range(sh.id) {
+        if let Some(u) = wb.model().used_range(sh.id) {
             for r in u.r0..=u.r1 {
                 for c in u.c0..=u.c1 {
                     let a = CellAddr::new(sh.id, r, c);
-                    let v = wb.value(a);
-                    let f = wb.formula_text(a);
+                    let v = wb.book().value(a);
+                    let f = wb.book().formula_text(a);
                     if matches!(v, Value::Blank) && f.is_none() {
                         continue;
                     }

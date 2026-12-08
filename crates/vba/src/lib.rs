@@ -1,7 +1,7 @@
 pub mod ast;
-pub mod compile;
+mod compile;
 mod frame;
-pub mod host;
+mod host;
 mod hresult_text;
 pub(crate) mod interp;
 pub mod ir;
@@ -9,29 +9,13 @@ pub mod lexer;
 pub mod parser;
 mod precomp;
 pub mod rt;
-pub mod types;
+mod types;
 pub(crate) mod udt;
 
 pub use compile::{ModuleKind, SourceModule};
 pub use host::{DebugItem, ExcelNames, Interaction, InvokeKind, Library, NoHost, ObjectHost};
 pub use interp::{is_instance, MacroLookup, ParamSig, ProcSignature, Project, Settings, Sink};
 pub use types::VType;
-
-thread_local! {
-    static ERROR_SOURCE: std::cell::RefCell<Option<(i32, String, String)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-pub fn note_error_source(e: &VbaError, source: &str) {
-    ERROR_SOURCE.with(|s| *s.borrow_mut() = Some((e.number, e.description.clone(), source.into())));
-}
-
-pub(crate) fn take_error_source(e: &VbaError) -> Option<String> {
-    ERROR_SOURCE
-        .with(|s| s.borrow_mut().take())
-        .filter(|(n, d, _)| *n == e.number && *d == e.description)
-        .map(|(_, _, src)| src)
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VbaError {

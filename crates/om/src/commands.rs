@@ -1,7 +1,13 @@
-use xlcalc::{
-    paste_area, DateUnit, FillType, PasteOp, PasteSpecial, PasteWhat, Rect, ReplaceSpec, Selection,
-    SeriesSpec, SeriesType, SheetId, SortKey, SortSpec, TableId,
+use xlcalc::edit::{sort::SortKey, sort::SortSpec};
+use xlcalc::paste_area;
+use xlcalc_commands::{
+    fillseries::DateUnit, fillseries::SeriesSpec, fillseries::SeriesType, replace::ReplaceSpec,
 };
+use xlcalc_core::address::{Rect, SheetId};
+use xlcalc_model::fillbase::FillType;
+use xlcalc_model::pastespecial::{PasteOp, PasteSpecial, PasteWhat};
+use xlcalc_model::workbook::tables::TableId;
+use xlcalc_model::workbook::Selection;
 use xlcalc_variant::Variant;
 
 use crate::app::{
@@ -42,13 +48,17 @@ impl Application<'_> {
         let Ok(bk) = self.book_mut(book) else {
             return;
         };
-        if bk.wb.selection_of(sheet).areas != [rect] {
+        if bk.wb.model().selection_of(sheet).areas != [rect] {
             let data = match (st.header, st.orientation) {
                 (1, 1) if rect.r1 > rect.r0 => Rect::new(rect.r0 + 1, rect.c0, rect.r1, rect.c1),
                 _ => rect,
             };
-            if bk.wb.active_sheet() != sheet {
-                let _ = bk.wb.set_selection(sheet, Selection::of(&[data]));
+            if bk.wb.model().active_sheet() != sheet {
+                let _ = bk
+                    .wb
+                    .own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .set_selection(sheet, Selection::of(&[data]));
             }
             if sorted {
                 self.note_selection(book, mark, At::First, sheet, &[data]);
@@ -96,15 +106,16 @@ impl Application<'_> {
         };
         let wb = &mut self.book_mut(book)?.wb;
 
-        let locale = crate::conv::input_locale(lcid, wb.locale());
-        wb.with_input_locale(&locale, |wb| {
-            if filter {
-                wb.sort_filter(sheet, rect, &spec)
-            } else {
-                wb.sort_range(sheet, rect, &spec)
-            }
-        })
-        .map_err(edit_error)?;
+        let locale = crate::conv::input_locale(lcid, wb.model().locale());
+        wb.own_mut()?
+            .with_input_locale(&locale, |wb| {
+                if filter {
+                    xlcalc::edit::sort::sort_filter(wb, sheet, rect, &spec)
+                } else {
+                    xlcalc::edit::sort::sort_range(wb, sheet, rect, &spec)
+                }
+            })
+            .map_err(edit_error)?;
         Ok(())
     }
 
@@ -190,14 +201,12 @@ impl Application<'_> {
         }
 
         let autosel = rect.is_cell();
-        let mut rect = self
-            .book(r.book)?
-            .wb
-            .sort_auto_select(sheet, rect)
-            .ok_or_else(|| {
-                OmError::app_defined().with_detail("Sort method of Range class failed")
-            })?;
-        if self.book(r.book)?.wb.sort_straddles_table(sheet, rect) {
+        let mut rect =
+            xlcalc::edit::sort::sort_auto_select(self.book(r.book)?.wb.own()?, sheet, rect)
+                .ok_or_else(|| {
+                    OmError::app_defined().with_detail("Sort method of Range class failed")
+                })?;
+        if xlcalc::edit::sort::sort_straddles_table(self.book(r.book)?.wb.model(), sheet, rect) {
             return Err(OmError::app_defined().with_detail("Sort method of Range class failed"));
         }
 
@@ -205,6 +214,7 @@ impl Application<'_> {
             match self
                 .book(r.book)?
                 .wb
+                .read()
                 .guess_list_header(sheet, rect, autosel)
             {
                 Some(h) => {
@@ -419,11 +429,11 @@ impl Application<'_> {
                             let wb = &self.book(*book)?.wb;
                             let head = u32::from(st.header == 1 && rect.r1 > rect.r0);
                             let first = (rect.r0 + head..=rect.r1)
-                                .find(|&r| !wb.row_hidden(sheet, r))
+                                .find(|&r| !wb.model().row_hidden(sheet, r))
                                 .unwrap_or(rect.r1);
                             let r1 = (first..=rect.r1)
                                 .rev()
-                                .find(|&r| !wb.row_hidden(sheet, r))
+                                .find(|&r| !wb.model().row_hidden(sheet, r))
                                 .unwrap_or(first);
                             let r0 = first.saturating_sub(head).max(rect.r0);
                             self.sort_state(o).range = Some((sheet, Rect { r0, r1, ..rect }));
@@ -455,15 +465,17 @@ impl Application<'_> {
                                 .map(|i| st.extra.get(i).is_some_and(|e| e.data_option == 1))
                                 .collect(),
                         };
-                        self.book_mut(*b)?
-                            .wb
-                            .sort_table(*id, &spec)
-                            .map_err(edit_error)?;
+                        xlcalc::edit::sort::sort_table(
+                            self.book_mut(*b)?.wb.own_mut()?,
+                            *id,
+                            &spec,
+                        )
+                        .map_err(edit_error)?;
 
                         let wb = &mut self.book_mut(*b)?.wb;
-                        if wb.active_sheet() != t.sheet && t.rect.r1 > t.rect.r0 {
+                        if wb.model().active_sheet() != t.sheet && t.rect.r1 > t.rect.r0 {
                             let data = Rect::new(t.rect.r0 + 1, t.rect.c0, t.rect.r1, t.rect.c1);
-                            let _ = wb.set_selection(t.sheet, Selection::of(&[data]));
+                            let _ = wb.own_mut()?.set_selection(t.sheet, Selection::of(&[data]));
                         }
                     }
                 }
@@ -499,6 +511,7 @@ impl Application<'_> {
     fn range_filter_rect(&self, book: BookId, sheet: SheetId) -> Result<Rect, OmError> {
         self.book(book)?
             .wb
+            .read()
             .autofilter_view(sheet, None)
             .map(|v| v.rect)
             .ok_or_else(OmError::app_defined)
@@ -800,7 +813,7 @@ impl Application<'_> {
     ) -> Result<Variant, OmError> {
         let (rect, dst) = fill;
         let reader = Reader {
-            wb: &self.book(book)?.wb,
+            wb: self.book(book)?.wb.read(),
             lcid,
         };
         let ty_arg = reader.int(o.get(1)).map_err(|_| OmError::type_mismatch())?;
@@ -824,6 +837,7 @@ impl Application<'_> {
         let mark = self.notice_mark(book);
         self.book_mut(book)?
             .wb
+            .own_mut()?
             .autofill(sheet, rect, dst, ty)
             .map_err(edit_error)?;
 
@@ -843,7 +857,7 @@ impl Application<'_> {
     ) -> Result<Variant, OmError> {
         let (sheet, rect) = at;
         let r = Reader {
-            wb: &self.book(book)?.wb,
+            wb: self.book(book)?.wb.read(),
             lcid,
         };
         let num = |i: usize| r.number(o.get(i)).map_err(|_| OmError::app_defined());
@@ -878,10 +892,13 @@ impl Application<'_> {
                 .map_err(|_| OmError::app_defined())?
                 .unwrap_or(false),
         };
-        self.book_mut(book)?
-            .wb
-            .data_series(sheet, rect, &spec)
-            .map_err(edit_error)?;
+        xlcalc_commands::fillseries::data_series(
+            self.book_mut(book)?.wb.own_mut()?,
+            sheet,
+            rect,
+            &spec,
+        )
+        .map_err(edit_error)?;
         Ok(Variant::Bool(true))
     }
 
@@ -897,7 +914,7 @@ impl Application<'_> {
         let (ss, src) = clip;
 
         let r = Reader {
-            wb: &self.book(book)?.wb,
+            wb: self.book(book)?.wb.read(),
             lcid,
         };
         let code = paste_type(o.get(0), r).map_err(|_| OmError::type_mismatch())?;
@@ -930,9 +947,11 @@ impl Application<'_> {
 
         self.with_sheet_shown(book, sheet, true, |app| {
             let mark = app.notice_mark(book);
+            let grid = app.grid;
             let wb = &mut app.book_mut(book)?.wb;
-            let old = wb.selection_of(sheet).areas;
-            wb.set_selection(sheet, Selection::of(&[rect]))
+            let old = wb.model().selection_of(sheet).areas;
+            wb.own_mut()?
+                .set_selection(sheet, Selection::of(&[rect]))
                 .map_err(edit_error)?;
             if what.is_none() {
                 if old != [rect] {
@@ -951,6 +970,7 @@ impl Application<'_> {
             if let Err(e) = app.paste_guard(book, (ss, src), (sheet, pasted), false) {
                 app.book_mut(book)?
                     .wb
+                    .own_mut()?
                     .set_selection(sheet, Selection::of(&[pasted]))
                     .map_err(edit_error)?;
                 return Err(e);
@@ -963,26 +983,37 @@ impl Application<'_> {
                 } else {
                     src.cols()
                 };
-                for k in 0..n.min(crate::addr::max_cols() - rect.c0) {
-                    wb.paste_column_width(ss, src.c0 + k % src.cols(), sheet, rect.c0 + k);
+                for k in 0..n.min(grid.cols() - rect.c0) {
+                    wb.own_mut()?.paste_column_width(
+                        ss,
+                        src.c0 + k % src.cols(),
+                        sheet,
+                        rect.c0 + k,
+                    );
                 }
             } else if code == 7 {
-                wb.paste_special_keep_borders(ss, src, sheet, rect, &spec)
+                wb.own_mut()?
+                    .paste_special_keep_borders(ss, src, sheet, rect, &spec)
                     .map_err(edit_error)?;
             } else if code != -4144 {
-                wb.paste_special(ss, src, sheet, rect, &spec)
+                wb.own_mut()?
+                    .paste_special(ss, src, sheet, rect, &spec)
                     .map_err(edit_error)?;
             }
             if matches!(code, 11 | 12) {
-                wb.paste_number_formats(ss, src, sheet, rect, spec.transpose);
+                wb.own_mut()?
+                    .paste_number_formats(ss, src, sheet, rect, spec.transpose);
             }
 
             if matches!(code, -4104 | -4144) && !spec.transpose {
-                wb.notes_paste(ss, src, sheet, pasted, false);
+                wb.own_mut()?
+                    .doc_mut()
+                    .notes_paste(ss, src, sheet, pasted, false);
             }
             app.restore_locked(book, &kept);
             let wb = &mut app.book_mut(book)?.wb;
-            wb.set_selection(sheet, Selection::of(&[pasted]))
+            wb.own_mut()?
+                .set_selection(sheet, Selection::of(&[pasted]))
                 .map_err(edit_error)?;
             if old != [rect] {
                 app.note_selection(book, mark, At::First, sheet, &[rect]);
@@ -1033,6 +1064,7 @@ impl Application<'_> {
                 let Some((cb, ss, src)) = clip else {
                     self.book_mut(book)?
                         .wb
+                        .own_mut()?
                         .set_active_sheet(sheet)
                         .map_err(edit_error)?;
                     return Err(OmError::app_defined_with(
@@ -1103,10 +1135,13 @@ impl Application<'_> {
                     by_columns: st.by_columns,
                     match_case: st.match_case,
                 };
-                self.book_mut(book)?
-                    .wb
-                    .replace_range(sheet, rect, &spec)
-                    .map_err(edit_error)?;
+                xlcalc_commands::replace::replace_range(
+                    self.book_mut(book)?.wb.own_mut()?,
+                    sheet,
+                    rect,
+                    &spec,
+                )
+                .map_err(edit_error)?;
                 Ok(Variant::Bool(true))
             }
         }
@@ -1140,7 +1175,10 @@ mod tests {
     #[test]
     fn paste_numbers_follow_the_dialog_buttons() {
         let wb = Workbook::new();
-        let reader = Reader { wb: &wb, lcid: 0 };
+        let reader = Reader {
+            wb: wb.book(),
+            lcid: 0,
+        };
         let paste = |x: f64| paste_type(&Oper::Number(x), reader);
         assert_eq!(paste(1.0), Ok(Some(-4104)));
         assert_eq!(paste(2.0), Ok(Some(-4123)));

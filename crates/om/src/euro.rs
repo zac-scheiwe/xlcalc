@@ -1,4 +1,5 @@
-use xlcalc::{Arg, CallContext, FunctionHost, ParamKind, RuntimeError, Signature, Value, XlError};
+use xlcalc_calc::host::{Arg, CallContext, FunctionHost, ParamKind, RuntimeError, Signature};
+use xlcalc_core::{Value, XlError};
 use xlcalc_variant::{change_type, Locale, VarType, Variant};
 
 const CURRENCIES: &[(&str, f64, i32)] = &[
@@ -123,6 +124,7 @@ fn convert(args: &[Arg]) -> Option<f64> {
     })
 }
 
+impl xlcalc_model::workbook::HostNames for EuroHost {}
 impl FunctionHost for EuroHost {
     fn signature(&self, name: &str) -> Option<Signature> {
         (name == "EUROCONVERT").then(|| Signature {

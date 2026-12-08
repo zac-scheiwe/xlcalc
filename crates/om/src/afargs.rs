@@ -112,27 +112,31 @@ impl Application<'_> {
             Variant::Empty | Variant::BstrNull => Some("=".to_string()),
             Variant::Bool(b) => Some(if *b { "TRUE" } else { "FALSE" }.to_string()),
             Variant::Bstr(s) => Some(clean_criterion(s)),
-            Variant::R4(x) => Some(xlcalc::format_general(f64::from(*x))),
-            Variant::R8(x) => Some(xlcalc::format_general(*x)),
+            Variant::R4(x) => Some(xlcalc_core::number::format_general(f64::from(*x))),
+            Variant::R8(x) => Some(xlcalc_core::number::format_general(*x)),
             Variant::I2(_)
             | Variant::I4(_)
             | Variant::Ui1(_)
             | Variant::I8(_)
             | Variant::Int(_) => match change_type(v, VarType::R8, locale, 0) {
-                Ok(Variant::R8(x)) => Some(xlcalc::format_general(x)),
+                Ok(Variant::R8(x)) => Some(xlcalc_core::number::format_general(x)),
                 _ => return Err(mismatch()),
             },
             Variant::Decimal(_) => match change_type(v, VarType::R8, locale, 0) {
-                Ok(Variant::R8(x)) => Some(xlcalc::format_general(x)),
+                Ok(Variant::R8(x)) => Some(xlcalc_core::number::format_general(x)),
                 _ => return Err(mismatch()),
             },
 
             Variant::Cy(_) => match change_type(v, VarType::R8, locale, 0) {
                 Ok(Variant::R8(x)) => {
-                    let fmt = xlcalc::NumberFormat::parse("$#,##0.00_);($#,##0.00)")
+                    let fmt = xlcalc_numfmt::NumberFormat::parse("$#,##0.00_);($#,##0.00)")
                         .map_err(|_| mismatch())?;
                     let shown = fmt
-                        .format_number(x, &xlcalc::Locale::en_us(), xlcalc::DateSystem::D1900)
+                        .format_number(
+                            x,
+                            &xlcalc_core::locale::Locale::en_us(),
+                            xlcalc_core::datetime::DateSystem::D1900,
+                        )
                         .map_err(|_| mismatch())?;
                     Some(clean_criterion(&shown.text))
                 }

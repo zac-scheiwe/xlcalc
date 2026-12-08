@@ -1,6 +1,6 @@
 use crate::rawxml::{self, Tag};
 use crate::xml::{self, Node};
-use xlcalc::parser::ast::{Expr, RefKind};
+use xlcalc_parser::ast::{Expr, RefKind};
 
 pub(crate) const ENGINE_CALC_ID: u32 = 191_029;
 
@@ -113,7 +113,7 @@ pub(crate) fn compat_full_calc(names: &str) -> Result<bool, String> {
     let root = xml::parse(names.as_bytes())?;
     let asks = root
         .children("definedName")
-        .filter_map(|n| xlcalc::parser::parse(&n.text).ok())
+        .filter_map(|n| xlcalc_parser::parse(&n.text).ok())
         .any(|e| changes_with_grid(&e));
     Ok(asks)
 }

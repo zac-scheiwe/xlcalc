@@ -3,7 +3,7 @@ use xlcalc::Workbook;
 use xlcalc_om::flags;
 use xlcalc_variant::Variant;
 
-use super::omsteps::{self, Arg, OmSession};
+use super::omsteps::{self, Arg, OmSlot};
 use super::{Outcome, Tally};
 
 pub fn norm_book(s: &str) -> String {
@@ -36,7 +36,7 @@ fn strings(v: &J, f: impl Fn(&J) -> String) -> Vec<String> {
 }
 
 pub fn run(
-    om: &mut Option<OmSession>,
+    om: &mut OmSlot<'_>,
     wb: &mut Workbook,
     op: &str,
     step: &J,
@@ -111,11 +111,11 @@ pub fn run(
         }
         "names" => {
             if std::env::var("CONF_ACTIVE").is_ok() {
-                let s = wb.active_sheet();
+                let s = wb.model().active_sheet();
                 eprintln!(
                     "step {n} active {:?} cell {:?}",
-                    wb.sheet(s).map(|x| &x.name),
-                    wb.active_cell()
+                    wb.model().sheet(s).map(|x| &x.name),
+                    wb.model().active_cell()
                 );
             }
 

@@ -384,7 +384,7 @@ impl SheetXml {
                 .iter()
                 .map(|c| u16::from_le_bytes(*c))
                 .collect();
-            texts.push(xlcalc::wide::from_units(&u));
+            texts.push(xlcalc_core::text::wide::from_units(&u));
             at = end;
         }
         let mut a = String::new();

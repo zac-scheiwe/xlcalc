@@ -1,5 +1,6 @@
 use crate::xml::Node;
-use xlcalc::{Rect, SheetId, Workbook};
+use xlcalc_core::address::{Rect, SheetId};
+use xlcalc_model::{workbook::Model, ModelBuilder};
 
 pub(crate) fn read(sheet: &Node) -> Vec<Rect> {
     let Some(m) = sheet.child("mergeCells") else {
@@ -10,14 +11,14 @@ pub(crate) fn read(sheet: &Node) -> Vec<Rect> {
         .collect()
 }
 
-pub(crate) fn apply(wb: &mut Workbook, sheet: SheetId, areas: &[Rect]) {
+pub(crate) fn apply(b: &mut ModelBuilder, sheet: SheetId, areas: &[Rect]) {
     for r in areas {
-        wb.import_merge(sheet, *r);
+        b.merge(sheet, *r);
     }
 }
 
-pub(crate) fn write(wb: &Workbook, sheet: SheetId) -> Option<String> {
-    let areas = wb.merges(sheet);
+pub(crate) fn write(md: &Model, sheet: SheetId) -> Option<String> {
+    let areas = md.merges(sheet);
     if areas.is_empty() {
         return None;
     }

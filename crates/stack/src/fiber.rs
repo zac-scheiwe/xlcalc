@@ -4,6 +4,8 @@ use std::ffi::c_void;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::ptr::null_mut;
 
+use crate::abi_state::{IDLE, LIMIT, LINK};
+
 #[link(name = "kernel32")]
 extern "system" {
     fn ConvertThreadToFiberEx(parameter: *mut c_void, flags: u32) -> *mut c_void;
@@ -29,18 +31,11 @@ const FOREIGN_ROOM: usize = 256 * 1024;
 
 type Panic = Box<dyn Any + Send>;
 
-struct Link {
+pub(crate) struct Link {
     parent: *mut c_void,
     body: Cell<Option<*mut dyn FnMut()>>,
 
     job: Cell<Option<*mut dyn FnMut()>>,
-}
-
-thread_local! {
-
-    static LIMIT: Cell<usize> = const { Cell::new(0) };
-
-    static LINK: Cell<*const Link> = const { Cell::new(std::ptr::null()) };
 }
 
 fn stack_limit() -> usize {
@@ -136,15 +131,84 @@ unsafe fn erase(f: &mut dyn FnMut()) -> *mut dyn FnMut() {
     std::mem::transmute::<*mut (dyn FnMut() + '_), *mut (dyn FnMut() + 'static)>(f)
 }
 
-unsafe extern "system" fn start(parameter: *mut c_void) {
-    let link = parameter.cast_const().cast::<Link>();
-    LINK.set(link);
-    LIMIT.set(stack_limit());
-    if let Some(body) = (*link).body.take() {
-        (*body)();
-    }
+struct Slot {
+    link: Cell<*const Link>,
+}
 
-    SwitchToFiber((*link).parent);
+#[derive(Clone, Copy)]
+pub(crate) struct Idle {
+    fiber: *mut c_void,
+    stack_size: usize,
+    slot: *mut Slot,
+}
+
+const POOL: usize = 4;
+
+pub(crate) struct Pool(pub(crate) std::cell::RefCell<Vec<Idle>>);
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        for idle in self.0.get_mut().drain(..) {
+            unsafe {
+                DeleteFiber(idle.fiber);
+                drop(Box::from_raw(idle.slot));
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn start(parameter: *mut c_void) {
+    let slot = parameter.cast_const().cast::<Slot>();
+    loop {
+        let link = (*slot).link.replace(std::ptr::null());
+        LINK.set(link);
+        LIMIT.set(stack_limit());
+        let parent = (*link).parent;
+        if let Some(body) = (*link).body.take() {
+            (*body)();
+        }
+
+        SwitchToFiber(parent);
+    }
+}
+
+unsafe fn take_fiber(stack_size: usize) -> Idle {
+    let idle = IDLE.with(|p| {
+        let mut pool = p.0.borrow_mut();
+        let at = pool.iter().rposition(|i| i.stack_size == stack_size);
+        at.map(|at| pool.swap_remove(at))
+    });
+    if let Some(idle) = idle {
+        return idle;
+    }
+    let slot = Box::into_raw(Box::new(Slot {
+        link: Cell::new(null_mut::<Link>()),
+    }));
+    let fiber = CreateFiberEx(0, stack_size, FIBER_FLAG_FLOAT_SWITCH, start, slot.cast());
+    Idle {
+        fiber,
+        stack_size,
+        slot,
+    }
+}
+
+unsafe fn give_fiber(idle: Idle) {
+    let spare = IDLE.try_with(|p| {
+        let mut pool = p.0.borrow_mut();
+        if pool.len() < POOL {
+            pool.push(idle);
+            None
+        } else {
+            Some(idle)
+        }
+    });
+
+    if let Ok(None) = spare {
+        return;
+    }
+    let idle = spare.ok().flatten().unwrap_or(idle);
+    DeleteFiber(idle.fiber);
+    drop(Box::from_raw(idle.slot));
 }
 
 fn run_on_fiber(stack_size: usize, body: &mut dyn FnMut()) {
@@ -165,23 +229,19 @@ fn run_on_fiber(stack_size: usize, body: &mut dyn FnMut()) {
             body: Cell::new(Some(erase(body))),
             job: Cell::new(None),
         };
-        let fiber = CreateFiberEx(
-            0,
-            stack_size,
-            FIBER_FLAG_FLOAT_SWITCH,
-            start,
-            std::ptr::addr_of!(link).cast_mut().cast(),
-        );
-        if fiber.is_null() {
+        let idle = take_fiber(stack_size);
+        if idle.fiber.is_null() {
             let error = std::io::Error::last_os_error();
+            drop(Box::from_raw(idle.slot));
             if !was_fiber {
                 ConvertFiberToThread();
             }
             panic!("unable to allocate a stack of {stack_size} bytes: {error}");
         }
+        (*idle.slot).link.set(&link);
         let (outer, limit) = (LINK.get(), LIMIT.get());
         loop {
-            SwitchToFiber(fiber);
+            SwitchToFiber(idle.fiber);
             LINK.set(outer);
             LIMIT.set(limit);
             match link.job.take() {
@@ -189,7 +249,7 @@ fn run_on_fiber(stack_size: usize, body: &mut dyn FnMut()) {
                 None => break,
             }
         }
-        DeleteFiber(fiber);
+        give_fiber(idle);
         if !was_fiber {
             ConvertFiberToThread();
         }

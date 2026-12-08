@@ -1,10 +1,11 @@
-use xlcalc::xlm::Operand;
-use xlcalc::{CellAddr, Value, XlError};
+use xlcalc_core::address::CellAddr;
+use xlcalc_core::{Value, XlError};
+use xlcalc_fnlib::types::Operand;
 use xlcalc_variant::Variant;
 
 use super::{first_value, variant_value, xlm_formula_a1, AppEnv};
 use crate::app::Call;
-use xlcalc::xlm::XlmError;
+use xlcalc_calc::xlm::XlmError;
 
 const TEXT_CAP: usize = 255;
 
@@ -122,7 +123,7 @@ impl AppEnv<'_, '_> {
             Value::Number(x) => Some(x),
             Value::Bool(x) => Some(f64::from(u8::from(x))),
             Value::Blank => Some(0.0),
-            Value::Text(t) => self.wbr().number_in_text(&t, self.wbr().locale()),
+            Value::Text(t) => self.wbr().number_in_text(&t, self.wbr().model.locale()),
             _ => None,
         }
     }
@@ -169,12 +170,12 @@ impl AppEnv<'_, '_> {
             .iter()
             .map(|name| Value::Text(format!("[{book_name}]{name}").into()))
             .collect::<Vec<_>>();
-        Ok(xlcalc::Array::new(1, n, out).into_value())
+        Ok(xlcalc_core::Array::new(1, n, out).into_value())
     }
 
     fn info_cell(&mut self, op: Option<&Operand>) -> Option<CellAddr> {
-        let sheet = self.wbr().active_sheet();
-        let (row, col) = self.wbr().active_cell_of(sheet);
+        let sheet = self.wbr().model.active_sheet();
+        let (row, col) = self.wbr().model.active_cell_of(sheet);
         let at = match op {
             None | Some(Operand::Missing) => CellAddr::new(sheet, row, col),
             Some(Operand::Ref(r)) => {
@@ -185,14 +186,18 @@ impl AppEnv<'_, '_> {
                 let Value::Text(t) = first_value(self.wbr(), op) else {
                     return None;
                 };
-                let a1 = xlm_formula_a1(&format!("={t}"), row, col)?;
+                let a1 = xlm_formula_a1(self.app.grid, &format!("={t}"), row, col)?;
                 let wb = self.wbr();
-                xlcalc::parse_cell_ref(wb, &a1.trim_start_matches('=').replace('$', ""), sheet)?
+                xlcalc_calc::parse_cell_ref_in(
+                    wb.model,
+                    &a1.trim_start_matches('=').replace('$', ""),
+                    sheet,
+                )?
             }
         };
 
-        let kind = self.wbr().sheet(at.sheet)?.kind;
-        (kind == xlcalc::SheetKind::Worksheet || kind.is_macro()).then_some(at)
+        let kind = self.wbr().model.sheet(at.sheet)?.kind;
+        (kind == xlcalc_model::workbook::SheetKind::Worksheet || kind.is_macro()).then_some(at)
     }
 
     pub(super) fn get_formula(&mut self, args: &[Operand]) -> Value {
@@ -205,11 +210,11 @@ impl AppEnv<'_, '_> {
         };
         let wb = self.wbr();
 
-        let source = wb.spill_anchor(at).unwrap_or(at);
+        let source = wb.model.spill_anchor(at).unwrap_or(at);
         let formula = wb.formula_text_r1c1(source);
         let cell = wb.value(at);
         if (formula.is_some() || !matches!(cell, Value::Blank))
-            && wb.cell_style(at).formula_hidden
+            && wb.model.cell_style(at).formula_hidden
             && self.app.contents_protected(self.book, at.sheet)
         {
             return Value::Error(XlError::NA);
@@ -222,7 +227,7 @@ impl AppEnv<'_, '_> {
 
         let text = formula.unwrap_or_else(|| match cell {
             Value::Blank => String::new(),
-            Value::Number(n) => xlcalc::format_literal(n),
+            Value::Number(n) => xlcalc_core::number::format_literal(n),
             Value::Text(t) => t.to_string(),
             Value::Bool(b) => if b { "TRUE" } else { "FALSE" }.into(),
             Value::Error(e) => e.to_string(),
@@ -241,6 +246,8 @@ impl AppEnv<'_, '_> {
         };
         let note: Vec<u16> = self
             .wbr()
+            .model
+            .doc()
             .note_at(at.sheet, at.row, at.col)
             .map_or_else(Vec::new, |n| n.text.encode_utf16().collect());
 

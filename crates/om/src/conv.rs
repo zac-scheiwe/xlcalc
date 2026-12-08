@@ -1,4 +1,4 @@
-use xlcalc::{Value, Workbook, XlError};
+use xlcalc_core::{Value, XlError};
 use xlcalc_variant::{change_type, HResult, Locale, VarType, Variant};
 
 use crate::error::OmError;
@@ -26,10 +26,13 @@ pub(crate) fn variant_locale(lcid: u32) -> Locale {
     }
 }
 
-pub(crate) fn input_locale(lcid: u32, host: &xlcalc::Locale) -> xlcalc::Locale {
+pub(crate) fn input_locale(
+    lcid: u32,
+    host: &xlcalc_core::locale::Locale,
+) -> xlcalc_core::locale::Locale {
     let mut locale = host.clone();
     if lcid == Locale::EN_US.0 || lcid == 0 {
-        locale.date_order = xlcalc::Locale::en_us().date_order;
+        locale.date_order = xlcalc_core::locale::Locale::en_us().date_order;
     }
     locale
 }
@@ -37,7 +40,7 @@ pub(crate) fn input_locale(lcid: u32, host: &xlcalc::Locale) -> xlcalc::Locale {
 pub(crate) fn command_number(
     v: Option<&Variant>,
     lcid: u32,
-    wb: &Workbook,
+    wb: xlcalc_calc::host::BookRef<'_>,
 ) -> Result<Option<f64>, ()> {
     match v {
         None | Some(Variant::Null) => Ok(None),
@@ -50,7 +53,7 @@ pub(crate) fn command_number(
             None => Err(()),
         },
         Some(Variant::Bstr(s)) => wb
-            .number_in_text(s, &input_locale(lcid, wb.locale()))
+            .number_in_text(s, &input_locale(lcid, wb.model.locale()))
             .map(Some)
             .ok_or(()),
         Some(
@@ -66,7 +69,7 @@ pub(crate) fn command_number(
 pub(crate) fn command_int(
     v: Option<&Variant>,
     lcid: u32,
-    wb: &Workbook,
+    wb: xlcalc_calc::host::BookRef<'_>,
 ) -> Result<Option<i32>, ()> {
     Ok(command_number(v, lcid, wb)?.map(sfix))
 }
@@ -191,7 +194,7 @@ pub(crate) fn cell_variant(v: &Value, format: &str, flavour: Flavour, d1904: boo
         Value::Number(n) => {
             let n = &if *n == 0.0 { 0.0 } else { *n };
             if flavour == Flavour::Value {
-                if xlcalc::NumberFormat::parse(format).is_ok_and(|f| f.is_date())
+                if xlcalc_numfmt::NumberFormat::parse(format).is_ok_and(|f| f.is_date())
                     && has_date_part(format)
                 {
                     return Variant::Date(if d1904 { n + 1462.0 } else { *n });
@@ -215,13 +218,13 @@ pub(crate) fn cell_variant(v: &Value, format: &str, flavour: Flavour, d1904: boo
 
 pub(crate) fn currency_overflow(v: &Value, format: &str) -> bool {
     matches!(v, Value::Number(n) if has_bare_dollar(format)
-        && !(xlcalc::NumberFormat::parse(format).is_ok_and(|f| f.is_date()) && has_date_part(format))
+        && !(xlcalc_numfmt::NumberFormat::parse(format).is_ok_and(|f| f.is_date()) && has_date_part(format))
         && change_type(&Variant::R8(*n), VarType::Cy, Locale::EN_US, 0).is_err())
 }
 
 pub(crate) fn date_overflow(v: &Value, format: &str) -> bool {
     matches!(v, Value::Number(n) if *n >= 2_958_466.0
-        && xlcalc::NumberFormat::parse(format).is_ok_and(|f| f.is_date())
+        && xlcalc_numfmt::NumberFormat::parse(format).is_ok_and(|f| f.is_date())
         && has_date_part(format))
 }
 
@@ -320,7 +323,7 @@ pub(crate) fn has_date_part(code: &str) -> bool {
 }
 
 pub(crate) fn is_time_only(code: &str) -> bool {
-    !has_date_part(code) && xlcalc::NumberFormat::parse(code).is_ok_and(|f| f.is_date())
+    !has_date_part(code) && xlcalc_numfmt::NumberFormat::parse(code).is_ok_and(|f| f.is_date())
 }
 
 fn has_bare_dollar(code: &str) -> bool {
@@ -350,7 +353,7 @@ mod command_arg_tests {
     #[test]
     fn integers_floor() {
         let wb = Workbook::new();
-        let int = |v: Variant| command_int(Some(&v), 0, &wb);
+        let int = |v: Variant| command_int(Some(&v), 0, wb.book());
         assert_eq!(int(Variant::R8(-4160.5)), Ok(Some(-4161)));
         assert_eq!(int(Variant::R8(2.9)), Ok(Some(2)));
         assert_eq!(int(Variant::Bool(true)), Ok(Some(1)));

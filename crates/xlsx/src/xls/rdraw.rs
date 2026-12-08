@@ -151,7 +151,7 @@ fn opt(b: &[u8], n: usize, cur: &mut Pending) {
                     .map(|c| u16::from_le_bytes(*c))
                     .take_while(|&c| c != 0)
                     .collect();
-                cur.name = xlcalc::wide::from_units(&u);
+                cur.name = xlcalc_core::text::wide::from_units(&u);
             }
             continue;
         }

@@ -8,3 +8,6 @@ repository.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]
 stacker = "0.1"
+
+[package.metadata.xlcalc]
+role = "abi"

@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 
-use xlcalc::objfmla::ObjFmla;
-use xlcalc::{CellAddr, Command, Rect, SheetId, Value, Workbook, XlError};
+use xlcalc::Workbook;
+use xlcalc_calc::calc_notes::Command;
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_core::{Value, XlError};
+use xlcalc_model::objfmla::ObjFmla;
 use xlcalc_variant::{change_type, VarType, Variant};
 use xlcalc_xlsx::{Control, ControlKind};
 
@@ -21,9 +24,9 @@ pub(crate) struct SheetControls {
     next_uid: u32,
 }
 
-fn settle(wb: &Workbook, sheet: SheetId, list: &mut Vec<Ctl>) {
+fn settle(wb: xlcalc_calc::host::BookRef<'_>, sheet: SheetId, list: &mut Vec<Ctl>) {
     list.retain_mut(|c| {
-        let Some(pos) = wb.control_anchor(sheet, c.spid) else {
+        let Some(pos) = wb.model.doc().control_anchor(sheet, c.spid) else {
             return false;
         };
         let rect = [c.c.left, c.c.top, c.c.width, c.c.height];
@@ -34,7 +37,7 @@ fn settle(wb: &Workbook, sheet: SheetId, list: &mut Vec<Ctl>) {
     });
 }
 
-fn read_formulas(wb: &Workbook, sheet: SheetId, c: &mut Ctl) {
+fn read_formulas(wb: xlcalc_calc::host::BookRef<'_>, sheet: SheetId, c: &mut Ctl) {
     for (which, text) in [
         (ObjFmla::Link, &mut c.c.fmla_link),
         (ObjFmla::Fill, &mut c.c.fmla_range),
@@ -48,7 +51,7 @@ fn read_formulas(wb: &Workbook, sheet: SheetId, c: &mut Ctl) {
 pub(crate) fn bind(wb: &mut Workbook, sheet: SheetId, c: &mut Ctl) {
     wb.object_formula_set((sheet, c.spid), ObjFmla::Link, &c.c.fmla_link);
     wb.object_formula_set((sheet, c.spid), ObjFmla::Fill, &c.c.fmla_range);
-    read_formulas(wb, sheet, c);
+    read_formulas(wb.book(), sheet, c);
 }
 
 pub(crate) fn anchor(wb: &mut Workbook, sheet: SheetId, c: &Ctl) {
@@ -61,9 +64,9 @@ pub(crate) fn anchor_loaded(wb: &mut Workbook, sheet: SheetId, c: &mut Ctl) {
         return anchor(wb, sheet, c);
     };
     let pos = wb.pos_between(sheet, c.c.placement, corners);
-    wb.control_anchor_put(sheet, c.spid, pos);
+    wb.doc_mut().control_anchor_put(sheet, c.spid, pos);
     let rect = [c.c.left, c.c.top, c.c.width, c.c.height];
-    let [left, top, width, height] = wb.control_rect(sheet, &pos, rect);
+    let [left, top, width, height] = wb.book().control_rect(sheet, &pos, rect);
     (c.c.left, c.c.top, c.c.width, c.c.height) = (left, top, width, height);
 }
 
@@ -289,7 +292,7 @@ fn resized(kind: ControlKind, size: [f64; 2]) -> [f64; 2] {
     [w as f64 / 2.0, h as f64 / 2.0]
 }
 
-fn link_addr(wb: &Workbook, sheet: SheetId, text: &str) -> Option<CellAddr> {
+fn link_addr(wb: xlcalc_calc::host::BookRef<'_>, sheet: SheetId, text: &str) -> Option<CellAddr> {
     if text.is_empty() {
         return None;
     }
@@ -297,7 +300,7 @@ fn link_addr(wb: &Workbook, sheet: SheetId, text: &str) -> Option<CellAddr> {
     Some(CellAddr::new(sid, r.r0, r.c0))
 }
 
-fn list_count(wb: &Workbook, sheet: SheetId, text: &str) -> i32 {
+fn list_count(wb: xlcalc_calc::host::BookRef<'_>, sheet: SheetId, text: &str) -> i32 {
     match parse_range_text(wb, sheet, text) {
         Some((_, r)) if !text.is_empty() => {
             ((r.r1 - r.r0 + 1) as i64 * (r.c1 - r.c0 + 1) as i64).min(i32::MAX as i64) as i32
@@ -373,11 +376,11 @@ fn group_value(list: &[Ctl], idx: usize) -> usize {
 }
 
 fn write_link(wb: &mut Workbook, sheet: SheetId, list: &mut [Ctl], idx: usize, v: Value) {
-    let Some(addr) = link_addr(wb, sheet, &effective_link(list, idx)) else {
+    let Some(addr) = link_addr(wb.book(), sheet, &effective_link(list, idx)) else {
         return;
     };
     wb.command(Command::Control, |wb| wb.set_value(addr, v));
-    let seen = Seen::of(&wb.value(addr));
+    let seen = Seen::of(&wb.book().value(addr));
     for i in linked_group(list, idx) {
         list[i].seen = Some(seen.clone());
     }
@@ -392,11 +395,11 @@ fn resync_other_groups(wb: &mut Workbook, sheet: SheetId, list: &mut [Ctl], idx:
         }
         let group = group_of(list, k);
         done.extend(&group);
-        let Some(addr) = link_addr(wb, sheet, &effective_link(list, k)) else {
+        let Some(addr) = link_addr(wb.book(), sheet, &effective_link(list, k)) else {
             continue;
         };
         let want = group_value(list, k) as f64;
-        match wb.value(addr) {
+        match wb.book().value(addr) {
             Value::Blank => {}
             Value::Number(x) if x == want => {}
             _ => write_link(wb, sheet, list, k, Value::Number(want)),
@@ -404,7 +407,7 @@ fn resync_other_groups(wb: &mut Workbook, sheet: SheetId, list: &mut [Ctl], idx:
     }
 }
 
-fn sync(wb: &Workbook, sheet: SheetId, list: &mut [Ctl]) {
+fn sync(wb: xlcalc_calc::host::BookRef<'_>, sheet: SheetId, list: &mut [Ctl]) {
     for idx in 0..list.len() {
         let kind = list[idx].c.kind;
         if matches!(
@@ -434,7 +437,13 @@ fn sync(wb: &Workbook, sheet: SheetId, list: &mut [Ctl]) {
     }
 }
 
-fn apply_cell(wb: &Workbook, sheet: SheetId, list: &mut [Ctl], idx: usize, v: &Value) {
+fn apply_cell(
+    wb: xlcalc_calc::host::BookRef<'_>,
+    sheet: SheetId,
+    list: &mut [Ctl],
+    idx: usize,
+    v: &Value,
+) {
     let kind = list[idx].c.kind;
     match kind {
         ControlKind::CheckBox => {
@@ -534,12 +543,12 @@ impl Application<'_> {
     ) -> Result<R, OmError> {
         let bk = self.book_mut(r.book)?;
         let sc = bk.controls.entry(r.sheet).or_default();
-        let wb: &mut Workbook = &mut bk.wb;
-        if wb.sheet(r.sheet).is_none() {
+        let wb: &mut Workbook = bk.wb.own_mut()?;
+        if wb.model().sheet(r.sheet).is_none() {
             return Err(OmError::object_required());
         }
-        settle(wb, r.sheet, &mut sc.list);
-        sync(wb, r.sheet, &mut sc.list);
+        settle(wb.book(), r.sheet, &mut sc.list);
+        sync(wb.book(), r.sheet, &mut sc.list);
         let idx = sc
             .list
             .iter()
@@ -587,12 +596,12 @@ impl Application<'_> {
         shape: bool,
     ) -> Result<Variant, OmError> {
         let bk = self.book_mut(b)?;
-        if bk.wb.sheet(s).is_none() {
+        if bk.wb.model().sheet(s).is_none() {
             return Err(OmError::object_required());
         }
 
-        let spid = bk.wb.legacy_shape_new(s);
-        let no = bk.wb.legacy_shape_number(s, spid);
+        let spid = bk.wb.own_mut()?.doc_mut().legacy_shape_new(s);
+        let no = bk.wb.doc().legacy_shape_number(s, spid);
         let sc = bk.controls.entry(s).or_default();
         sc.next_uid += 1;
         let uid = sc.next_uid;
@@ -600,6 +609,7 @@ impl Application<'_> {
         let rect = added_rect(kind, rect);
         let under = bk
             .wb
+            .doc()
             .drawing(s)
             .map(|d| d.shapes.iter().map(|x| x.id).collect())
             .unwrap_or_default();
@@ -621,10 +631,10 @@ impl Application<'_> {
             sc.list[idx].c.fmla_link = c.fmla_link;
         }
         if let Some(last) = sc.list.last_mut() {
-            bind(&mut bk.wb, s, last);
+            bind(bk.wb.own_mut()?, s, last);
         }
         if let Some(c) = sc.list.last() {
-            anchor(&mut bk.wb, s, c);
+            anchor(bk.wb.own_mut()?, s, c);
         }
         Ok(self.alloc(self.ctl_ref(b, s, uid, kind, shape)))
     }
@@ -660,11 +670,11 @@ impl Application<'_> {
         coll: Coll,
     ) -> Result<Vec<(u32, ControlKind, String)>, OmError> {
         let bk = self.book_mut(b)?;
-        if bk.wb.sheet(s).is_none() {
+        if bk.wb.model().sheet(s).is_none() {
             return Err(OmError::object_required());
         }
         let sc = bk.controls.entry(s).or_default();
-        settle(&bk.wb, s, &mut sc.list);
+        settle(bk.wb.read(), s, &mut sc.list);
         Ok(sc
             .list
             .iter()
@@ -802,9 +812,10 @@ impl Application<'_> {
     fn control_cell(&mut self, r: &CtlRef, bottom_right: bool) -> Result<Variant, OmError> {
         let (top_left, br) = self.with_control(r, |wb, l, i| {
             let pos = wb
+                .doc()
                 .control_anchor(r.sheet, l[i].spid)
                 .ok_or_else(OmError::object_required)?;
-            Ok(wb.shape_cells(r.sheet, &pos))
+            Ok(wb.book().shape_cells(r.sheet, &pos))
         })?;
         let (row, col) = if bottom_right { br } else { top_left };
         self.new_range(r.book, r.sheet, Rect::cell(row, col), Mode::Cells)
@@ -972,7 +983,7 @@ impl Application<'_> {
             ("LinkedCell", true) => {
                 let text = put_text(a)?;
                 self.with_control(r, |wb, l, i| {
-                    let addr = link_addr(wb, sheet, &text);
+                    let addr = link_addr(wb.book(), sheet, &text);
                     for k in linked_group(l, i) {
                         let link = addr.map_or_else(String::new, |_| text.trim().to_string());
                         l[k].c.fmla_link = link;
@@ -980,7 +991,7 @@ impl Application<'_> {
                         bind(wb, sheet, &mut l[k]);
                     }
                     if let Some(addr) = addr {
-                        let blank = matches!(wb.value(addr), Value::Blank);
+                        let blank = matches!(wb.book().value(addr), Value::Blank);
                         if blank {
                             let seen = Seen::of(&Value::Blank);
                             for k in linked_group(l, i) {
@@ -1061,7 +1072,7 @@ impl Application<'_> {
                         }
                         ControlKind::Drop | ControlKind::List => {
                             let n = n.trunc();
-                            let count = list_count(wb, sheet, &l[i].c.fmla_range);
+                            let count = list_count(wb.book(), sheet, &l[i].c.fmla_range);
                             if n < 0.0 || n > count as f64 {
                                 return Err(bad());
                             }
@@ -1121,9 +1132,9 @@ impl Application<'_> {
                     l[i].c.fmla_range = text;
                     bind(wb, sheet, &mut l[i]);
 
-                    let count = list_count(wb, sheet, &l[i].c.fmla_range);
-                    let from_cell = link_addr(wb, sheet, &effective_link(l, i))
-                        .map(|addr| wb.value(addr))
+                    let count = list_count(wb.book(), sheet, &l[i].c.fmla_range);
+                    let from_cell = link_addr(wb.book(), sheet, &effective_link(l, i))
+                        .map(|addr| wb.book().value(addr))
                         .and_then(|v| match v {
                             Value::Number(n) => Some(n),
                             Value::Blank => Some(0.0),
@@ -1138,7 +1149,7 @@ impl Application<'_> {
                 self.with_control(r, |_, l, i| Ok(Variant::I4(l[i].c.sel)))
             }
             ("ListCount", false) if list_kind => self.with_control(r, |wb, l, i| {
-                Ok(r8(list_count(wb, sheet, &l[i].c.fmla_range) as f64))
+                Ok(r8(list_count(wb.book(), sheet, &l[i].c.fmla_range) as f64))
             }),
             ("DropDownLines", false) if kind == ControlKind::Drop => {
                 self.with_control(r, |_, l, i| Ok(r8(l[i].c.drop_lines as f64)))
@@ -1200,9 +1211,9 @@ impl Application<'_> {
     ) -> Result<Option<(String, String)>, OmError> {
         let bk = self.book_mut(book)?;
         let sc = bk.controls.entry(sheet).or_default();
-        let wb: &mut Workbook = &mut bk.wb;
-        settle(wb, sheet, &mut sc.list);
-        sync(wb, sheet, &mut sc.list);
+        let wb: &mut Workbook = bk.wb.own_mut()?;
+        settle(wb.book(), sheet, &mut sc.list);
+        sync(wb.book(), sheet, &mut sc.list);
         let l = &mut sc.list;
         let i = l
             .iter()
@@ -1235,10 +1246,10 @@ impl Application<'_> {
         let Ok(bk) = self.book_mut(b) else {
             return Vec::new();
         };
-        let wb: &Workbook = &bk.wb;
+        let wb: xlcalc_calc::host::BookRef<'_> = bk.wb.read();
         let mut out = Vec::new();
         for (sheet, sc) in bk.controls.iter_mut() {
-            if wb.sheet(*sheet).is_none() {
+            if wb.model.sheet(*sheet).is_none() {
                 continue;
             }
             settle(wb, *sheet, &mut sc.list);
@@ -1247,7 +1258,7 @@ impl Application<'_> {
                 .list
                 .iter()
                 .map(|c| {
-                    let pos = wb.control_anchor(*sheet, c.spid);
+                    let pos = wb.model.doc().control_anchor(*sheet, c.spid);
                     Control {
                         anchor: pos.map(|p| wb.shape_corners(*sheet, &p)),
                         ..c.c.clone()
@@ -1278,26 +1289,39 @@ impl Application<'_> {
             return Ok(());
         };
 
-        let default = |wb: &Workbook, sheet, c: &Ctl| {
-            let n = wb.legacy_shape_number(sheet, c.spid);
+        let default = |wb: xlcalc_calc::host::BookRef<'_>, sheet, c: &Ctl| {
+            let n = wb.model.doc().legacy_shape_number(sheet, c.spid);
             c.c.name == format!("{} {n}", base_name(c.c.kind))
         };
-        let defaults: Vec<bool> = sc.list.iter().map(|c| default(&bk.wb, src, c)).collect();
-        let ids = bk.wb.legacy_number_copy(new, sc.list.len());
+        let defaults: Vec<bool> = sc
+            .list
+            .iter()
+            .map(|c| default(bk.wb.read(), src, c))
+            .collect();
+        let ids = bk
+            .wb
+            .own_mut()?
+            .doc_mut()
+            .legacy_number_copy(new, sc.list.len());
         let anchors: Vec<_> = sc
             .list
             .iter()
-            .map(|c| bk.wb.control_anchor(src, c.spid))
+            .map(|c| bk.wb.doc().control_anchor(src, c.spid))
             .collect();
         for (&spid, pos) in ids.iter().zip(anchors) {
             if let Some(pos) = pos {
-                bk.wb.control_anchor_put(new, spid, pos);
+                bk.wb
+                    .own_mut()?
+                    .doc_mut()
+                    .control_anchor_put(new, spid, pos);
             }
         }
         for ((c, spid), is_default) in sc.list.iter_mut().zip(ids).zip(defaults) {
-            bk.wb.object_formula_copy((src, c.spid), (new, spid), true);
+            bk.wb
+                .own_mut()?
+                .object_formula_copy((src, c.spid), (new, spid), true);
             if is_default {
-                let n = bk.wb.legacy_shape_number(new, spid);
+                let n = bk.wb.doc().legacy_shape_number(new, spid);
                 c.c.name = format!("{} {n}", base_name(c.c.kind));
             }
             c.spid = spid;
@@ -1325,24 +1349,30 @@ impl Application<'_> {
         else {
             return Ok(());
         };
-        let Some(pos) = bk.wb.control_anchor(from, c.spid) else {
+        let Some(pos) = bk.wb.doc().control_anchor(from, c.spid) else {
             return Ok(());
         };
         let base = base_name(c.c.kind);
-        let default = c.c.name == format!("{base} {}", bk.wb.legacy_shape_number(from, c.spid));
+        let default =
+            c.c.name == format!("{base} {}", bk.wb.doc().legacy_shape_number(from, c.spid));
         let was = c.spid;
-        c.spid = bk.wb.legacy_shape_new(to);
-        bk.wb.object_formula_copy((from, was), (to, c.spid), false);
+        c.spid = bk.wb.own_mut()?.doc_mut().legacy_shape_new(to);
+        bk.wb
+            .own_mut()?
+            .object_formula_copy((from, was), (to, c.spid), false);
         c.c.shape_id = c.spid;
         if default {
-            c.c.name = format!("{base} {}", bk.wb.legacy_shape_number(to, c.spid));
+            c.c.name = format!("{base} {}", bk.wb.doc().legacy_shape_number(to, c.spid));
         }
         c.under = bk
             .wb
+            .doc()
             .drawing(to)
             .map(|d| d.shapes.iter().map(|x| x.id).collect())
             .unwrap_or_default();
         bk.wb
+            .own_mut()?
+            .doc_mut()
             .control_anchor_put(to, c.spid, pos.shifted(by.0, by.1));
         let sc = bk.controls.entry(to).or_default();
         sc.next_uid += 1;

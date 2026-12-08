@@ -1,5 +1,6 @@
-use xlcalc::scenarios::{cells_of, Scenario, ScenarioCell, MAX_CHANGING_CELLS};
-use xlcalc::{CellAddr, Rect, SheetId, Value};
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_core::Value;
+use xlcalc_model::scenarios::{cells_of, Scenario, ScenarioCell, MAX_CHANGING_CELLS};
 use xlcalc_variant::{SafeArray, VarType, Variant};
 
 use crate::app::{unsupported, Application, BookId, Mode, Object};
@@ -24,9 +25,9 @@ fn today() -> String {
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let arith = (5 * doy + 2) / 153;
+    let d = doy - (153 * arith + 2) / 5 + 1;
+    let m = if arith < 10 { arith + 3 } else { arith - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
     format!("{m}/{d}/{y}")
 }
@@ -95,7 +96,7 @@ impl Application<'_> {
             .map(|(i, (row, col))| {
                 let value = match given.get(i) {
                     Some(v) => value_text(v)?,
-                    None => wb.scenario_text(CellAddr::new(sheet, row, col)),
+                    None => wb.read().scenario_text(CellAddr::new(sheet, row, col)),
                 };
                 Some(ScenarioCell { row, col, value })
             })
@@ -107,6 +108,7 @@ impl Application<'_> {
         Ok(self
             .book(b)?
             .wb
+            .doc()
             .scenarios(s)
             .map(|x| x.list.clone())
             .unwrap_or_default())
@@ -180,14 +182,20 @@ impl Application<'_> {
                     cells,
                     areas,
                 };
-                self.book_mut(b)?.wb.scenarios_mut(s).list.push(scenario);
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .doc_mut()
+                    .scenarios_mut(s)
+                    .list
+                    .push(scenario);
                 Ok(self.alloc(Object::Scenario(b, s, name)))
             }
             "Merge" => {
                 let src = self.merge_source(b, a.get(0))?;
                 let from = self.scenario_list(b, src)?;
                 let stamp = today();
-                let sheet = self.book_mut(b)?.wb.scenarios_mut(s);
+                let sheet = self.book_mut(b)?.wb.own_mut()?.doc_mut().scenarios_mut(s);
                 for mut sc in from {
                     if sheet.list.iter().any(|x| same_name(&x.name, &sc.name)) {
                         sc.name = format!("{} {stamp}", sc.name);
@@ -207,6 +215,7 @@ impl Application<'_> {
             Some(Variant::Bstr(name)) => self
                 .book(b)?
                 .wb
+                .model()
                 .sheet_by_name(name)
                 .map(|x| x.id)
                 .ok_or_else(failed),
@@ -220,14 +229,19 @@ impl Application<'_> {
 
     fn summary_label(&self, b: BookId, at: CellAddr) -> Result<String, OmError> {
         let wb = &self.book(b)?.wb;
-        let abs = format!("${}${}", xlcalc::col_to_letters(at.col), at.row + 1);
-        let names_cell = |d: &xlcalc::NameDef| {
-            let text = wb.name_refers_to(d);
+        let abs = format!(
+            "${}${}",
+            xlcalc_core::address::col_to_letters(at.col),
+            at.row + 1
+        );
+        let names_cell = |d: &xlcalc_model::workbook::NameDef| {
+            let text = wb.read().name_refers_to(d);
             let default = d.scope.unwrap_or(at.sheet);
-            matches!(crate::addr::parse_areas_text(wb, default, &text),
+            matches!(crate::addr::parse_areas_text(wb.read(), default, &text),
                 Some((sh, rects)) if sh == at.sheet && rects == [Rect::cell(at.row, at.col)])
         };
         Ok(wb
+            .model()
             .names()
             .iter()
             .find(|d| d.scope.is_none_or(|x| x == at.sheet) && names_cell(d))
@@ -252,6 +266,7 @@ impl Application<'_> {
             if results.is_empty() {
                 self.book_mut(b)?
                     .wb
+                    .own_mut()?
                     .set_active_sheet(s)
                     .map_err(crate::objects::edit_error)?;
                 return Ok(self.alloc(Object::Worksheet(b, s)));
@@ -263,6 +278,7 @@ impl Application<'_> {
         let run = self
             .book_mut(b)?
             .wb
+            .own_mut()?
             .run_scenario_summary(s, &results)
             .ok_or_else(failed)?;
         let list = self.scenario_list(b, s)?;
@@ -325,26 +341,30 @@ impl Application<'_> {
         let book = self.book_mut(b)?;
         let mut name = "Scenario Summary".to_string();
         let mut n = 1;
-        while book.wb.sheet_by_name(&name).is_some() {
+        while book.wb.model().sheet_by_name(&name).is_some() {
             n += 1;
             name = format!("Scenario Summary {n}");
         }
         let id = book
             .wb
+            .own_mut()?
             .add_sheet_before(&name, Some(s))
             .map_err(crate::objects::edit_error)?;
         for (r, c, v) in grid {
             if !v.is_blank() {
-                book.wb.set_value(CellAddr::new(id, r, c), v);
+                book.wb.own_mut()?.set_value(CellAddr::new(id, r, c), v);
             }
         }
 
-        book.wb.set_style_with(id, Rect::cell(0, 1), &|st| {
-            let mut st = st.clone();
-            st.font.bold = true;
-            st
-        });
         book.wb
+            .own_mut()?
+            .set_style_with(id, Rect::cell(0, 1), &|st| {
+                let mut st = st.clone();
+                st.font.bold = true;
+                st
+            });
+        book.wb
+            .own_mut()?
             .set_active_sheet(id)
             .map_err(crate::objects::edit_error)?;
         Ok(self.alloc(Object::Worksheet(b, s)))
@@ -356,12 +376,26 @@ impl Application<'_> {
         s: SheetId,
         results: &[CellAddr],
     ) -> Option<Result<Variant, OmError>> {
-        use xlcalc::pivot::{Ax, DataField, Orient, PivotCache, PivotTable};
-        let run = self.book_mut(b).ok()?.wb.run_scenario_pivot(s, results)?;
+        use xlcalc_model::workbook::pivot_data::{
+            Ax, DataField, Orient, PivotCache, PivotLayout, PivotTable,
+        };
+        let run = self
+            .book_mut(b)
+            .ok()?
+            .wb
+            .own_mut()
+            .ok()?
+            .run_scenario_pivot(s, results)?;
         let n = run.fields.len();
         let captions: Vec<String> = results
             .iter()
-            .map(|a| format!("${}${}", xlcalc::col_to_letters(a.col), a.row + 1))
+            .map(|a| {
+                format!(
+                    "${}${}",
+                    xlcalc_core::address::col_to_letters(a.col),
+                    a.row + 1
+                )
+            })
             .collect();
 
         let mut names: Vec<String> = run.fields.clone();
@@ -381,7 +415,7 @@ impl Application<'_> {
             .collect();
         let cache = PivotCache::from_records("", s, names, rows, |v| match v {
             Value::Text(t) => t.to_string(),
-            Value::Number(x) => xlcalc::format_general(*x),
+            Value::Number(x) => xlcalc_core::number::format_general(*x),
             _ => String::new(),
         });
         let funcs: Vec<_> = (0..results.len())
@@ -394,15 +428,20 @@ impl Application<'_> {
         };
         let mut sheet_name = "Scenario PivotTable".to_string();
         let mut k = 1;
-        while book.wb.sheet_by_name(&sheet_name).is_some() {
+        while book.wb.model().sheet_by_name(&sheet_name).is_some() {
             k += 1;
             sheet_name = format!("Scenario PivotTable {k}");
         }
-        let id = match book.wb.add_sheet_before(&sheet_name, Some(s)) {
+        let id = match book
+            .wb
+            .own_mut()
+            .ok()?
+            .add_sheet_before(&sheet_name, Some(s))
+        {
             Ok(id) => id,
             Err(e) => return Some(Err(crate::objects::edit_error(e))),
         };
-        let pv = book.wb.pivots_mut();
+        let pv = &mut book.wb.own_mut().ok()?.doc_mut().pivots;
         pv.caches.push(cache);
         let ci = pv.caches.len() - 1;
         let mut tname = "PivotTable1".to_string();
@@ -415,7 +454,7 @@ impl Application<'_> {
             k += 1;
             tname = format!("PivotTable{k}");
         }
-        let mut t = PivotTable::new(&tname, ci, nfields, id, n as u32 + 1, 0);
+        let mut t = PivotTable::create(&tname, ci, nfields);
         for g in 0..n {
             t.fields[g].orient = Orient::Page;
             t.pages.push(g);
@@ -436,12 +475,18 @@ impl Application<'_> {
         }
         t.row_grand = false;
         t.col_grand = false;
-        pv.tables.push(t);
-        let ti = pv.tables.len() - 1;
-        let done = book
+        let ti = book
             .wb
-            .pivot_update(ti)
-            .and_then(|()| book.wb.set_active_sheet(id))
+            .own_mut()
+            .ok()?
+            .pivot_add(t, PivotLayout::at(id, n as u32 + 1, 0));
+        let done = xlcalc_commands::pivot::pivot_update(book.wb.own_mut().ok()?, ti)
+            .and_then(|()| {
+                book.wb
+                    .own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .set_active_sheet(id)
+            })
             .map_err(crate::objects::edit_error);
         Some(done.map(|()| self.alloc(Object::Worksheet(b, s))))
     }
@@ -463,7 +508,15 @@ impl Application<'_> {
         i: usize,
         f: impl FnOnce(&mut Scenario),
     ) -> Result<Variant, OmError> {
-        if let Some(x) = self.book_mut(b)?.wb.scenarios_mut(s).list.get_mut(i) {
+        if let Some(x) = self
+            .book_mut(b)?
+            .wb
+            .own_mut()?
+            .doc_mut()
+            .scenarios_mut(s)
+            .list
+            .get_mut(i)
+        {
             f(x);
         }
         Ok(Variant::Empty)
@@ -567,11 +620,11 @@ impl Application<'_> {
                     .ok_or_else(|| unable_to_get("Values", class))
             }
             ("Show", _) => {
-                self.book_mut(b)?.wb.show_scenario(s, i);
+                self.book_mut(b)?.wb.own_mut()?.show_scenario(s, i);
                 Ok(Variant::Bool(true))
             }
             ("Delete", _) => {
-                let sheet = self.book_mut(b)?.wb.scenarios_mut(s);
+                let sheet = self.book_mut(b)?.wb.own_mut()?.doc_mut().scenarios_mut(s);
                 sheet.list.remove(i);
                 let gone = u32::try_from(i).unwrap_or(u32::MAX);
                 for slot in [&mut sheet.current, &mut sheet.show] {

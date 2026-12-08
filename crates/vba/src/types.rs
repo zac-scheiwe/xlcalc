@@ -331,8 +331,8 @@ pub fn date_serial(y: i64, m: i64, d: i64) -> f64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
+    let arith = (m + 9) % 12;
+    let doy = (153 * arith + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
     (days + 25569) as f64

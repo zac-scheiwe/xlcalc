@@ -1,4 +1,4 @@
-use xlcalc::{Array, Value, XlError};
+use xlcalc_core::{Array, Value, XlError};
 
 use crate::args::ansi_bytes_lossy;
 use crate::xloper::{error_code, error_from_code, ERR_NA};
@@ -97,14 +97,14 @@ impl Alloc {
         }
     }
 
-    pub fn sref(&mut self, r: xlcalc::Rect) -> Xloper {
+    pub fn sref(&mut self, r: xlcalc_core::address::Rect) -> Xloper {
         match rect_words(r) {
             Some(w) => Xloper::with(1 | (w << 16), 0, SREF),
             None => Xloper::error(23),
         }
     }
 
-    pub fn mref(&mut self, rects: &[xlcalc::Rect], sheet: u32) -> Xloper {
+    pub fn mref(&mut self, rects: &[xlcalc_core::address::Rect], sheet: u32) -> Xloper {
         let mut words = vec![0u64; (2 + 6 * rects.len()).div_ceil(8) + 1];
         let bytes = words.as_mut_ptr().cast::<u8>();
 
@@ -124,7 +124,7 @@ impl Alloc {
     }
 }
 
-fn rect_words(r: xlcalc::Rect) -> Option<u64> {
+fn rect_words(r: xlcalc_core::address::Rect) -> Option<u64> {
     if r.r1 > 65535 || r.c1 > 255 {
         return None;
     }
@@ -136,9 +136,9 @@ fn rect_words(r: xlcalc::Rect) -> Option<u64> {
     )
 }
 
-unsafe fn read_rect(p: *const u8) -> xlcalc::Rect {
+unsafe fn read_rect(p: *const u8) -> xlcalc_core::address::Rect {
     let w = |o: usize| u32::from(p.add(o).cast::<u16>().read_unaligned());
-    xlcalc::Rect {
+    xlcalc_core::address::Rect {
         r0: w(0),
         r1: w(2),
         c0: u32::from(*p.add(4)),
@@ -146,7 +146,7 @@ unsafe fn read_rect(p: *const u8) -> xlcalc::Rect {
     }
 }
 
-pub unsafe fn first_rect(x: &Xloper) -> Option<(xlcalc::Rect, u32)> {
+pub unsafe fn first_rect(x: &Xloper) -> Option<(xlcalc_core::address::Rect, u32)> {
     match x.kind() {
         SREF => Some((read_rect(x.val.as_ptr().cast::<u8>().add(2)), 0)),
         REF => {
@@ -160,7 +160,7 @@ pub unsafe fn first_rect(x: &Xloper) -> Option<(xlcalc::Rect, u32)> {
     }
 }
 
-pub unsafe fn rects(x: &Xloper) -> Option<(Vec<xlcalc::Rect>, u32)> {
+pub unsafe fn rects(x: &Xloper) -> Option<(Vec<xlcalc_core::address::Rect>, u32)> {
     match x.kind() {
         SREF => Some((vec![read_rect(x.val.as_ptr().cast::<u8>().add(2))], 0)),
         REF => {

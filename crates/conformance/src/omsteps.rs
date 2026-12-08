@@ -7,9 +7,32 @@ use xlcalc_variant::{Decimal, HResult, ObjectId, SafeArray, VarType, Variant};
 
 use super::{Outcome, Tally};
 
-thread_local! {
-    static SHEETS_IN_NEW: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
-    static FRESH_SHEET_BASE: std::cell::Cell<u32> = const { std::cell::Cell::new(2) };
+pub struct ScenarioCx<'a> {
+    pub harness: &'a super::Harness,
+
+    pub sheets_in_new: u32,
+
+    pub fresh_sheet_base: u32,
+}
+
+pub struct OmSlot<'c> {
+    cx: &'c ScenarioCx<'c>,
+    session: Option<OmSession>,
+}
+
+impl<'c> OmSlot<'c> {
+    pub fn new(cx: &'c ScenarioCx<'c>) -> OmSlot<'c> {
+        OmSlot { cx, session: None }
+    }
+
+    pub fn start_fresh(&mut self, wb: &mut Workbook) {
+        self.session = Some(OmSession::fresh(wb, self.cx));
+    }
+
+    pub fn session(&mut self, wb: &mut Workbook) -> &mut OmSession {
+        let cx = self.cx;
+        self.session.get_or_insert_with(|| OmSession::new(wb, cx))
+    }
 }
 
 pub struct OmSession {
@@ -346,37 +369,35 @@ fn parse_args(body: &str) -> Option<Vec<Variant>> {
 }
 
 impl OmSession {
-    pub fn set_sheets_in_new(n: u32) {
-        SHEETS_IN_NEW.with(|c| c.set(n));
+    pub fn new(wb: &mut Workbook, cx: &ScenarioCx<'_>) -> OmSession {
+        OmSession::with_numbers(wb, &[], false, cx)
     }
 
-    pub fn set_fresh_sheet_base(n: u32) {
-        FRESH_SHEET_BASE.with(|c| c.set(n));
+    pub fn fresh(wb: &mut Workbook, cx: &ScenarioCx<'_>) -> OmSession {
+        OmSession::with_numbers(wb, &Application::AUTOMATION_BOOK_NUMBERS, true, cx)
     }
 
-    pub fn new(wb: &mut Workbook) -> OmSession {
-        OmSession::with_numbers(wb, &[], false)
-    }
-
-    pub fn fresh(wb: &mut Workbook) -> OmSession {
-        OmSession::with_numbers(wb, &Application::AUTOMATION_BOOK_NUMBERS, true)
-    }
-
-    fn with_numbers(wb: &mut Workbook, reserved: &[u32], fresh: bool) -> OmSession {
-        let sheets = wb.sheet_count() as u32;
+    fn with_numbers(
+        wb: &mut Workbook,
+        reserved: &[u32],
+        fresh: bool,
+        cx: &ScenarioCx<'_>,
+    ) -> OmSession {
+        let sheets = wb.model().sheet_count() as u32;
         let mut app = Application::new();
-        let out = super::filesteps::new_out_dir();
+        let out = super::filesteps::new_out_dir(cx.harness);
         app.set_file_system(Box::new(super::filesteps::OutFs::new(out.clone())));
+        app.set_directory(super::REPLAY_DIRECTORY);
         app.reserve_book_numbers(reserved);
         app.set_host(Box::new(RunnerHost));
         let book = app.add_workbook(std::mem::replace(wb, Workbook::empty()));
         app.swap_engine(book, wb);
 
         if fresh && sheets >= 2 {
-            app.set_next_sheet_number(book, sheets + FRESH_SHEET_BASE.with(std::cell::Cell::get));
+            app.set_next_sheet_number(book, sheets + cx.fresh_sheet_base);
         }
 
-        app.set_sheets_in_new_workbook(SHEETS_IN_NEW.with(std::cell::Cell::get));
+        app.set_sheets_in_new_workbook(cx.sheets_in_new);
 
         for name in ["DisplayAlerts", "ScreenUpdating", "EnableEvents"] {
             let _ = app.invoke(app.handle(), name, Call::PUT, &[Variant::Bool(false)], &[]);
@@ -477,7 +498,7 @@ pub enum Arg {
 }
 
 pub fn call(
-    om: &mut Option<OmSession>,
+    om: &mut OmSlot<'_>,
     wb: &mut Workbook,
     path: &str,
     member: &str,
@@ -489,14 +510,14 @@ pub fn call(
 }
 
 pub fn call_args(
-    om: &mut Option<OmSession>,
+    om: &mut OmSlot<'_>,
     wb: &mut Workbook,
     path: &str,
     member: &str,
     call_flags: u16,
     args: &[Arg],
 ) -> Result<Variant, String> {
-    let session = om.get_or_insert_with(|| OmSession::new(wb));
+    let session = om.session(wb);
     session.app.swap_engine(session.book, wb);
     let result = (|| {
         let target = session

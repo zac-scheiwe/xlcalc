@@ -1,4 +1,4 @@
-use xlcalc::{Rect, SheetId};
+use xlcalc_core::address::{Rect, SheetId};
 use xlcalc_variant::Variant;
 
 use crate::app::{Application, BookId, Mode, Object};
@@ -64,13 +64,13 @@ impl Application<'_> {
     fn note_box(&self, b: BookId, s: SheetId, row: u32, col: u32) -> Result<(f64, f64), OmError> {
         let wb = &self.book(b)?.wb;
         let pt = |emu: i64| emu as f64 / EMU_PT;
-        let total_w = pt(wb.col_left_emu(s, crate::addr::max_cols()));
-        let total_h = pt(wb.row_top_emu(s, crate::addr::max_rows()));
-        let mut left = pt(wb.col_left_emu(s, col + 1)) + 7.5;
+        let total_w = pt(wb.model().col_left_emu(s, self.grid.cols()));
+        let total_h = pt(wb.model().row_top_emu(s, self.grid.rows()));
+        let mut left = pt(wb.model().col_left_emu(s, col + 1)) + 7.5;
         if left + BOX_W > total_w {
             left = total_w - BOX_W - 55.5;
         }
-        let top = (pt(wb.row_top_emu(s, row)) - 5.0)
+        let top = (pt(wb.model().row_top_emu(s, row)) - 5.0)
             .max(1.0)
             .min(total_h - BOX_H - 10.0);
         Ok((left, top))
@@ -88,6 +88,7 @@ impl Application<'_> {
         let ((row, col), note) = self
             .book(b)?
             .wb
+            .doc()
             .note_by_id(s, id)
             .map(|(k, n)| (k, n.clone()))
             .ok_or_else(OmError::object_required)?;
@@ -103,7 +104,7 @@ impl Application<'_> {
         let key = (b, s, id);
         let st = self.comment_shapes.get(&key).cloned().unwrap_or_default();
         if m.name == "Delete" {
-            self.book_mut(b)?.wb.note_remove(s, id);
+            self.book_mut(b)?.wb.own_mut()?.doc_mut().note_remove(s, id);
             self.comment_shapes.remove(&key);
             return Ok(Variant::Empty);
         }
@@ -120,16 +121,17 @@ impl Application<'_> {
             })))
         };
         let cell_at = |this: &mut Self, x: f64, y: f64| -> Result<Variant, OmError> {
-            let an = this
-                .book(b)?
-                .wb
-                .xy_anchor(s, (x * EMU_PT) as i64, (y * EMU_PT) as i64);
+            let an =
+                this.book(b)?
+                    .wb
+                    .model()
+                    .xy_anchor(s, (x * EMU_PT) as i64, (y * EMU_PT) as i64);
             this.new_range(b, s, Rect::cell(an.row, an.col), Mode::Cells)
         };
         let shape_id = i32::try_from(note.spid).unwrap_or(0);
         match m.name {
             "Name" => {
-                let n = self.book(b)?.wb.legacy_shape_number(s, note.spid);
+                let n = self.book(b)?.wb.doc().legacy_shape_number(s, note.spid);
                 Ok(Variant::Bstr(format!("Comment {n}")))
             }
             "Left" => Ok(Variant::R4(left as f32)),

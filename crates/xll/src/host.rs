@@ -1,7 +1,6 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{HSTRING, PCSTR};
@@ -9,9 +8,9 @@ use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LoadLibraryExW, LoadLibraryW, LOAD_WITH_ALTERED_SEARCH_PATH,
 };
-use xlcalc::{
-    Arg, CallContext, CellAddr, FunctionHost, ParamKind, RuntimeError, Signature, Value, XlError,
-};
+use xlcalc_calc::host::{Arg, CallContext, FunctionHost, ParamKind, RuntimeError, Signature};
+use xlcalc_core::address::CellAddr;
+use xlcalc_core::{Value, XlError};
 
 use crate::args::{self, Arena};
 use crate::dyncall;
@@ -68,30 +67,29 @@ impl Drop for Inner {
     }
 }
 
-static NEXT_HANDLE: AtomicU32 = AtomicU32::new(0);
-
-static LATE: LazyLock<(Mutex<HashMap<u64, Value>>, Condvar)> =
-    LazyLock::new(|| (Mutex::new(HashMap::new()), Condvar::new()));
-
 const ASYNC_WAIT: Duration = Duration::from_secs(5);
 
 pub(crate) fn deliver_late(handle: u64, value: Value) {
-    LATE.0
+    crate::abi_state::LATE
+        .0
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(handle, value);
-    LATE.1.notify_all();
+    crate::abi_state::LATE.1.notify_all();
 }
 
 fn wait_late(handle: u64) -> Option<Value> {
     let deadline = Instant::now() + ASYNC_WAIT;
-    let mut map = LATE.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = crate::abi_state::LATE
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(v) = map.remove(&handle) {
             return Some(v);
         }
         let left = deadline.checked_duration_since(Instant::now())?;
-        map = LATE
+        map = crate::abi_state::LATE
             .1
             .wait_timeout(map, left)
             .unwrap_or_else(|e| e.into_inner())
@@ -135,7 +133,7 @@ impl Inner {
 
 pub(crate) struct Frame {
     pub inner: Arc<Inner>,
-    pub wb: Option<*const xlcalc::Workbook>,
+    pub wb: Option<*const xlcalc_calc::host::BookRef<'static>>,
     pub caller: Option<CellAddr>,
 
     pub keep: Vec<Alloc>,
@@ -149,26 +147,22 @@ pub(crate) struct Frame {
     pub used_rtd: bool,
 }
 
-thread_local! {
-    pub(crate) static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
-}
-
 struct FrameGuard;
 
 impl FrameGuard {
     fn push(frame: Frame) -> FrameGuard {
-        FRAMES.with(|f| f.borrow_mut().push(frame));
+        crate::abi_state::FRAMES.with(|f| f.borrow_mut().push(frame));
         FrameGuard
     }
 
     fn finish(self) -> Option<Value> {
-        FRAMES.with(|f| f.borrow().last().and_then(|x| x.async_result.clone()))
+        crate::abi_state::FRAMES.with(|f| f.borrow().last().and_then(|x| x.async_result.clone()))
     }
 }
 
 impl Drop for FrameGuard {
     fn drop(&mut self) {
-        FRAMES.with(|f| {
+        crate::abi_state::FRAMES.with(|f| {
             f.borrow_mut().pop();
         });
     }
@@ -225,7 +219,11 @@ impl XllHost {
         Ok(host)
     }
 
-    fn frame(&self, wb: Option<*const xlcalc::Workbook>, caller: Option<CellAddr>) -> FrameGuard {
+    fn frame(
+        &self,
+        wb: Option<*const xlcalc_calc::host::BookRef<'static>>,
+        caller: Option<CellAddr>,
+    ) -> FrameGuard {
         FrameGuard::push(Frame {
             inner: self.inner.clone(),
             wb,
@@ -320,6 +318,7 @@ impl XllHost {
     }
 }
 
+impl xlcalc_model::workbook::HostNames for XllHost {}
 impl FunctionHost for XllHost {
     fn signature(&self, name: &str) -> Option<Signature> {
         let (_, sig) = self.func(name)?;
@@ -343,14 +342,15 @@ impl FunctionHost for XllHost {
             return Ok(Value::Error(XlError::VALUE));
         }
         let view = cx.view();
-        let wb = view.workbook();
+        let wb = view.book();
         let caller = view.caller();
         let mut arena = Arena::default();
         let mut slots: Vec<u64> = Vec::with_capacity(sig.args.len());
         for (i, ty) in sig.args.iter().enumerate() {
             let arg = args.get(i).unwrap_or(&Arg::Missing);
             if *ty == Ty::AsyncHandle {
-                let handle = u64::from(NEXT_HANDLE.fetch_add(1, Ordering::SeqCst)) + 1;
+                let handle =
+                    u64::from(crate::abi_state::NEXT_HANDLE.fetch_add(1, Ordering::SeqCst)) + 1;
                 slots.push(arena.async_handle(handle));
                 continue;
             }
@@ -368,15 +368,18 @@ impl FunctionHost for XllHost {
             }
         }
         let handle = arena.handle();
-        let guard = self.frame(Some(wb as *const _), Some(caller));
-        FRAMES.with(|f| {
+        let guard = self.frame(
+            Some(std::ptr::from_ref(&wb).cast::<xlcalc_calc::host::BookRef<'static>>()),
+            Some(caller),
+        );
+        crate::abi_state::FRAMES.with(|f| {
             if let Some(top) = f.borrow_mut().last_mut() {
                 top.async_handle = handle;
                 top.macro_sheet = sig.macro_sheet;
             }
         });
         let r = unsafe { dyncall::call(address, &slots) };
-        if FRAMES.with(|f| f.borrow().last().is_some_and(|x| x.used_rtd)) {
+        if crate::abi_state::FRAMES.with(|f| f.borrow().last().is_some_and(|x| x.used_rtd)) {
             cx.set_volatile(true);
         }
         let value = match sig.ret {
@@ -395,7 +398,7 @@ impl XllHost {
         &self,
         ty: Ty,
         r: dyncall::Returned,
-        wb: &xlcalc::Workbook,
+        wb: xlcalc_calc::host::BookRef<'_>,
         caller: CellAddr,
     ) -> Value {
         match ty {

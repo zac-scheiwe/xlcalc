@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use xlcalc::{CellAddr, SheetId, Value, Workbook};
+use xlcalc::Workbook;
+use xlcalc_core::address::{CellAddr, SheetId};
+use xlcalc_core::Value;
 use xlcalc_xll::XllHost;
 
 fn testxll() -> Option<String> {
@@ -42,7 +44,7 @@ fn a1(sheet: u32) -> CellAddr {
 fn shown(wb: &mut Workbook, at: CellAddr, formula: &str) -> String {
     wb.set_formula(at, formula)
         .unwrap_or_else(|e| panic!("{formula}: {e:?}"));
-    wb.display_text(at)
+    wb.book().display_text(at)
 }
 
 const OPEN: &[&str] = &["=XlcArr()"];
@@ -56,7 +58,7 @@ fn functions_follow_excel() {
     let host = XllHost::load(&path).expect("the test XLL loads");
     let mut wb = Workbook::new();
     wb.set_function_host(Some(Arc::new(host.clone())));
-    let first = wb.active_sheet();
+    let first = wb.model().active_sheet();
     let at = a1(first.0);
     wb.set_value(
         CellAddr {
@@ -144,20 +146,20 @@ fn registration_events_and_volatility(host: &XllHost) {
     assert!(names.iter().any(|n| n == "XLCTYPE"));
     let mut wb = Workbook::new();
     wb.set_function_host(Some(Arc::new(host.clone())));
-    let at = a1(wb.active_sheet().0);
+    let at = a1(wb.model().active_sheet().0);
     let row = |r: u32| CellAddr { row: r, ..at };
     wb.set_formula(row(0), "=XlcVol()").unwrap();
     wb.set_formula(row(1), "=XlcType(1)").unwrap();
     wb.set_formula(row(2), "=XlcCalcEnds()").unwrap();
-    let before = wb.display_text(row(0)).parse::<f64>().unwrap();
+    let before = wb.book().display_text(row(0)).parse::<f64>().unwrap();
     wb.recalc();
-    let after = wb.display_text(row(0)).parse::<f64>().unwrap();
+    let after = wb.book().display_text(row(0)).parse::<f64>().unwrap();
     assert_eq!(after, before + 1.0, "a volatile function is called again");
-    assert_eq!(wb.display_text(row(1)), "num:1");
-    let ends = wb.display_text(row(2)).parse::<f64>().unwrap();
+    assert_eq!(wb.book().display_text(row(1)), "num:1");
+    let ends = wb.book().display_text(row(2)).parse::<f64>().unwrap();
     host.fire_event(1);
     wb.set_formula(row(2), "=XlcCalcEnds()").unwrap();
-    let ends_after = wb.display_text(row(2)).parse::<f64>().unwrap();
+    let ends_after = wb.book().display_text(row(2)).parse::<f64>().unwrap();
     assert!(
         ends_after > ends,
         "the calculation-ended event reaches the library"
@@ -181,7 +183,7 @@ fn function_numbers_follow_excel() {
     let host = XllHost::load(&path).expect("the test XLL loads");
     let mut wb = Workbook::new();
     wb.set_function_host(Some(Arc::new(host.clone())));
-    let first = wb.active_sheet();
+    let first = wb.model().active_sheet();
     let at = a1(first.0);
     for (row, col, v) in [
         (0, 1, Value::Number(1.5)),
@@ -273,7 +275,7 @@ fn returned_references_add_no_dependency() {
         };
         let mut wb = Workbook::new();
         wb.set_function_host(Some(Arc::new(host.clone())));
-        let s1 = wb.active_sheet();
+        let s1 = wb.model().active_sheet();
         let other = wb.add_sheet("Other").unwrap();
         let cell = |sheet: SheetId, row: u32, col: u32| CellAddr { sheet, row, col };
         wb.set_value(cell(s1, 0, 1), Value::Number(5.0));
@@ -281,7 +283,7 @@ fn returned_references_add_no_dependency() {
         wb.set_value(cell(other, 0, 1), Value::Number(50.0));
         let at = cell(s1, 0, 0);
         wb.set_legacy_input(at, formula).unwrap();
-        let before = wb.display_text(at);
+        let before = wb.book().display_text(at);
         let (target, new) = if formula.contains("\"Other\"") {
             (cell(other, 0, 1), 70.0)
         } else if formula.contains("(1,1)") {
@@ -290,9 +292,9 @@ fn returned_references_add_no_dependency() {
             (cell(s1, 0, 1), 7.0)
         };
         wb.set_value(target, Value::Number(new));
-        let edited = wb.display_text(at);
+        let edited = wb.book().display_text(at);
         wb.full_recalc();
-        let full = wb.display_text(at);
+        let full = wb.book().display_text(at);
         for (got, want, what) in [
             (before, field("before"), "before"),
             (edited, field("afterEdit"), "after the edit"),
@@ -317,7 +319,7 @@ fn other_threads_follow_excel() {
     let mut bad = Vec::new();
     let mut wb = Workbook::new();
     wb.set_function_host(Some(Arc::new(host)));
-    let at = a1(wb.active_sheet().0);
+    let at = a1(wb.model().active_sheet().0);
     let mut check = |wb: &mut Workbook, formula: &str, want: &str| {
         let got = shown(wb, at, formula);
         if got != want {
@@ -347,7 +349,7 @@ fn other_threads_follow_excel() {
     };
     wb.set_formula(c1, "=XlcAsyncLater(300,5)").unwrap();
     wb.set_formula(c2, "=C1+1").unwrap();
-    assert_eq!(wb.display_text(c2), "11");
+    assert_eq!(wb.book().display_text(c2), "11");
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
@@ -360,7 +362,7 @@ fn macro_numbers_with_operands_follow_excel() {
     let host = XllHost::load(&path).expect("the test XLL loads");
     let mut wb = Workbook::new();
     wb.set_function_host(Some(Arc::new(host.clone())));
-    let first = wb.active_sheet();
+    let first = wb.model().active_sheet();
     let at = a1(first.0);
     for (row, col, v) in [
         (0, 1, Value::Number(1.5)),
@@ -412,7 +414,7 @@ fn macro_answers_use_the_workbook_name() {
     let host = XllHost::load(&path).expect("the test XLL loads");
     let mut wb = Workbook::new();
     wb.set_function_host(Some(Arc::new(host.clone())));
-    let first = wb.active_sheet();
+    let first = wb.model().active_sheet();
     let at = a1(first.0);
     let golden = include_str!("../../../conformance/com/xll_probe12.golden.txt");
     let mut bad = Vec::new();
@@ -423,16 +425,16 @@ fn macro_answers_use_the_workbook_name() {
         };
         let (label, formula) = head.split_once(' ').unwrap();
         match label {
-            "new" => wb.set_book_name("Book2"),
-            "saved" => wb.set_book_name("pbook.xlsx"),
-            "xlsm" => wb.set_book_name("other book.xlsm"),
+            "new" => wb.doc_mut().set_book_name("Book2"),
+            "saved" => wb.doc_mut().set_book_name("pbook.xlsx"),
+            "xlsm" => wb.doc_mut().set_book_name("other book.xlsm"),
             "renamed" => {
                 wb.rename_sheet(first, "My Sheet").unwrap();
             }
             "second" => {
                 wb.rename_sheet(first, "Sheet1").unwrap();
-                wb.set_book_name("Book3");
-                wb.set_session_books(
+                wb.doc_mut().set_book_name("Book3");
+                wb.model().set_session_books(
                     vec!["other book.xlsm".into(), "Book3".into()],
                     vec!["Book3".into(), "other book.xlsm".into()],
                 );
@@ -462,7 +464,7 @@ fn macro_functions_list_the_open_books() {
     let host = XllHost::load(&path).expect("the test XLL loads");
     let mut wb = Workbook::new();
     wb.set_function_host(Some(Arc::new(host.clone())));
-    let at = a1(wb.active_sheet().0);
+    let at = a1(wb.model().active_sheet().0);
     let golden = include_str!("../../../conformance/com/xll_probe13.golden.txt");
     let mut bad = Vec::new();
     let mut seen = 0;
@@ -490,9 +492,10 @@ fn macro_functions_list_the_open_books() {
         } else {
             "Book3"
         };
-        wb.set_book_name(own);
+        wb.doc_mut().set_book_name(own);
         let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        wb.set_session_books(strings(docs), strings(windows));
+        wb.model()
+            .set_session_books(strings(docs), strings(windows));
 
         let want = want.strip_suffix(']').unwrap_or(want).trim_end_matches('|');
         seen += 1;
@@ -517,7 +520,7 @@ fn dispatch_classes_follow_excel() {
     let host = XllHost::load(&path).expect("the test XLL loads");
     let mut wb = Workbook::new();
     wb.set_function_host(Some(Arc::new(host.clone())));
-    let first = wb.active_sheet();
+    let first = wb.model().active_sheet();
 
     wb.add_sheet("Sheet2").expect("a second sheet");
     let at = a1(first.0);
@@ -594,7 +597,7 @@ fn operand_kinds_follow_excel() {
     let host = XllHost::load(&path).expect("the test XLL loads");
     let mut wb = Workbook::new();
     wb.set_function_host(Some(Arc::new(host.clone())));
-    let first = wb.active_sheet();
+    let first = wb.model().active_sheet();
 
     wb.add_sheet("Sheet2").expect("a second sheet");
     let at = a1(first.0);
@@ -658,7 +661,7 @@ fn sheet_name_follows_excel() {
     let host = XllHost::load(&path).expect("the test XLL loads");
     let mut wb = Workbook::new();
     wb.set_function_host(Some(Arc::new(host.clone())));
-    let first = wb.active_sheet();
+    let first = wb.model().active_sheet();
     let at = a1(first.0);
     let golden = include_str!("../../../conformance/com/xll_probe16.golden.txt");
     let mut bad = Vec::new();
@@ -669,15 +672,15 @@ fn sheet_name_follows_excel() {
         };
         let (label, formula) = head.split_once(' ').unwrap();
         match label {
-            "new" => wb.set_book_name("Book5"),
-            "saved" => wb.set_book_name("pbook.xlsx"),
-            "xlsm" => wb.set_book_name("other book.xlsm"),
+            "new" => wb.doc_mut().set_book_name("Book5"),
+            "saved" => wb.doc_mut().set_book_name("pbook.xlsx"),
+            "xlsm" => wb.doc_mut().set_book_name("other book.xlsm"),
             "renamed" => {
                 wb.rename_sheet(first, "My Sheet").unwrap();
             }
             "second" => {
                 wb.rename_sheet(first, "Sheet1").unwrap();
-                wb.set_book_name("Book6");
+                wb.doc_mut().set_book_name("Book6");
             }
             _ => unreachable!("{label}"),
         }

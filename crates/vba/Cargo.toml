@@ -7,7 +7,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
-xlcalc.workspace = true
+xlcalc-core.workspace = true
+xlcalc-numfmt.workspace = true
 xlcalc-variant = { path = "../variant" }
 xlcalc-stack.workspace = true
 chrono.workspace = true

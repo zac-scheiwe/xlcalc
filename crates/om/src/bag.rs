@@ -1,7 +1,9 @@
+mod fmt;
+
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use xlcalc::drawing::{Bag, BagVal};
+use xlcalc_model::drawing::{Bag, BagVal};
 use xlcalc_variant::Variant;
 
 use crate::app::{coerce_put, Application};
@@ -133,7 +135,7 @@ fn text_put_rule(member: &str, bv: &BagVal) -> Option<Result<Option<BagVal>, Fai
     }
 }
 
-fn rotation_is_first_slice(c: &xlcalc::drawing::Chart) -> bool {
+fn rotation_is_first_slice(c: &xlcalc_model::drawing::Chart) -> bool {
     crate::chartparts::chart_group_count(c) == 1
         && c.series
             .iter()
@@ -342,46 +344,6 @@ fn tokens(line: &str) -> Vec<String> {
     out
 }
 
-type ShadowPreset = (i32, f64, f64, f64, i32, f64, i32, f32);
-
-const SHADOW_PRESETS: [ShadowPreset; 35] = [
-    (9, 5.0, 107763.0, -8100000.0, -2, 100.0, 0, 0.5_f32),
-    (10, 5.0, 107763.0, -8100000.0, -2, 100.0, 0, 0.5_f32),
-    (11, 5.0, 0.0, 0.0, -2, 100.0, 0, 0.5_f32),
-    (12, 5.0, 0.0, 0.0, -2, 100.0, 0, 0.5_f32),
-    (13, 5.0, 53882.0, -8100000.0, -2, 100.0, 0, 0.5_f32),
-    (14, 5.0, 35921.0, 2700000.0, -2, 100.0, 0, 0.5_f32),
-    (15, 5.0, 0.0, 0.0, -2, 100.0, 0, 0.5_f32),
-    (16, 5.0, 0.0, 0.0, -2, 100.0, 0, 0.5_f32),
-    (17, 5.0, 17961.0, 2700000.0, -2, 100.0, 0, 0.5_f32),
-    (18, 5.0, 17961.0, -8100000.0, -2, 100.0, 0, 0.5_f32),
-    (19, 5.0, 0.0, 0.0, -2, 100.0, 0, 0.5_f32),
-    (20, 5.0, 0.0, 0.0, -2, 100.0, 0, 0.5_f32),
-    (21, 4.0, 38100.0, 2700000.0, -1, 100.0, 2, 0.6_f32),
-    (22, 4.0, 38100.0, 5400000.0, -1, 100.0, 2, 0.6_f32),
-    (23, 4.0, 38100.0, 8100000.0, -1, 100.0, 2, 0.6_f32),
-    (24, 4.0, 38100.0, 0.0, -1, 100.0, 2, 0.6_f32),
-    (25, 5.0, 0.0, 0.0, -1, 102.0, 2, 0.6_f32),
-    (26, 4.0, 38100.0, 10800000.0, -1, 100.0, 2, 0.6_f32),
-    (27, 4.0, 38100.0, -2700000.0, -1, 100.0, 2, 0.6_f32),
-    (28, 4.0, 38100.0, 16200000.0, -1, 100.0, 2, 0.6_f32),
-    (29, 4.0, 38100.0, -8100000.0, -1, 100.0, 2, 0.6_f32),
-    (30, 5.0, 50800.0, -8100000.0, -2, 100.0, 1, 0.5_f32),
-    (31, 5.0, 50800.0, 16200000.0, -2, 100.0, 1, 0.5_f32),
-    (32, 5.0, 50800.0, -2700000.0, -2, 100.0, 1, 0.5_f32),
-    (33, 5.0, 50800.0, 10800000.0, -2, 100.0, 1, 0.5_f32),
-    (34, 9.0, 0.0, 0.0, -2, 100.0, 1, 0.0_f32),
-    (35, 5.0, 50800.0, 0.0, -2, 100.0, 1, 0.5_f32),
-    (36, 5.0, 50800.0, 8100000.0, -2, 100.0, 1, 0.5_f32),
-    (37, 5.0, 50800.0, 5400000.0, -2, 100.0, 1, 0.5_f32),
-    (38, 5.0, 50800.0, 2700000.0, -2, 100.0, 1, 0.5_f32),
-    (39, 6.0, 0.0, -8100000.0, -1, 100.0, 2, 0.8_f32),
-    (40, 6.0, 0.0, -2700000.0, -1, 100.0, 2, 0.8_f32),
-    (41, 12.0, 317500.0, 5400000.0, -1, 90.0, 2, 0.85_f32),
-    (42, 6.0, 12700.0, 8100000.0, -1, 100.0, 2, 0.8_f32),
-    (43, 6.0, 12700.0, 2700000.0, -1, 100.0, 2, 0.8_f32),
-];
-
 fn materialized() -> &'static HashMap<String, Vec<(String, BagVal)>> {
     static T: OnceLock<HashMap<String, Vec<(String, BagVal)>>> = OnceLock::new();
     T.get_or_init(|| {
@@ -554,7 +516,7 @@ impl Application<'_> {
             }),
             Store::Shape(r) => {
                 let wb = &mut self.book_mut(r.book)?.wb;
-                if let Some(s) = wb.drawing_mut(r.sheet).get_mut(r.id) {
+                if let Some(s) = wb.own_mut()?.doc_mut().drawing_mut(r.sheet).get_mut(r.id) {
                     f(&mut s.props.bag);
                 }
                 Ok(())
@@ -566,50 +528,19 @@ impl Application<'_> {
         }
     }
 
-    fn shadow_offset_get(&self, st: &Store, slot: &str, x: bool) -> Result<Option<f64>, OmError> {
-        let (Some(BagVal::D(dist)), Some(BagVal::D(dir))) = (
-            self.bag_read(st, &format!("{slot}.#dist"))?,
-            self.bag_read(st, &format!("{slot}.#dir"))?,
-        ) else {
-            return Ok(None);
+    fn materialize(&mut self, st: &Store, key: &str, slot: &str) -> Result<(), OmError> {
+        let Some(vals) = materialized().get(key) else {
+            return Ok(());
         };
-        let rad = dir / 60000.0 * std::f64::consts::PI / 180.0;
-        let c = if x { rad.cos() } else { rad.sin() };
-        Ok(Some(dist * c / 12700.0))
-    }
-
-    fn shadow_offset_put(
-        &mut self,
-        st: &Store,
-        slot: &str,
-        x: bool,
-        bv: &BagVal,
-    ) -> Result<(), OmError> {
-        let new = match bv {
-            BagVal::D(v) => *v,
-            BagVal::I(v) => f64::from(*v),
-            _ => return Ok(()),
-        };
-        let cur = |this: &Self, ax: bool| -> Result<f64, OmError> {
-            if let Some(v) = this.shadow_offset_get(st, slot, ax)? {
-                return Ok(v);
-            }
-            let n = format!("{slot}.{}", if ax { "OffsetX" } else { "OffsetY" });
-            Ok(match this.bag_read(st, &n)? {
-                Some(BagVal::D(v)) => v,
-                _ => 2.079951763153076,
-            })
-        };
-        let (px, py) = if x {
-            (new, cur(self, false)?)
-        } else {
-            (cur(self, true)?, new)
-        };
-        let dist = (px.hypot(py) * 12700.0).round();
-        let dir = (py.atan2(px) * 180.0 / std::f64::consts::PI * 60000.0).round();
+        let flag = format!("{slot}.#mat");
+        if self.bag_read(st, &flag)?.is_some() {
+            return Ok(());
+        }
         self.bag_write(st, |b| {
-            b.insert(format!("{slot}.#dist"), BagVal::D(dist));
-            b.insert(format!("{slot}.#dir"), BagVal::D(dir));
+            b.insert(flag, BagVal::I(1));
+            for (k, v) in vals {
+                b.entry(format!("{slot}.{k}")).or_insert_with(|| v.clone());
+            }
         })
     }
 
@@ -621,6 +552,13 @@ impl Application<'_> {
         m: &'static Member,
         a: &Args,
     ) -> Option<Result<Variant, OmError>> {
+        if key == "ShadowFormat" && matches!(m.name, "IncrementOffsetX" | "IncrementOffsetY") {
+            let x = m.name == "IncrementOffsetX";
+            return Some(
+                crate::controls::arg_num(a, 0)
+                    .and_then(|by| self.shadow_increment(&st, slot, x, by as f32)),
+            );
+        }
         let sp = table().get(&(key.to_string(), m.name.to_string()))?;
         Some(self.bag_run(&st, key, slot, sp, m, a))
     }
@@ -648,9 +586,9 @@ impl Application<'_> {
                 }
             }
             Store::Shape(r) => match self.shape_clone(r)?.kind {
-                xlcalc::drawing::ShapeKind::TextBox => "textbox",
-                xlcalc::drawing::ShapeKind::Line => "line",
-                xlcalc::drawing::ShapeKind::Chart => "chart",
+                xlcalc_model::drawing::ShapeKind::TextBox => "textbox",
+                xlcalc_model::drawing::ShapeKind::Line => "line",
+                xlcalc_model::drawing::ShapeKind::Chart => "chart",
                 _ => "col",
             },
             Store::App => "",
@@ -702,18 +640,10 @@ impl Application<'_> {
                     return Ok(to_variant(&BagVal::I(20), m.ret));
                 }
             }
-            if key == "ShadowFormat" && matches!(m.name, "OffsetX" | "OffsetY") {
-                if let Some(v) = self.shadow_offset_get(st, slot, m.name == "OffsetX")? {
-                    return Ok(to_variant(&BagVal::D(v), m.ret));
-                }
+            if let Some(v) = self.format_get(st, key, slot, m)? {
+                return Ok(v);
             }
             if let Some(v) = self.bag_read(st, &name)? {
-                if key == "ShadowFormat" && m.name == "Style" && v == BagVal::I(0) {
-                    return Err(OmError::exception(
-                        0x8007_0057_u32 as i32,
-                        Some("The specified value is out of range."),
-                    ));
-                }
                 return Ok(to_variant(&v, m.ret));
             }
             if key == "TableStyle" {
@@ -778,6 +708,11 @@ impl Application<'_> {
         let Some(bv) = from_variant(&v) else {
             return Err(OmError::type_mismatch());
         };
+        if let Some(done) = self.format_put(st, key, slot, m.name, &bv) {
+            done?;
+            self.materialize(st, key, slot)?;
+            return Ok(Variant::Empty);
+        }
 
         let bv = match (&sp.def, bv) {
             (Some(BagVal::D(_)), BagVal::I(n)) => BagVal::D(f64::from(n)),
@@ -889,28 +824,6 @@ impl Application<'_> {
             (2, BagVal::I(n)) => BagVal::I(if *n == -1 { -1 } else { 0 }),
             _ => bv,
         };
-        if key == "ShadowFormat" && m.name == "Type" {
-            if let BagVal::I(t) = bv {
-                if let Some(p) = SHADOW_PRESETS.iter().find(|p| p.0 == t) {
-                    let p = *p;
-                    self.bag_write(st, |b| {
-                        let mut put = |k: &str, v: BagVal| {
-                            b.insert(format!("{slot}.{k}"), v);
-                        };
-                        put("Type", BagVal::I(t));
-                        put("Blur", BagVal::D(p.1));
-                        put("#dist", BagVal::D(p.2));
-                        put("#dir", BagVal::D(p.3));
-                        put("RotateWithShape", BagVal::I(p.4));
-                        put("Size", BagVal::D(p.5));
-                        put("Style", BagVal::I(p.6));
-                        put("Transparency", BagVal::D(f64::from(p.7)));
-                        put("Visible", BagVal::I(-1));
-                    })?;
-                }
-            }
-            return Ok(Variant::Empty);
-        }
 
         let bv = match (key, m.name, &bv) {
             ("PlotArea", "Position", BagVal::I(n)) if *n != -4105 => BagVal::I(-4114),
@@ -960,25 +873,12 @@ impl Application<'_> {
                 }
             })?;
         }
-        if key == "ShadowFormat" && matches!(m.name, "OffsetX" | "OffsetY") {
-            self.shadow_offset_put(st, slot, m.name == "OffsetX", &bv)?;
-        } else if !sp.ignore {
+        if !sp.ignore {
             self.bag_write(st, |b| {
                 b.insert(name, bv);
             })?;
         }
-
-        if let Some(vals) = materialized().get(key) {
-            let flag = format!("{slot}.#mat");
-            if self.bag_read(st, &flag)?.is_none() {
-                self.bag_write(st, |b| {
-                    b.insert(flag, BagVal::I(1));
-                    for (k, v) in vals {
-                        b.entry(format!("{slot}.{k}")).or_insert_with(|| v.clone());
-                    }
-                })?;
-            }
-        }
+        self.materialize(st, key, slot)?;
         Ok(Variant::Empty)
     }
 }

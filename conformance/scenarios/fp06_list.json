@@ -1,0 +1,559 @@
+{
+ "sheets": [
+  "Sheet1"
+ ],
+ "check_all_formats": true,
+ "steps": [
+  {
+   "op": "typel",
+   "cell": "Sheet1!A20",
+   "input": "MOnday"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!A20:A20",
+   "to": "Sheet1!A20:A25",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!A20:A25",
+   "id": "c0"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!C20",
+   "input": "mOn"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!C20:C20",
+   "to": "Sheet1!C20:C25",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!C20:C25",
+   "id": "c1"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!E20",
+   "input": "MON"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!E20:E20",
+   "to": "Sheet1!E20:E25",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!E20:E25",
+   "id": "c2"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!G20",
+   "input": "  Jan."
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!G20:G20",
+   "to": "Sheet1!G20:G25",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!G20:G25",
+   "id": "c3"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!I20",
+   "input": "may"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!I20:I20",
+   "to": "Sheet1!I20:I25",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!I20:I25",
+   "id": "c4"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!K20",
+   "input": "Sept"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!K20:K20",
+   "to": "Sheet1!K20:K25",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!K20:K25",
+   "id": "c5"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!M20",
+   "input": "SEP"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!M20:M20",
+   "to": "Sheet1!M20:M25",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!M20:M25",
+   "id": "c6"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!O20",
+   "input": "Mon."
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!O20:O20",
+   "to": "Sheet1!O20:O25",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!O20:O25",
+   "id": "c7"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!Q20",
+   "input": "  tUESDAY  "
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!Q20:Q20",
+   "to": "Sheet1!Q20:Q25",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!Q20:Q25",
+   "id": "c8"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!S20",
+   "input": "dec"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!S20:S20",
+   "to": "Sheet1!S20:S25",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!S20:S25",
+   "id": "c9"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!U20",
+   "input": "Aug"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!U21",
+   "input": "Sep"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!U20:U21",
+   "to": "Sheet1!U20:U26",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!U20:U26",
+   "id": "c10"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!W20",
+   "input": "Jul"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!W21",
+   "input": "Aug"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!W20:W21",
+   "to": "Sheet1!W20:W26",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!W20:W26",
+   "id": "c11"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!Y20",
+   "input": "Jan"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!Y21",
+   "input": "Mar"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!Y20:Y21",
+   "to": "Sheet1!Y20:Y26",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!Y20:Y26",
+   "id": "c12"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AA20",
+   "input": "Dec"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AA21",
+   "input": "Jan"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!AA20:AA21",
+   "to": "Sheet1!AA20:AA26",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!AA20:AA26",
+   "id": "c13"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AC20",
+   "input": "Mon"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AC21",
+   "input": "Monday"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!AC20:AC21",
+   "to": "Sheet1!AC20:AC26",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!AC20:AC26",
+   "id": "c14"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AE20",
+   "input": "May"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AE21",
+   "input": "Jun"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!AE20:AE21",
+   "to": "Sheet1!AE20:AE26",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!AE20:AE26",
+   "id": "c15"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AG20",
+   "input": "May"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AG21",
+   "input": "June"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!AG20:AG21",
+   "to": "Sheet1!AG20:AG26",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!AG20:AG26",
+   "id": "c16"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AI20",
+   "input": "Mon"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AI22",
+   "input": "Wed"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!AI20:AI22",
+   "to": "Sheet1!AI20:AI27",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!AI20:AI27",
+   "id": "c17"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AK20",
+   "input": "MON"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AK21",
+   "input": "tue"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!AK20:AK21",
+   "to": "Sheet1!AK20:AK26",
+   "type": "default"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!AK20:AK26",
+   "id": "c18"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AM20",
+   "input": "Sat"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!AM20:AM20",
+   "to": "Sheet1!AM20:AM25",
+   "type": "weekdays"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!AM20:AM25",
+   "id": "c19"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AO20",
+   "input": "Sat"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!AO20:AO20",
+   "to": "Sheet1!AO15:AO20",
+   "type": "weekdays"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!AO15:AO20",
+   "id": "c20"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AQ20",
+   "input": "Sun"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!AQ20:AQ20",
+   "to": "Sheet1!AQ20:AQ25",
+   "type": "weekdays"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!AQ20:AQ25",
+   "id": "c21"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AS20",
+   "input": "Sun"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!AS20:AS20",
+   "to": "Sheet1!AS15:AS20",
+   "type": "weekdays"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!AS15:AS20",
+   "id": "c22"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AU20",
+   "input": "Fri"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AU21",
+   "input": "Sat"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!AU20:AU21",
+   "to": "Sheet1!AU20:AU26",
+   "type": "weekdays"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!AU20:AU26",
+   "id": "c23"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AW20",
+   "input": "Mon"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AW21",
+   "input": "Wed"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!AW20:AW21",
+   "to": "Sheet1!AW20:AW26",
+   "type": "weekdays"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!AW20:AW26",
+   "id": "c24"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!AY20",
+   "input": "Monday"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!AY20:AY20",
+   "to": "Sheet1!AY20:AY25",
+   "type": "days"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!AY20:AY25",
+   "id": "c25"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!BA20",
+   "input": "January"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!BA20:BA20",
+   "to": "Sheet1!BA20:BA25",
+   "type": "days"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!BA20:BA25",
+   "id": "c26"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!BC20",
+   "input": "January"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!BC20:BC20",
+   "to": "Sheet1!BC20:BC25",
+   "type": "months"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!BC20:BC25",
+   "id": "c27"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!BE20",
+   "input": "Monday"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!BE20:BE20",
+   "to": "Sheet1!BE20:BE25",
+   "type": "months"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!BE20:BE25",
+   "id": "c28"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!BG20",
+   "input": "Monday"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!BG20:BG20",
+   "to": "Sheet1!BG20:BG25",
+   "type": "years"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!BG20:BG25",
+   "id": "c29"
+  },
+  {
+   "op": "typel",
+   "cell": "Sheet1!BI20",
+   "input": "Monday"
+  },
+  {
+   "op": "autofill",
+   "from": "Sheet1!BI20:BI20",
+   "to": "Sheet1!BI11:BI20",
+   "type": "series"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!BI11:BI20",
+   "id": "c30"
+  }
+ ]
+}

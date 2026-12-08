@@ -103,7 +103,7 @@ fn series_text(d: &[u8]) -> String {
             .take(usize::from(cch))
             .map(|c| u16::from_le_bytes(*c))
             .collect();
-        xlcalc::wide::from_units(&u)
+        xlcalc_core::text::wide::from_units(&u)
     } else {
         body.iter()
             .take(usize::from(cch))

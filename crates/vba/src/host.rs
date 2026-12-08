@@ -11,6 +11,10 @@ pub enum InvokeKind {
 }
 
 pub trait ObjectHost {
+    fn take_error_source(&mut self, _e: &VbaError) -> Option<String> {
+        None
+    }
+
     fn global(&mut self) -> Result<ObjectId, VbaError>;
 
     fn invoke(

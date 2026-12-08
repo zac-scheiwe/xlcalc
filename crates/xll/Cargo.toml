@@ -6,10 +6,17 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[package.metadata.xlcalc]
+role = "abi"
+
 [dependencies]
+xlcalc-fnlib.workspace = true
+xlcalc-calc.workspace = true
+xlcalc-core.workspace = true
+xlcalc-model.workspace = true
 xlcalc = { workspace = true }
 xlcalc-stack = { workspace = true }
-xlcalc-xlsx = { path = "../xlsx", version = "0.6.2" }
+xlcalc-xlsx = { path = "../xlsx", version = "0.7.0" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.62.2", features = [

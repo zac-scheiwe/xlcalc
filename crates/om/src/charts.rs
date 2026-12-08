@@ -1,8 +1,10 @@
-use xlcalc::chart_src::series_from_block;
-use xlcalc::drawing::{
+use xlcalc::Workbook;
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_core::Value;
+use xlcalc_model::chart_src::series_from_block;
+use xlcalc_model::drawing::{
     literal_items, quoted_item, unquoted_item, BagVal, Chart, HideTrack, NameRead, Part, Series,
 };
-use xlcalc::{CellAddr, Rect, SheetId, Value, Workbook};
 use xlcalc_variant::{SafeArray, VarType, Variant};
 
 use crate::addr::{parse_range_text, quote_sheet, range_text, AddressStyle};
@@ -13,8 +15,9 @@ use crate::error::OmError;
 use crate::shapes::{DrawKind, DrawRef};
 use crate::typelib::{InvokeKind, Member};
 
-pub(crate) fn abs_style() -> AddressStyle {
+pub(crate) fn abs_style(grid: crate::addr::Grid) -> AddressStyle {
     AddressStyle {
+        grid,
         row_abs: true,
         col_abs: true,
         r1c1: false,
@@ -22,28 +25,45 @@ pub(crate) fn abs_style() -> AddressStyle {
     }
 }
 
-pub(crate) fn part_text(wb: &Workbook, p: &Part, is_name: bool) -> Option<String> {
+pub(crate) fn part_text(
+    grid: crate::addr::Grid,
+    wb: xlcalc_calc::host::BookRef<'_>,
+    p: &Part,
+    is_name: bool,
+) -> Option<String> {
     Some(match p {
         Part::None | Part::Dead if !is_name => String::new(),
         Part::None => String::new(),
         Part::Dead => "#REF!".to_string(),
-        Part::External(t) => t.clone(),
+        Part::External(t, _) => t.clone(),
         Part::Text(t) if t.starts_with('{') => return literal_text(t),
         Part::Text(t) => t.clone(),
 
         Part::Name(n) => {
             let head = match n.scope {
-                Some(s) => wb.sheet(s).map(|x| x.name.to_string()).unwrap_or_default(),
-                None => wb.book_name().to_string(),
+                Some(s) => wb
+                    .model
+                    .sheet(s)
+                    .map(|x| x.name.to_string())
+                    .unwrap_or_default(),
+                None => wb.model.doc().book_name().to_string(),
             };
-            let def = wb.names().get(&n.name, n.scope);
+            let def = wb.model.names().get(&n.name, n.scope);
             let name = def.map_or(&n.name, |d| &d.name);
             format!("{}!{name}", sheet_head(&head))
         }
         Part::Refs(v) => {
             let one = |(s, r): &(SheetId, Rect)| {
-                let name = wb.sheet(*s).map(|x| x.name.to_string()).unwrap_or_default();
-                format!("{}!{}", sheet_head(&name), range_text(*r, &abs_style()))
+                let name = wb
+                    .model
+                    .sheet(*s)
+                    .map(|x| x.name.to_string())
+                    .unwrap_or_default();
+                format!(
+                    "{}!{}",
+                    sheet_head(&name),
+                    range_text(*r, &abs_style(grid,))
+                )
             };
             if v.len() == 1 {
                 one(&v[0])
@@ -57,7 +77,7 @@ pub(crate) fn part_text(wb: &Workbook, p: &Part, is_name: bool) -> Option<String
 fn sheet_head(name: &str) -> String {
     let q = quote_sheet(name);
     if q == name {
-        xlcalc::testing::sheet_name_text(name)
+        xlcalc::sheet_name_text(name)
     } else {
         q
     }
@@ -69,12 +89,12 @@ pub(crate) fn parsed_string(item: &str) -> Option<String> {
 }
 
 pub(crate) struct HideView<'a> {
-    wb: &'a Workbook,
+    wb: xlcalc_calc::host::BookRef<'a>,
     snap: Option<&'a std::collections::BTreeSet<(SheetId, bool, u32)>>,
 }
 
 impl<'a> HideView<'a> {
-    pub(crate) fn new(wb: &'a Workbook, chart: &'a Chart) -> Self {
+    pub(crate) fn new(wb: xlcalc_calc::host::BookRef<'a>, chart: &'a Chart) -> Self {
         let snap = match &chart.hide_track {
             HideTrack::Frozen(s) => Some(s),
             _ => None,
@@ -82,26 +102,29 @@ impl<'a> HideView<'a> {
         HideView { wb, snap }
     }
 
-    pub(crate) fn live(wb: &'a Workbook) -> Self {
+    pub(crate) fn live(wb: xlcalc_calc::host::BookRef<'a>) -> Self {
         HideView { wb, snap: None }
     }
 
     pub(crate) fn row(&self, s: SheetId, row: u32) -> bool {
         match self.snap {
             Some(x) => x.contains(&(s, true, row)),
-            None => self.wb.row_hidden(s, row),
+            None => self.wb.model.row_hidden(s, row),
         }
     }
 
     pub(crate) fn col(&self, s: SheetId, col: u32) -> bool {
         match self.snap {
             Some(x) => x.contains(&(s, false, col)),
-            None => self.wb.col_hidden(s, col),
+            None => self.wb.model.col_hidden(s, col),
         }
     }
 }
 
-fn hide_snapshot(wb: &Workbook, chart: &Chart) -> std::collections::BTreeSet<(SheetId, bool, u32)> {
+fn hide_snapshot(
+    wb: xlcalc_calc::host::BookRef<'_>,
+    chart: &Chart,
+) -> std::collections::BTreeSet<(SheetId, bool, u32)> {
     let mut out = std::collections::BTreeSet::new();
     for ser in &chart.series {
         for p in [&ser.name, &ser.x, &ser.values] {
@@ -109,12 +132,12 @@ fn hide_snapshot(wb: &Workbook, chart: &Chart) -> std::collections::BTreeSet<(Sh
             let Part::Refs(v) = &*p else { continue };
             for (s, r) in v {
                 for row in r.r0..=r.r1.min(r.r0 + 20_000) {
-                    if wb.row_hidden(*s, row) {
+                    if wb.model.row_hidden(*s, row) {
                         out.insert((*s, true, row));
                     }
                 }
                 for col in r.c0..=r.c1.min(r.c0 + 20_000) {
-                    if wb.col_hidden(*s, col) {
+                    if wb.model.col_hidden(*s, col) {
                         out.insert((*s, false, col));
                     }
                 }
@@ -134,8 +157,13 @@ fn x_all_hidden(hv: &HideView, x: &Part, visible_only: bool) -> bool {
         })
 }
 
-pub(crate) fn series_formula(wb: &Workbook, s: &Series, order: usize) -> Option<String> {
-    let mut values = part_text(wb, &s.values, false)?;
+pub(crate) fn series_formula(
+    grid: crate::addr::Grid,
+    wb: xlcalc_calc::host::BookRef<'_>,
+    s: &Series,
+    order: usize,
+) -> Option<String> {
+    let mut values = part_text(grid, wb, &s.values, false)?;
     if s.fmt.values_ranged && !values.contains(':') && !values.starts_with('(') {
         if let Some(i) = values.find('!') {
             let cell = values[i + 1..].to_string();
@@ -152,12 +180,12 @@ pub(crate) fn series_formula(wb: &Workbook, s: &Series, order: usize) -> Option<
                 quoted
             }
         }
-        p => part_text(wb, p, true)?,
+        p => part_text(grid, wb, p, true)?,
     };
     Some(format!(
         "=SERIES({},{},{},{})",
         name,
-        part_text(wb, &s.x, false)?,
+        part_text(grid, wb, &s.x, false)?,
         values,
         order
     ))
@@ -222,7 +250,11 @@ fn split_args(t: &str) -> Vec<String> {
     out
 }
 
-pub(crate) fn parse_part(wb: &Workbook, home: SheetId, t: &str) -> Result<Part, OmError> {
+pub(crate) fn parse_part(
+    wb: xlcalc_calc::host::BookRef<'_>,
+    home: SheetId,
+    t: &str,
+) -> Result<Part, OmError> {
     let t = t.trim();
     if t.is_empty() {
         return Ok(Part::None);
@@ -250,7 +282,11 @@ pub(crate) fn parse_part(wb: &Workbook, home: SheetId, t: &str) -> Result<Part, 
 
 type ParsedSeries = ([Part; 3], usize);
 
-fn parse_series(wb: &Workbook, home: SheetId, f: &str) -> Result<ParsedSeries, OmError> {
+fn parse_series(
+    wb: xlcalc_calc::host::BookRef<'_>,
+    home: SheetId,
+    f: &str,
+) -> Result<ParsedSeries, OmError> {
     let t = f.trim();
     let body = t
         .get(..8)
@@ -263,7 +299,7 @@ fn parse_series(wb: &Workbook, home: SheetId, f: &str) -> Result<ParsedSeries, O
     }
 
     let part = |t: &str| {
-        if wb.names().lookup(t.trim(), home).is_some() {
+        if wb.model.names().lookup(t.trim(), home).is_some() {
             return Err(OmError::app_defined());
         }
         parse_part(wb, home, t)
@@ -308,7 +344,7 @@ fn retype_chart(c: &mut Chart, t: i32) {
                 "Axis1.BaseUnit"
                     | "Axis1.BaseUnitIsAuto"
                     | crate::chart_date::KEPT_BASE
-                    | crate::chart_geom::CAT_CROSS
+                    | xlcalc_model::drawing::CAT_CROSS
             )
     });
     if crate::chartparts::is_radar(t) {
@@ -367,16 +403,20 @@ pub(crate) fn cell_variant(v: &Value) -> Variant {
     }
 }
 
-pub(crate) fn number_cell_text(wb: &Workbook, addr: CellAddr, n: f64) -> String {
+pub(crate) fn number_cell_text(
+    wb: xlcalc_calc::host::BookRef<'_>,
+    addr: CellAddr,
+    n: f64,
+) -> String {
     let t = wb.display_text(addr);
     if t.is_empty() || t.contains('#') {
-        xlcalc::format_general(n)
+        xlcalc_core::number::format_general(n)
     } else {
         t
     }
 }
 
-pub(crate) fn part_values(wb: &Workbook, p: &Part) -> Vec<Variant> {
+pub(crate) fn part_values(wb: xlcalc_calc::host::BookRef<'_>, p: &Part) -> Vec<Variant> {
     part_values_vis(&HideView::live(wb), p, false)
 }
 
@@ -404,7 +444,18 @@ pub(crate) fn part_values_vis(hv: &HideView, p: &Part, visible_only: bool) -> Ve
                 Err(_) => Variant::Bstr(unquoted_item(x).unwrap_or_else(|| x.to_string())),
             })
             .collect(),
+        Part::External(_, cache) => cache.iter().map(cached_variant).collect(),
         _ => Vec::new(),
+    }
+}
+
+fn cached_variant(v: &Option<BagVal>) -> Variant {
+    match v {
+        Some(BagVal::S(t)) => Variant::Bstr(t.clone()),
+        Some(BagVal::D(x)) => Variant::R8(*x),
+        Some(BagVal::I(x)) => Variant::I4(*x),
+        Some(BagVal::B(b)) => Variant::Bool(*b),
+        None => Variant::Empty,
     }
 }
 
@@ -412,7 +463,7 @@ fn literal_text(t: &str) -> Option<String> {
     let mut parsed = String::from("{");
     for (item, sep) in literal_items(t) {
         match (item.parse::<f64>(), unquoted_item(item)) {
-            (Ok(n), _) => parsed.push_str(&xlcalc::format_general(n)),
+            (Ok(n), _) => parsed.push_str(&xlcalc_core::number::format_general(n)),
             (_, Some(s)) => parsed.push_str(&format!("\"{s}\"")),
             _ => parsed.push_str(item),
         }
@@ -451,7 +502,7 @@ fn array_part(a: &SafeArray, values: bool) -> Result<Part, OmError> {
                 _ => return Err(OmError::unsupported("this array element in a series")),
             };
             Ok(if strings {
-                quoted_item(&xlcalc::format_general(n))
+                quoted_item(&xlcalc_core::number::format_general(n))
             } else {
                 n.to_string()
             })
@@ -460,7 +511,11 @@ fn array_part(a: &SafeArray, values: bool) -> Result<Part, OmError> {
     Ok(Part::Text(format!("{{{}}}", items.join(","))))
 }
 
-pub(crate) fn series_x_values(wb: &Workbook, chart: &Chart, ser: &Series) -> Variant {
+pub(crate) fn series_x_values(
+    wb: xlcalc_calc::host::BookRef<'_>,
+    chart: &Chart,
+    ser: &Series,
+) -> Variant {
     let hv = HideView::new(wb, chart);
     let mut v = part_values_vis(&hv, &ser.x, chart.visible_only);
 
@@ -481,7 +536,7 @@ pub(crate) fn series_x_values(wb: &Workbook, chart: &Chart, ser: &Series) -> Var
         let mut out: Vec<Variant> = v
             .into_iter()
             .map(|x| match x {
-                Variant::R8(n) => Variant::Bstr(xlcalc::format_general(n)),
+                Variant::R8(n) => Variant::Bstr(xlcalc_core::number::format_general(n)),
                 o => o,
             })
             .collect();
@@ -500,7 +555,7 @@ pub(crate) fn series_x_values(wb: &Workbook, chart: &Chart, ser: &Series) -> Var
         let mut v: Vec<Variant> = v
             .into_iter()
             .map(|x| match x {
-                Variant::R8(n) => Variant::Bstr(xlcalc::format_general(n)),
+                Variant::R8(n) => Variant::Bstr(xlcalc_core::number::format_general(n)),
                 Variant::Empty => Variant::Bstr(String::new()),
                 o => o,
             })
@@ -538,10 +593,10 @@ impl Application<'_> {
         f: impl FnOnce(&mut Workbook, &mut Chart) -> Result<T, OmError>,
     ) -> Result<T, OmError> {
         let mut chart = self.chart_of(r)?;
-        let out = f(&mut self.book_mut(r.book)?.wb, &mut chart)?;
+        let out = f(self.book_mut(r.book)?.wb.own_mut()?, &mut chart)?;
         self.retrack_chart(r.book, &mut chart);
         let wb = &mut self.book_mut(r.book)?.wb;
-        if let Some(s) = wb.drawing_mut(r.sheet).get_mut(r.id) {
+        if let Some(s) = wb.own_mut()?.doc_mut().drawing_mut(r.sheet).get_mut(r.id) {
             s.chart = Some(chart.clone());
         }
         self.keep_base_unit(r, &chart)?;
@@ -560,6 +615,8 @@ impl Application<'_> {
         }
         let wb = &mut self.book_mut(r.book)?.wb;
         if let Some(ch) = wb
+            .own_mut()?
+            .doc_mut()
             .drawing_mut(r.sheet)
             .get_mut(r.id)
             .and_then(|s| s.chart.as_mut())
@@ -569,7 +626,7 @@ impl Application<'_> {
 
             if !Self::scatter_first(ch) {
                 ch.bag
-                    .insert(crate::chart_geom::CAT_CROSS.into(), BagVal::I(1));
+                    .insert(xlcalc_model::drawing::CAT_CROSS.into(), BagVal::I(1));
             }
         }
         Ok(())
@@ -664,6 +721,7 @@ impl Application<'_> {
         m: &'static Member,
         a: &Args,
     ) -> Result<Variant, OmError> {
+        let grid = self.grid;
         use InvokeKind::*;
         let put = m.kind == Put || m.kind == PutRef;
         let mut chart = self.chart_of(r)?;
@@ -675,7 +733,7 @@ impl Application<'_> {
                 _ => false,
             };
         if chart.hide_track == HideTrack::Armed && reads_series {
-            let snap = hide_snapshot(&self.book(r.book)?.wb, &chart);
+            let snap = hide_snapshot(self.book(r.book)?.wb.read(), &chart);
             chart.hide_track = HideTrack::Frozen(snap);
             let track = chart.hide_track.clone();
             self.chart_edit(r, |_, c| {
@@ -703,9 +761,10 @@ impl Application<'_> {
         {
             chart
                 .bag
-                .insert("#laid".into(), xlcalc::drawing::BagVal::I(1));
+                .insert("#laid".into(), xlcalc_model::drawing::BagVal::I(1));
             self.chart_edit(r, |_, c| {
-                c.bag.insert("#laid".into(), xlcalc::drawing::BagVal::I(1));
+                c.bag
+                    .insert("#laid".into(), xlcalc_model::drawing::BagVal::I(1));
                 Ok(())
             })?;
         }
@@ -724,8 +783,9 @@ impl Application<'_> {
             && self
                 .book(r.book)?
                 .wb
+                .model()
                 .sheet(r.sheet)
-                .is_some_and(|s| s.kind == xlcalc::SheetKind::Worksheet)
+                .is_some_and(|s| s.kind == xlcalc_model::workbook::SheetKind::Worksheet)
         {
             return Err(OmError::exception(
                 0x800A_03EC_u32 as i32,
@@ -826,14 +886,15 @@ impl Application<'_> {
                     }
                     let pivot = {
                         let wb = &self.book(r.book)?.wb;
-                        wb.pivot_meeting(sheet, &rect)
-                            .filter(|&ti| wb.pivots().tables[ti].ranges.table1 == Some(rect))
-                            .map(|ti| wb.pivots().tables[ti].name.clone())
+                        wb.model()
+                            .pivot_meeting(sheet, &rect)
+                            .filter(|&ti| wb.doc().pivots.tables[ti].ranges.table1 == Some(rect))
+                            .map(|ti| wb.doc().pivots.tables[ti].name.clone())
                     };
                     self.chart_edit(r, |wb, c| {
                         c.pivot = pivot;
                         let (by, series) =
-                            series_from_block(wb, sheet, rect, by, c.chart_type, &c.series);
+                            series_from_block(wb.model(), sheet, rect, by, c.chart_type, &c.series);
                         c.plot_by = by;
                         c.series = series;
                         c.source = Some((sheet, rect));
@@ -851,7 +912,7 @@ impl Application<'_> {
                     Some(Ok(v)) => {
                         if put && m.name == "Type" {
                             let t = self.chart_of(r)?.bag.get("Chart.Type").cloned();
-                            if matches!(t, Some(xlcalc::drawing::BagVal::I(4))) {
+                            if matches!(t, Some(xlcalc_model::drawing::BagVal::I(4))) {
                                 self.chart_edit(r, |_, c| {
                                     c.chart_type = 65;
                                     for s in &mut c.series {
@@ -872,14 +933,15 @@ impl Application<'_> {
                 ("Count", false) => {
                     let wb = &self.book(r.book)?.wb;
                     let pivot = chart.pivot.as_ref().and_then(|n| {
-                        wb.pivots()
+                        wb.doc()
+                            .pivots
                             .tables
                             .iter()
                             .position(|t| t.name.eq_ignore_ascii_case(n))
                     });
                     Ok(Variant::I4(match pivot {
-                        Some(ti) => wb.pivot_chart_series(ti) as i32,
-                        None => visible_series(wb, &chart).len() as i32,
+                        Some(ti) => xlcalc_pivot::pivot::pivot_chart_series(wb.model(), ti) as i32,
+                        None => visible_series(wb.read(), &chart).len() as i32,
                     }))
                 }
                 ("Item" | "_Default", _) => match a.get(0) {
@@ -893,8 +955,8 @@ impl Application<'_> {
                             let bad = || OmError::exception(0x8007_0057_u32 as i32, None);
                             let wb = &self.book(r.book)?.wb;
                             let t = t.trim().trim_start_matches('=');
-                            r1c1_text(wb, r.sheet, t)
-                                .or_else(|| crate::addr::parse_range_text(wb, r.sheet, t))
+                            r1c1_text(wb.read(), r.sheet, t)
+                                .or_else(|| crate::addr::parse_range_text(wb.read(), r.sheet, t))
                                 .ok_or_else(bad)?
                         }
                         Some(_) => return Err(OmError::exception(0x8007_0057_u32 as i32, None)),
@@ -931,7 +993,7 @@ impl Application<'_> {
                         values,
                         chart_type: t,
                         axis_group: 1,
-                        fmt: xlcalc::drawing::SeriesFmt {
+                        fmt: xlcalc_model::drawing::SeriesFmt {
                             bubbles,
                             ..Default::default()
                         },
@@ -1003,7 +1065,7 @@ impl Application<'_> {
                             values: Part::None,
                             chart_type: t,
                             axis_group: 1,
-                            fmt: xlcalc::drawing::SeriesFmt {
+                            fmt: xlcalc_model::drawing::SeriesFmt {
                                 number,
                                 ..Default::default()
                             },
@@ -1016,7 +1078,7 @@ impl Application<'_> {
                     })))
                 }
                 ("_NewEnum", _) => {
-                    let vis = visible_series(&self.book(r.book)?.wb, &chart);
+                    let vis = visible_series(self.book(r.book)?.wb.read(), &chart);
                     let items = vis
                         .into_iter()
                         .map(|k| {
@@ -1040,23 +1102,23 @@ impl Application<'_> {
 
                 let mut ser = stored.clone();
                 for p in [&mut ser.name, &mut ser.x, &mut ser.values] {
-                    *p = wb.resolve_part(p).into_owned();
+                    *p = wb.read().resolve_part(p).into_owned();
                 }
                 match (m.name, put) {
                     ("Name", false) if matches!(stored.name, Part::Name(_)) => Ok(Variant::Bstr(
-                        crate::chartparts::series_name_text(wb, k, &stored),
+                        crate::chartparts::series_name_text(wb.own()?, k, &stored),
                     )),
                     ("Name", false) => Ok(Variant::Bstr(match &ser.name {
                         Part::None => format!("Series{}", ser.number(k)),
                         Part::Dead if matches!(ser.values, Part::Dead) => "#REF!".to_string(),
                         Part::Dead => format!("Series{}", ser.number(k)),
                         Part::Text(t) => t.clone(),
-                        Part::Refs(_) => crate::chartparts::series_name_text(wb, k, &ser),
-                        p => part_values(wb, p)
+                        Part::Refs(_) => crate::chartparts::series_name_text(wb.own()?, k, &ser),
+                        p => part_values(wb.read(), p)
                             .first()
                             .map(|v| match v {
                                 Variant::Bstr(s) => s.clone(),
-                                Variant::R8(n) => xlcalc::format_general(*n),
+                                Variant::R8(n) => xlcalc_core::number::format_general(*n),
                                 _ => String::new(),
                             })
                             .unwrap_or_default(),
@@ -1078,28 +1140,32 @@ impl Application<'_> {
                             return Err(OmError::exception(0x800A_03EC_u32 as i32, None));
                         }
                         let mut ser = stored.clone();
-                        if x_all_hidden(&HideView::new(wb, &chart), &ser.x, chart.visible_only) {
+                        if x_all_hidden(
+                            &HideView::new(wb.read(), &chart),
+                            &ser.x,
+                            chart.visible_only,
+                        ) {
                             ser.x = Part::None;
                         }
-                        let mut f =
-                            series_formula(wb, &ser, k + 1).ok_or_else(OmError::app_defined)?;
+                        let mut f = series_formula(grid, wb.read(), &ser, k + 1)
+                            .ok_or_else(OmError::app_defined)?;
 
                         if matches!(chart.chart_type, 15 | 87 | 88) && f.ends_with(')') {
                             f.pop();
                             match &ser.fmt.bubbles {
                                 Some(b @ Part::Refs(_)) => {
-                                    let sizes =
-                                        part_text(wb, b, false).ok_or_else(OmError::app_defined)?;
+                                    let sizes = part_text(grid, wb.read(), b, false)
+                                        .ok_or_else(OmError::app_defined)?;
                                     f.push_str(&format!(",{sizes})"))
                                 }
                                 _ => {
-                                    let n = part_values(wb, &ser.values).len();
+                                    let n = part_values(wb.read(), &ser.values).len();
                                     f.push_str(&format!(",{{{}}})", vec!["1"; n].join(",")));
                                 }
                             }
                         }
 
-                        let f = xlcalc::stored_formula_text(&f);
+                        let f = xlcalc_parser::print::stored_formula_text(&f);
                         Ok(Variant::Bstr(if m.name.contains("R1C1") {
                             absolute_r1c1(&f)
                         } else {
@@ -1122,7 +1188,7 @@ impl Application<'_> {
                             Some(Variant::Bstr(f)) => f.clone(),
                             _ => return Err(OmError::type_mismatch()),
                         };
-                        let ([n, x, v], order) = parse_series(wb, r.sheet, &f)?;
+                        let ([n, x, v], order) = parse_series(wb.read(), r.sheet, &f)?;
 
                         if [&x, &v]
                             .iter()
@@ -1133,10 +1199,11 @@ impl Application<'_> {
                         self.chart_edit(r, |_, c| {
                             let before = series_refs(c);
 
-                            if !xlcalc::chart_src::is_xy(c.series[k].chart_type) {
+                            if !xlcalc_model::chart_src::is_xy(c.series[k].chart_type) {
                                 let g = c.series[k].axis_group;
                                 for s in c.series.iter_mut().filter(|s| {
-                                    s.axis_group == g && !xlcalc::chart_src::is_xy(s.chart_type)
+                                    s.axis_group == g
+                                        && !xlcalc_model::chart_src::is_xy(s.chart_type)
                                 }) {
                                     s.x = x.clone();
                                 }
@@ -1170,7 +1237,7 @@ impl Application<'_> {
                             }
                             Some(Variant::Bstr(f)) => {
                                 name_data = true;
-                                parse_part(wb, r.sheet, f.trim_start_matches('='))?
+                                parse_part(wb.read(), r.sheet, f.trim_start_matches('='))?
                             }
                             Some(Variant::Array(v)) if m.name != "Name" => {
                                 array_part(v, m.name == "Values")?
@@ -1183,14 +1250,14 @@ impl Application<'_> {
 
                         if m.name == "Values" && matches!(&part, Part::Refs(v) if two_d(v))
                             || matches!(&part, Part::Name(n)
-                                if name_refused(wb, n, m.name == "XValues"))
+                                if name_refused(wb.read(), n, m.name == "XValues"))
                         {
                             return Err(OmError::exception(0x800A_03EC_u32 as i32, None));
                         }
 
                         if m.name == "Name"
                             && matches!(&part, Part::Name(n)
-                                if matches!(wb.read_name_link(n), NameRead::Value(Value::Array(_))))
+                                if matches!(wb.read().read_name_link(n), NameRead::Value(Value::Array(_))))
                         {
                             return Ok(Variant::Empty);
                         }
@@ -1217,7 +1284,7 @@ impl Application<'_> {
                     }
                     ("Values", false) => Ok(vec_variant(
                         part_values_vis(
-                            &HideView::new(wb, &chart),
+                            &HideView::new(wb.read(), &chart),
                             &ser.values,
                             chart.visible_only,
                         )
@@ -1234,7 +1301,7 @@ impl Application<'_> {
                         })
                         .collect(),
                     )),
-                    ("XValues", false) => Ok(series_x_values(wb, &chart, &stored)),
+                    ("XValues", false) => Ok(series_x_values(wb.read(), &chart, &stored)),
                     ("PlotOrder", false) => {
                         let fam = crate::chartparts::group_family(ser.chart_type);
                         let key = (ser.fmt.plot_rank, k);
@@ -1282,7 +1349,7 @@ impl Application<'_> {
                         };
                         self.chart_edit(r, |_, c| {
                             if g == 2 && c.series.iter().all(|s| s.axis_group != 2) {
-                                c.bag.remove(xlcalc::drawing::SECONDARY_ZERO);
+                                c.bag.remove(xlcalc_model::drawing::SECONDARY_ZERO);
                             }
                             c.series[k].axis_group = g;
                             Ok(Variant::Empty)
@@ -1378,13 +1445,13 @@ impl Application<'_> {
                         }
                         let cat = crate::chartparts::axis_type(c);
                         c.series.remove(k);
-                        if !xlcalc::chart_src::is_xy(cat)
-                            && xlcalc::chart_src::is_xy(crate::chartparts::axis_type(c))
+                        if !xlcalc_model::chart_src::is_xy(cat)
+                            && xlcalc_model::chart_src::is_xy(crate::chartparts::axis_type(c))
                         {
                             c.bag
                                 .insert(crate::chartparts::KEPT_CAT.into(), BagVal::I(cat));
 
-                            c.bag.remove(crate::chart_geom::CAT_CROSS);
+                            c.bag.remove(xlcalc_model::drawing::CAT_CROSS);
                         }
                         Ok(Variant::Bool(true))
                     }),
@@ -1411,7 +1478,7 @@ impl Application<'_> {
                     let n = match &s.name {
                         Part::Text(t) => t.clone(),
                         Part::None => format!("Series{}", s.number(i)),
-                        p => match part_values(wb, p).first() {
+                        p => match part_values(wb.read(), p).first() {
                             Some(Variant::Bstr(t)) => t.clone(),
                             _ => String::new(),
                         },
@@ -1428,7 +1495,7 @@ impl Application<'_> {
             }
             v => {
                 let n = crate::controls::num_arg(v, lcid)?.trunc();
-                let vis = visible_series(&self.book(r.book)?.wb, &chart);
+                let vis = visible_series(self.book(r.book)?.wb.read(), &chart);
                 if n < 1.0 || n as usize > vis.len() {
                     return Err(crate::chartparts::range_err("Parameter not valid"));
                 }
@@ -1442,13 +1509,13 @@ impl Application<'_> {
     }
 }
 
-fn visible_series(wb: &Workbook, chart: &Chart) -> Vec<usize> {
+fn visible_series(wb: xlcalc_calc::host::BookRef<'_>, chart: &Chart) -> Vec<usize> {
     let mut v = unhidden_series(wb, chart);
     v.retain(|&k| !chart.series[k].fmt.filtered);
     v
 }
 
-fn unhidden_series(wb: &Workbook, chart: &Chart) -> Vec<usize> {
+fn unhidden_series(wb: xlcalc_calc::host::BookRef<'_>, chart: &Chart) -> Vec<usize> {
     let all = || (0..chart.series.len()).collect::<Vec<_>>();
     if !chart.visible_only || chart.pivot.is_some() {
         return all();
@@ -1485,15 +1552,24 @@ fn unhidden_series(wb: &Workbook, chart: &Chart) -> Vec<usize> {
     }
 }
 
-pub(crate) fn external_text(wb: &Workbook, p: &Part, book: &str) -> Option<String> {
+pub(crate) fn external_text(
+    grid: crate::addr::Grid,
+    wb: xlcalc_calc::host::BookRef<'_>,
+    p: &Part,
+    book: &str,
+) -> Option<String> {
     let v = match p {
         Part::Refs(v) => v,
 
         Part::Name(n) => {
-            let text = part_text(wb, p, false)?;
+            let text = part_text(grid, wb, p, false)?;
             return Some(match n.scope {
                 None => {
-                    let name = wb.names().get(&n.name, None).map_or(&n.name, |d| &d.name);
+                    let name = wb
+                        .model
+                        .names()
+                        .get(&n.name, None)
+                        .map_or(&n.name, |d| &d.name);
                     format!("{}!{name}", sheet_head(book))
                 }
                 Some(_) => match text.strip_prefix('\'') {
@@ -1505,9 +1581,13 @@ pub(crate) fn external_text(wb: &Workbook, p: &Part, book: &str) -> Option<Strin
         _ => return None,
     };
     let one = |(s, r): &(SheetId, Rect)| {
-        let name = wb.sheet(*s).map(|x| x.name.to_string()).unwrap_or_default();
+        let name = wb
+            .model
+            .sheet(*s)
+            .map(|x| x.name.to_string())
+            .unwrap_or_default();
         let q = quote_sheet(&name);
-        let cells = range_text(*r, &abs_style());
+        let cells = range_text(*r, &abs_style(grid));
         match q.strip_prefix('\'') {
             Some(rest) => format!("'[{book}]{rest}!{cells}"),
             None => format!("[{book}]{q}!{cells}"),
@@ -1520,11 +1600,15 @@ pub(crate) fn external_text(wb: &Workbook, p: &Part, book: &str) -> Option<Strin
     })
 }
 
-pub(crate) fn r1c1_text(wb: &Workbook, default: SheetId, text: &str) -> Option<(SheetId, Rect)> {
+pub(crate) fn r1c1_text(
+    wb: xlcalc_calc::host::BookRef<'_>,
+    default: SheetId,
+    text: &str,
+) -> Option<(SheetId, Rect)> {
     let (sheet, body) = match text.rfind('!') {
         Some(i) => {
             let name = text[..i].trim_matches('\'').replace("''", "'");
-            (wb.sheet_by_name(&name)?.id, &text[i + 1..])
+            (wb.model.sheet_by_name(&name)?.id, &text[i + 1..])
         }
         None => (default, text),
     };

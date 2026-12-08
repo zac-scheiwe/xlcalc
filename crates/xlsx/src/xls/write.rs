@@ -4,7 +4,7 @@ use super::wstyles::{self, StyleOut};
 use crate::package::{dir_of, resolve, Package};
 use crate::xlsb_enc::{self as enc, NameEnt, State, TableArea, TableEnt};
 use crate::xml::{self, Node};
-use xlcalc::FormulaContext;
+use xlcalc_model::token_classes::FormulaContext;
 use xlcalc_vbaproject::cfb::{Cfb, CfbBuilder};
 
 pub(super) const MAX_RECORD: usize = 8224;
@@ -40,7 +40,7 @@ pub(super) fn rd_xml(pkg: &Package, name: &str) -> Result<Node, String> {
     let b = pkg
         .part(name)
         .ok_or_else(|| format!("missing part {name}"))?;
-    xml::parse(b).map_err(|e| format!("{name}: {e}"))
+    xml::parse_big(b).map_err(|e| format!("{name}: {e}"))
 }
 
 pub(super) fn num(n: &Node, key: &str) -> Option<f64> {
@@ -63,7 +63,7 @@ pub(super) fn bof(o: &mut Out, dt: u16) {
 }
 
 fn short_name(d: &mut Vec<u8>, s: &str) {
-    d.push(xlcalc::wide::units(s).count().min(255) as u8);
+    d.push(xlcalc_core::text::wide::units(s).count().min(255) as u8);
     put_chars(d, s);
 }
 
@@ -76,7 +76,7 @@ fn sst_records(o: &mut Out, strings: &[String], rich: &[SstRich], total_refs: u3
     cur.extend(total_refs.to_le_bytes());
     cur.extend((strings.len() as u32).to_le_bytes());
     for (k, s) in strings.iter().enumerate() {
-        let u: Vec<u16> = xlcalc::wide::units(s).collect();
+        let u: Vec<u16> = xlcalc_core::text::wide::units(s).collect();
         let u = &u[..u.len().min(32767)];
         let wide = u.iter().any(|&x| x >= 0x100);
         let w = if wide { 2 } else { 1 };
@@ -193,7 +193,8 @@ fn sst_rich(si: &Node, st: &mut StyleOut, theme: Option<&Node>) -> SstRich {
         .collect();
     let mut ext = Vec::new();
     if let Some(ph) = crate::rst::phonetic_of(si) {
-        let (text, readings, flags) = ph.binary(xlcalc::wide::units(&crate::si_text(si)).count());
+        let (text, readings, flags) =
+            ph.binary(xlcalc_core::text::wide::units(&crate::si_text(si)).count());
         let cb = (10 + 2 * text.len() + 6 * readings.len()).min(0xFFFF);
         let words = [
             1,
@@ -222,18 +223,27 @@ fn builtin_code(name: &str) -> Option<u8> {
 }
 
 pub fn xlsx_to_xls(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
-    let formats = wstyles::format_table(&xlcalc::Locale::default(), &[]);
-    convert(bytes, &formats, false, &[])
+    let formats = wstyles::format_table(&xlcalc_core::locale::Locale::default(), &[]);
+    convert(&Package::read(bytes)?, &formats, false, &[])
 }
 
 pub fn xlsx_to_xls_of(
     bytes: &[u8],
-    wb: &xlcalc::Workbook,
+    md: &xlcalc_model::workbook::Model,
+    calc: &xlcalc_model::SaveData,
     compat: bool,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
-    let slots = wb.number_format_table();
-    let formats = wstyles::format_table(wb.locale(), slots.codes());
-    convert(bytes, &formats, compat, &wb.cfv_retired_names())
+    package_to_xls_of(&Package::read(bytes)?, md, calc, compat)
+}
+
+pub fn package_to_xls_of(
+    pkg: &Package,
+    md: &xlcalc_model::workbook::Model,
+    calc: &xlcalc_model::SaveData,
+    compat: bool,
+) -> Result<(Vec<u8>, Vec<String>), String> {
+    let formats = wstyles::format_table(md.locale(), calc.number_format_table.codes());
+    convert(pkg, &formats, compat, &calc.cfv_retired_names)
 }
 
 const ENGINE_BUILD: u32 = 0x000E_EA35;
@@ -260,15 +270,14 @@ fn recalc_build(compat: bool, names: &[(bool, Facts)], uses: &Facts, local: &[bo
 }
 
 fn convert(
-    bytes: &[u8],
+    pkg: &Package,
     formats: &[(u16, String)],
     compat: bool,
     retired: &[(String, String)],
 ) -> Result<(Vec<u8>, Vec<String>), String> {
-    let pkg = Package::read(bytes)?;
     let mut warnings: Vec<String> = Vec::new();
     let book_part = "xl/workbook.xml";
-    let book = rd_xml(&pkg, book_part)?;
+    let book = rd_xml(pkg, book_part)?;
     let book_rels = pkg.rels(book_part);
     let target_of = |rid: &str| -> Option<String> {
         book_rels
@@ -284,17 +293,17 @@ fn convert(
     };
 
     let styles_node = match part_of_kind("styles") {
-        Some(p) => rd_xml(&pkg, &p)?,
+        Some(p) => rd_xml(pkg, &p)?,
         None => Node::default(),
     };
-    let theme_node = part_of_kind("theme").and_then(|p| rd_xml(&pkg, &p).ok());
+    let theme_node = part_of_kind("theme").and_then(|p| rd_xml(pkg, &p).ok());
     let theme_rgb = wstyles::theme_colors(theme_node.as_ref());
     let mut st_out: StyleOut = wstyles::convert(&styles_node, theme_node.as_ref(), formats);
 
     let mut sst: Vec<String> = Vec::new();
     let mut rich: Vec<SstRich> = Vec::new();
     if let Some(p) = part_of_kind("sharedStrings") {
-        let n = rd_xml(&pkg, &p)?;
+        let n = rd_xml(pkg, &p)?;
         for si in n.children("si") {
             sst.push(crate::si_text(si));
             rich.push(sst_rich(si, &mut st_out, theme_node.as_ref()));
@@ -313,9 +322,9 @@ fn convert(
     {
         let rid = s.attr("id").unwrap_or("");
         let part = target_of(rid).ok_or_else(|| format!("sheet {rid}: no part"))?;
-        let node = rd_xml(&pkg, &part)?;
+        let node = rd_xml(pkg, &part)?;
         let name = s.attr("name").unwrap_or("").to_string();
-        if xlcalc::wide::units(&name).count() > 31 {
+        if xlcalc_core::text::wide::units(&name).count() > 31 {
             warnings.push(format!("sheet name {name} is longer than 31 characters"));
         }
         let mut links = std::collections::HashMap::new();
@@ -335,13 +344,13 @@ fn convert(
                 drawing_part = Some(resolve(dir_of(&part), &rel.target));
             } else if rel.kind() == "pivotTable" {
                 let tp = resolve(dir_of(&part), &rel.target);
-                match super::wpivot::read_table(&pkg, &tp, &mut pivot_caches) {
+                match super::wpivot::read_table(pkg, &tp, &mut pivot_caches) {
                     Ok(p) => sheet_pivots.push(p),
                     Err(e) => warnings.push(format!("sheet {name}: pivot table not written: {e}")),
                 }
             } else if rel.kind() == "table" {
                 let tp = resolve(dir_of(&part), &rel.target);
-                let t = rd_xml(&pkg, &tp)?;
+                let t = rd_xml(pkg, &tp)?;
                 sheet_tables.push(t.clone());
                 if let Some(rc) = t.attr("ref").and_then(crate::parse_rect) {
                     let name = t.attr("name").unwrap_or("").to_string();
@@ -377,7 +386,7 @@ fn convert(
         }
         let notes = match comments_part {
             Some(p) => {
-                let c = rd_xml(&pkg, &p)?;
+                let c = rd_xml(pkg, &p)?;
                 let vml = vml_part
                     .as_ref()
                     .and_then(|v| pkg.part(v))
@@ -388,11 +397,11 @@ fn convert(
         };
         let shapes = match drawing_part {
             Some(p) => {
-                let d = rd_xml(&pkg, &p)?;
+                let d = rd_xml(pkg, &p)?;
                 let rels = pkg.rels(&p);
                 let chart_of = |rid: &str| -> Option<Node> {
                     let rel = rels.iter().find(|r| r.id == rid)?;
-                    rd_xml(&pkg, &resolve(dir_of(&p), &rel.target)).ok()
+                    rd_xml(pkg, &resolve(dir_of(&p), &rel.target)).ok()
                 };
                 let image_of = |rid: &str| -> Option<super::wdraw::Image> {
                     let rel = rels.iter().find(|r| r.id == rid)?;
@@ -438,7 +447,7 @@ fn convert(
     }
     let sheet_names: Vec<String> = sheets.iter().map(|s| s.name.clone()).collect();
 
-    let ext_out = super::wext::read_all(&pkg, &book, &target_of)?;
+    let ext_out = super::wext::read_all(pkg, &book, &target_of)?;
 
     let mut seed: Option<(Vec<NameEnt>, Vec<usize>)> = None;
     let mut dg: Vec<(u32, u32)> = Vec::new();
@@ -765,7 +774,7 @@ fn convert(
                 nm.push(c);
             }
             None => {
-                d.push(xlcalc::wide::units(&n.name).count().min(255) as u8);
+                d.push(xlcalc_core::text::wide::units(&n.name).count().min(255) as u8);
                 put_chars(&mut nm, &n.name);
             }
         }
@@ -800,6 +809,8 @@ fn convert(
     sst_records(&mut o, &sst, &rich, sst_refs);
     o.rec(0x0A, &[]);
 
+    rayon::spawn(move || drop(sheets));
+
     let mut stream = o.b;
     for (i, so) in sheet_streams.iter().enumerate() {
         let start = stream.len() as u32;
@@ -814,12 +825,12 @@ fn convert(
     }
 
     let mut cfb = CfbBuilder::new();
-    cfb.add_stream("Workbook", stream);
+    cfb.add_stream(super::BOOK_STREAM, stream);
     for c in pv_out {
         cfb.add_stream(&c.name, c.stream);
     }
     {
-        let node = |n: &str| rd_xml(&pkg, n).ok();
+        let node = |n: &str| rd_xml(pkg, n).ok();
         let (s, d) = super::props::from_parts(
             node("docProps/core.xml").as_ref(),
             node("docProps/app.xml").as_ref(),

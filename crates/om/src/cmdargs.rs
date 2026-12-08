@@ -1,5 +1,4 @@
-use xlcalc::Rect;
-use xlcalc::Workbook;
+use xlcalc_core::address::Rect;
 use xlcalc_variant::{change_type, ObjectId, SafeArray, VarType, Variant};
 
 use crate::app::{Application, BookId, Call, Mode, Object, RangeRef, Track, DISPID_VALUE};
@@ -116,14 +115,14 @@ impl Oper {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Reader<'a> {
-    pub wb: &'a Workbook,
+    pub wb: xlcalc_calc::host::BookRef<'a>,
     pub lcid: u32,
 }
 
 impl Reader<'_> {
     fn number_in(self, s: &str) -> Result<f64, Refused> {
         self.wb
-            .number_in_text(s, &input_locale(self.lcid, self.wb.locale()))
+            .number_in_text(s, &input_locale(self.lcid, self.wb.model.locale()))
             .ok_or(Refused)
     }
 
@@ -426,7 +425,10 @@ impl Application<'_> {
         let refused = OmError::unable_to_set(m.name, put.interface);
         let one = |app: &mut Self, obj: &Object, v: &Variant, direct: bool| {
             let wb = &app.book(put.book)?.wb;
-            let reader = Reader { wb, lcid: a.lcid };
+            let reader = Reader {
+                wb: wb.read(),
+                lcid: a.lcid,
+            };
             let value = put.value(reader, v, direct).map_err(|_| refused.clone())?;
             let args = Args {
                 put: Some(value),
@@ -550,7 +552,10 @@ impl Application<'_> {
         let (shape, mut done) = self.each_call(lcid, operands, |app, mut operands| {
             let wb = &app.book(book)?.wb;
             operands
-                .coerce(Reader { wb, lcid })
+                .coerce(Reader {
+                    wb: wb.read(),
+                    lcid,
+                })
                 .map_err(|_| refused.clone())?;
             run(app, &operands)
         })?;
@@ -692,9 +697,9 @@ impl Operands {
         for col in 0..cols {
             for row in 0..rows {
                 let mut one = self.clone();
-                for i in 0..self.opers.len() {
+                for (i, slot) in one.opers.iter_mut().enumerate() {
                     let Some(a) = self.spread(i) else { continue };
-                    one.opers[i] = match array_element(a, row, col) {
+                    *slot = match array_element(a, row, col) {
                         Some(v) => Oper::from_variant(v, lcid).map_err(|_| bad())?,
                         None => Oper::Error,
                     };
@@ -753,7 +758,10 @@ mod tests {
 
     fn read(v: Variant, mask: u16) -> Result<Oper, Refused> {
         let wb = Workbook::empty();
-        let reader = Reader { wb: &wb, lcid: 0 };
+        let reader = Reader {
+            wb: wb.book(),
+            lcid: 0,
+        };
         reader.coerce(Oper::from_variant(&v, 0)?, mask)
     }
 

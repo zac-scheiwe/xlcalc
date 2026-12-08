@@ -1,5 +1,5 @@
 use crate::pagesetup::PageSetup;
-use xlcalc::{SheetId, Workbook};
+use xlcalc_core::address::SheetId;
 
 pub(crate) struct Printer {
     pub dpi: f64,
@@ -101,12 +101,18 @@ impl Printer {
         (v >> 2) as f64
     }
 
-    fn col_px(&self, wb: &Workbook, sheet: SheetId, col: u32, cap: f64) -> f64 {
-        if wb.col_px(sheet, col) == wb.sheet_std_px(sheet) {
+    fn col_px(
+        &self,
+        wb: xlcalc_calc::host::BookRef<'_>,
+        sheet: SheetId,
+        col: u32,
+        cap: f64,
+    ) -> f64 {
+        if wb.model.col_px(sheet, col) == wb.model.sheet_std_px(sheet) {
             let (n, d) = (self.digit as i64, self.screen_digit);
             return ((self.std_screen * n + d / 2) / d) as f64;
         }
-        (self.digit * wb.column_width(sheet, col) + self.col_pad)
+        (self.digit * wb.model.column_width(sheet, col) + self.col_pad)
             .round()
             .min(cap)
     }
@@ -191,7 +197,7 @@ fn paginate(span: (u32, u32), w: &Walk, size: &dyn Fn(u32) -> f64) -> (u32, u32)
 }
 
 struct Axes<'a> {
-    wb: &'a Workbook,
+    wb: xlcalc_calc::host::BookRef<'a>,
     sheet: SheetId,
     pr: &'a Printer,
     cap: (f64, f64),
@@ -200,15 +206,15 @@ struct Axes<'a> {
 
 impl Axes<'_> {
     fn row(&self, r: u32) -> f64 {
-        if self.wb.row_hidden(self.sheet, r - 1) {
+        if self.wb.model.row_hidden(self.sheet, r - 1) {
             0.0
         } else {
-            self.pr.row_px(self.wb.row_h8(self.sheet, r - 1))
+            self.pr.row_px(self.wb.model.row_h8(self.sheet, r - 1))
         }
     }
 
     fn col(&self, c: u32) -> f64 {
-        if self.wb.col_hidden(self.sheet, c - 1) {
+        if self.wb.model.col_hidden(self.sheet, c - 1) {
             0.0
         } else {
             self.pr.col_px(self.wb, self.sheet, c - 1, self.cap.0)
@@ -320,8 +326,10 @@ fn zoom_of(ax: &Axes, ps: &PageSetup, sp: &Span, titles: &Titles) -> i32 {
         .unwrap_or_else(|| ax.fit_zoom(sp, titles, ps.fit_wide, ps.fit_tall))
 }
 
-fn breaks_of(wb: &Workbook, sheet: SheetId, rows: bool) -> Vec<u32> {
-    wb.all_page_breaks(sheet, rows)
+fn breaks_of(wb: xlcalc_calc::host::BookRef<'_>, sheet: SheetId, rows: bool) -> Vec<u32> {
+    wb.model
+        .doc()
+        .all_page_breaks(sheet, rows)
         .iter()
         .map(|b| b + 1)
         .collect()
@@ -342,15 +350,15 @@ impl Titles {
     }
 }
 
-pub(crate) fn layout_signature(wb: &Workbook, sheet: SheetId) -> u64 {
+pub(crate) fn layout_signature(wb: xlcalc_calc::host::BookRef<'_>, sheet: SheetId) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    wb.row_custom_heights(sheet).hash(&mut h);
-    wb.hidden_rows(sheet).hash(&mut h);
-    wb.column_state(sheet).hash(&mut h);
-    wb.sheet_std_px(sheet).hash(&mut h);
-    wb.all_page_breaks(sheet, true).hash(&mut h);
-    wb.all_page_breaks(sheet, false).hash(&mut h);
+    wb.model.row_custom_heights(sheet).hash(&mut h);
+    wb.model.hidden_rows(sheet).hash(&mut h);
+    wb.model.column_state(sheet).hash(&mut h);
+    wb.model.sheet_std_px(sheet).hash(&mut h);
+    wb.model.doc().all_page_breaks(sheet, true).hash(&mut h);
+    wb.model.doc().all_page_breaks(sheet, false).hash(&mut h);
     h.finish() | 1
 }
 
@@ -400,7 +408,7 @@ fn layout_at(
 }
 
 pub(crate) fn layout(
-    wb: &Workbook,
+    wb: xlcalc_calc::host::BookRef<'_>,
     sheet: SheetId,
     ps: &PageSetup,
     parts: &[String],
@@ -433,7 +441,7 @@ pub(crate) fn layout(
 pub(crate) type BreakRun = Vec<(u32, bool)>;
 
 pub(crate) fn cached_breaks(
-    wb: &Workbook,
+    wb: xlcalc_calc::host::BookRef<'_>,
     sheet: SheetId,
     ps: &PageSetup,
     parts: &[String],
@@ -488,7 +496,7 @@ pub(crate) fn cached_breaks(
 }
 
 pub(crate) fn used_layout(
-    wb: &Workbook,
+    wb: xlcalc_calc::host::BookRef<'_>,
     sheet: SheetId,
     ps: &PageSetup,
     last_row: u32,
@@ -554,7 +562,7 @@ pub(crate) struct UsedBreaks {
 }
 
 pub(crate) fn used_breaks(
-    wb: &Workbook,
+    wb: xlcalc_calc::host::BookRef<'_>,
     sheet: SheetId,
     ps: &PageSetup,
     (last_row, last_col): (u32, u32),
@@ -618,6 +626,7 @@ pub(crate) fn used_breaks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xlcalc::Workbook;
 
     #[test]
     fn capacity_of_the_default_page() {
@@ -704,7 +713,7 @@ mod tests {
         let pr = &PDF600;
         let ps = PageSetup::default();
         let ax = Axes {
-            wb: &wb,
+            wb: wb.book(),
             sheet,
             pr,
             cap: pr.capacity(&ps),

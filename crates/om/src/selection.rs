@@ -1,4 +1,7 @@
-use xlcalc::{paste_area, CellAddr, Notice, Rect, Selection, SheetId};
+use xlcalc::paste_area;
+use xlcalc_calc::calc_notes::Notice;
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_model::workbook::Selection;
 use xlcalc_variant::Variant;
 
 use crate::app::{unsupported, Application, BookId, Mode};
@@ -20,7 +23,8 @@ pub(crate) enum At {
 
 impl Application<'_> {
     pub(crate) fn notice_mark(&self, b: BookId) -> usize {
-        self.book(b).map_or(0, |bk| bk.wb.notices().len())
+        self.book(b)
+            .map_or(0, |bk| bk.wb.own().map_or(0, |w| w.notices().len()))
     }
 
     pub(crate) fn note_selection(
@@ -34,7 +38,11 @@ impl Application<'_> {
         let Ok(bk) = self.book_mut(b) else {
             return;
         };
-        let log = bk.wb.notices_mut();
+        let log = bk
+            .wb
+            .own_mut()
+            .expect("a read-only view book is never borrowed mutably")
+            .notices_mut();
         let mark = mark.min(log.len());
         let after_calc = |log: &[Notice]| {
             log[mark..]
@@ -62,9 +70,9 @@ impl Application<'_> {
 
     pub(crate) fn select(&mut self, b: BookId, s: SheetId, sel: Selection) -> Result<(), OmError> {
         let wb = &mut self.book_mut(b)?.wb;
-        let changed = wb.selection_of(s).areas != sel.areas;
+        let changed = wb.model().selection_of(s).areas != sel.areas;
         let areas = sel.areas.clone();
-        wb.set_selection(s, sel).map_err(edit_error)?;
+        wb.own_mut()?.set_selection(s, sel).map_err(edit_error)?;
         if changed {
             let mark = self.notice_mark(b);
             self.note_selection(b, mark, At::Last, s, &areas);
@@ -73,7 +81,10 @@ impl Application<'_> {
     }
 
     fn is_shown(&self, b: BookId, s: SheetId) -> bool {
-        self.active == Some(b) && self.book(b).is_ok_and(|bk| bk.wb.active_sheet() == s)
+        self.active == Some(b)
+            && self
+                .book(b)
+                .is_ok_and(|bk| bk.wb.model().active_sheet() == s)
     }
 
     pub(crate) fn range_select(
@@ -94,11 +105,12 @@ impl Application<'_> {
             .first()
             .copied()
             .ok_or_else(OmError::object_required)?;
-        let mut sel = self.book(b)?.wb.selection_of(s);
+        let mut sel = self.book(b)?.wb.model().selection_of(s);
         if m.name == "Activate" && sel.contains(first.r0, first.c0) {
             sel.active = (first.r0, first.c0);
             self.book_mut(b)?
                 .wb
+                .own_mut()?
                 .set_selection(s, sel)
                 .map_err(edit_error)?;
         } else {
@@ -109,12 +121,13 @@ impl Application<'_> {
 
     pub(crate) fn app_selection(&mut self) -> Result<Variant, OmError> {
         let b = self.active_book()?;
-        let (id, sheet) = (b.id, b.wb.active_sheet());
-        let sel = b.wb.selection_of(sheet);
+        let (id, sheet) = (b.id, b.wb.model().active_sheet());
+        let sel = b.wb.model().selection_of(sheet);
         let areas = match sel.areas.as_slice() {
             [one] if one.cell_count() == 1 => {
                 vec![b
                     .wb
+                    .model()
                     .merge_at(CellAddr::new(sheet, one.r0, one.c0))
                     .unwrap_or(*one)]
             }
@@ -131,6 +144,7 @@ impl Application<'_> {
         self.select(b, s, Selection::of(&rects))?;
         self.book_mut(b)?
             .wb
+            .own_mut()?
             .set_active_sheet(s)
             .map_err(edit_error)?;
         self.active = Some(b);
@@ -144,12 +158,13 @@ impl Application<'_> {
         stay_on_err: bool,
         f: impl FnOnce(&mut Self) -> Result<R, OmError>,
     ) -> Result<R, OmError> {
-        let was = self.book(b)?.wb.active_sheet();
+        let was = self.book(b)?.wb.model().active_sheet();
         if was == s {
             return f(self);
         }
         self.book_mut(b)?
             .wb
+            .own_mut()?
             .set_active_sheet(s)
             .map_err(edit_error)?;
         let r = f(self);
@@ -158,8 +173,8 @@ impl Application<'_> {
             return r;
         }
         if let Ok(bk) = self.book_mut(b) {
-            if bk.wb.sheet(was).is_some() {
-                let _ = bk.wb.set_active_sheet(was);
+            if bk.wb.model().sheet(was).is_some() {
+                let _ = bk.wb.own_mut()?.set_active_sheet(was);
             }
         }
         r
@@ -211,7 +226,7 @@ impl Application<'_> {
         self.with_sheet_shown(b, s, false, |app| {
             let (ds, dr) = match dest {
                 Some(d) => d,
-                None => match app.book(b)?.wb.selection_of(s).areas.as_slice() {
+                None => match app.book(b)?.wb.model().selection_of(s).areas.as_slice() {
                     [one] => (s, *one),
                     _ => return Err(unsupported("Worksheet", m)),
                 },
@@ -222,6 +237,7 @@ impl Application<'_> {
                 if dest.is_none() {
                     app.book_mut(b)?
                         .wb
+                        .own_mut()?
                         .set_selection(ds, Selection::of(&[paste_area(src, dr)]))
                         .map_err(edit_error)?;
                 }
@@ -231,6 +247,7 @@ impl Application<'_> {
                 let pasted = paste_area(src, dr);
                 app.book_mut(b)?
                     .wb
+                    .own_mut()?
                     .set_selection(ds, Selection::of(&[pasted]))
                     .map_err(edit_error)?;
             }
@@ -259,8 +276,10 @@ impl Application<'_> {
 
         if cut && dr.rows() * dr.cols() > 1 {
             let wb = &self.book(b)?.wb;
-            if wb.filter_mode(ds) && wb.hidden_rows(ds).iter().any(|r| *r >= 1) {
-                let vis: Vec<u32> = (dr.r0..=dr.r1).filter(|r| !wb.row_hidden(ds, *r)).collect();
+            if wb.model().filter_mode(ds) && wb.model().hidden_rows(ds).iter().any(|r| *r >= 1) {
+                let vis: Vec<u32> = (dr.r0..=dr.r1)
+                    .filter(|r| !wb.model().row_hidden(ds, *r))
+                    .collect();
                 if vis.len() > 1 && vis.windows(2).any(|w| w[1] != w[0] + 1) {
                     return Err(OmError::app_defined_with(
                         "This can't be done on a multiple range selection.\n\nSelect a single range and try again.",
@@ -281,19 +300,30 @@ impl Application<'_> {
         };
         let wb = &mut self.book_mut(b)?.wb;
         let pasted = if cut {
-            wb.move_range(ss, src, CellAddr::new(ds, dr.r0, dr.c0))
+            wb.own_mut()?
+                .move_range(ss, src, CellAddr::new(ds, dr.r0, dr.c0))
                 .map_err(edit_error)?;
             Rect::new(dr.r0, dr.c0, dr.r0 + src.rows() - 1, dr.c0 + src.cols() - 1)
         } else {
-            wb.copy_to_range(ss, src, ds, dr).map_err(edit_error)?;
+            wb.own_mut()?
+                .copy_to_range(ss, src, ds, dr)
+                .map_err(edit_error)?;
             paste_area(src, dr)
         };
-        self.book_mut(b)?.wb.hl_paste(ss, src, ds, pasted, cut);
+        self.book_mut(b)?
+            .wb
+            .own_mut()?
+            .doc_mut()
+            .hl_paste(ss, src, ds, pasted, cut);
 
         if objects {
             self.carry_objects(b, (ss, src), (ds, pasted), cut)?;
         }
-        self.book_mut(b)?.wb.notes_paste(ss, src, ds, pasted, cut);
+        self.book_mut(b)?
+            .wb
+            .own_mut()?
+            .doc_mut()
+            .notes_paste(ss, src, ds, pasted, cut);
         self.restore_locked(b, &kept);
         if pasted != dr {
             self.note_selection(b, mark, At::BeforeAfterCalc, ds, &[pasted]);

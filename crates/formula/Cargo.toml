@@ -1,0 +1,15 @@
+[package]
+name = "xlcalc-formula"
+description = "Compiled formula IR of the xlcalc engine: compile, reference adjusting, printing and function metadata"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+xlcalc-core.workspace = true
+xlcalc-stack.workspace = true
+xlcalc-parser.workspace = true
+xlcalc-legacy-tables.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true

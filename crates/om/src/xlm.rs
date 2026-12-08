@@ -1,12 +1,14 @@
-use xlcalc::xlm::{self, XlmEnv, XlmError, XlmNames, XlmVars};
-use xlcalc::{CellAddr, Value, Workbook, XlError};
+use xlcalc_calc::xlm;
+use xlcalc_calc::xlm::{XlmEnv, XlmError, XlmNames, XlmVars};
+use xlcalc_core::address::CellAddr;
+use xlcalc_core::{Value, XlError};
 
 use crate::app::{Application, BookId, Call, Mode};
 use crate::conv::Args;
 use crate::error::OmError;
 use xlcalc_variant::{ObjectId, Variant};
 
-use xlcalc::xlm::{Area, Operand};
+use xlcalc_fnlib::types::{Area, Operand};
 
 mod fmt;
 mod info;
@@ -55,8 +57,8 @@ fn xlm_info_const(name: &str, ty: i32) -> Option<Value> {
     })
 }
 
-fn xlm_formula_a1(text: &str, row: u32, col: u32) -> Option<String> {
-    crate::range::r1c1_to_a1(text, row, col).filter(|t| !t.contains('\u{1}'))
+fn xlm_formula_a1(grid: crate::addr::Grid, text: &str, row: u32, col: u32) -> Option<String> {
+    crate::range::r1c1_to_a1(grid, text, row, col).filter(|t| !t.contains('\u{1}'))
 }
 
 fn first_element(v: Value) -> Value {
@@ -66,7 +68,7 @@ fn first_element(v: Value) -> Value {
     }
 }
 
-fn first_value(wb: &Workbook, op: &Operand) -> Value {
+fn first_value(wb: xlcalc_calc::host::BookRef<'_>, op: &Operand) -> Value {
     match op {
         Operand::Val(v) => v.clone(),
         Operand::Missing => Value::Blank,
@@ -77,8 +79,8 @@ fn first_value(wb: &Workbook, op: &Operand) -> Value {
 }
 
 impl AppEnv<'_, '_> {
-    fn wbr(&self) -> &Workbook {
-        &self.app.book(self.book).expect("macro book").wb
+    fn wbr(&self) -> xlcalc_calc::host::BookRef<'_> {
+        self.app.book(self.book).expect("macro book").wb.read()
     }
 
     fn range(&mut self, area: &Area) -> Result<ObjectId, XlmError> {
@@ -113,10 +115,12 @@ impl AppEnv<'_, '_> {
     fn area_text(&self, a: &Area) -> String {
         let name = self
             .wbr()
+            .model
             .sheet(a.sheet)
             .map(|s| s.name.replace('\'', "''"))
             .unwrap_or_default();
-        let cell = |r: u32, c: u32| format!("${}${}", xlcalc::col_to_letters(c), r + 1);
+        let cell =
+            |r: u32, c: u32| format!("${}${}", xlcalc_core::address::col_to_letters(c), r + 1);
         let one = a.rect.r0 == a.rect.r1 && a.rect.c0 == a.rect.c1;
         if one {
             format!("='{name}'!{}", cell(a.rect.r0, a.rect.c0))
@@ -232,7 +236,10 @@ impl AppEnv<'_, '_> {
             .unwrap_or_default();
         let (count, exists) = {
             let wb = self.wbr();
-            (wb.sheet_count() as i32, wb.sheet_by_name(&sheet).is_some())
+            (
+                wb.model.sheet_count() as i32,
+                wb.model.sheet_by_name(&sheet).is_some(),
+            )
         };
         if !exists {
             return bad;
@@ -342,15 +349,15 @@ impl AppEnv<'_, '_> {
             .unwrap_or_default();
         let wb = self.wbr();
         let (scope, name) = match t.rsplit_once('!') {
-            Some(("", n)) => (wb.active_sheet(), n),
-            Some((s, n)) => match wb.sheet_by_name(s.trim_matches('\'')) {
+            Some(("", n)) => (wb.model.active_sheet(), n),
+            Some((s, n)) => match wb.model.sheet_by_name(s.trim_matches('\'')) {
                 Some(sh) => (sh.id, n),
                 None => return bad,
             },
-            None if wb.sheet(at.sheet).is_some_and(|s| s.kind.is_macro()) => (at.sheet, &*t),
+            None if wb.model.sheet(at.sheet).is_some_and(|s| s.kind.is_macro()) => (at.sheet, &*t),
             None => return bad,
         };
-        let Some(def) = wb.names().lookup(&name.to_uppercase(), scope) else {
+        let Some(def) = wb.model.names().lookup(&name.to_uppercase(), scope) else {
             if wb.name_referred_to(&name.to_uppercase()) {
                 return Ok(Value::Error(XlError::VALUE));
             }
@@ -358,9 +365,9 @@ impl AppEnv<'_, '_> {
         };
         let mut text = format!("={}", wb.name_refers_to_r1c1(def));
 
-        let home = !self.plain && wb.active_sheet() == scope;
-        for s in wb.sheets() {
-            let prefix = format!("{}!", xlcalc::testing::sheet_name_text(&s.name));
+        let home = !self.plain && wb.model.active_sheet() == scope;
+        for s in wb.model.sheets() {
+            let prefix = format!("{}!", xlcalc::sheet_name_text(&s.name));
             let with = match (home, s.id == scope) {
                 (true, true) => String::new(),
                 (true, false) => prefix.clone(),
@@ -378,10 +385,10 @@ impl AppEnv<'_, '_> {
             return bad;
         };
         let sheet = match args.get(1).map(|a| first_value(wb, a)) {
-            None | Some(Value::Blank) => wb.active_sheet(),
+            None | Some(Value::Blank) => wb.model.active_sheet(),
             Some(Value::Text(n)) => {
                 let n = n.rsplit_once(']').map_or(&*n, |x| x.1);
-                match wb.sheet_by_name(n) {
+                match wb.model.sheet_by_name(n) {
                     Some(s) => s.id,
                     None => return bad,
                 }
@@ -395,15 +402,17 @@ impl AppEnv<'_, '_> {
         };
         let def = t.strip_prefix('=').unwrap_or(&t).to_uppercase();
         let own = wb
+            .model
             .sheet(sheet)
-            .map(|s| format!("{}!", xlcalc::testing::sheet_name_text(&s.name)).to_uppercase())
+            .map(|s| format!("{}!", xlcalc::sheet_name_text(&s.name)).to_uppercase())
             .unwrap_or_default();
-        let mut hits: Vec<&xlcalc::NameDef> = wb
+        let mut hits: Vec<&xlcalc_model::workbook::NameDef> = wb
+            .model
             .names()
             .iter()
             .filter(|d| d.scope.is_none() || d.scope == Some(sheet))
             .filter(|d| {
-                let visible = wb.names().is_visible(&d.name.to_uppercase(), d.scope);
+                let visible = wb.model.names().is_visible(&d.name.to_uppercase(), d.scope);
                 match ty {
                     2 => !visible,
                     3 => true,
@@ -473,7 +482,7 @@ impl AppEnv<'_, '_> {
             Some(Value::Number(n)) => Some(format!("{n}")),
             _ => None,
         };
-        let sheet = self.wbr().active_sheet();
+        let sheet = self.wbr().model.active_sheet();
         match self
             .app
             .protect_document(self.book, sheet, [c, o, s], password)
@@ -485,7 +494,10 @@ impl AppEnv<'_, '_> {
 
     fn book_command(&mut self, name: &str, args: &[Operand]) -> Result<Value, XlmError> {
         let root = self.app.handle();
-        let num = |wb: &Workbook, i: usize| match args.get(i).map(|a| first_value(wb, a)) {
+        let num = |wb: xlcalc_calc::host::BookRef<'_>, i: usize| match args
+            .get(i)
+            .map(|a| first_value(wb, a))
+        {
             Some(Value::Number(n)) => Some(n),
             Some(Value::Bool(b)) => Some(f64::from(u8::from(b))),
             _ => None,
@@ -653,33 +665,35 @@ impl AppEnv<'_, '_> {
         }
     }
 
-    fn titles(&self, sheet: xlcalc::SheetId) -> crate::pagegeom::Titles {
+    fn titles(&self, sheet: xlcalc_core::address::SheetId) -> crate::pagegeom::Titles {
         crate::pagegeom::Titles::parse(
             &self.app.print_title_rows(self.book, sheet),
             &self.app.print_title_columns(self.book, sheet),
         )
     }
 
-    fn paper_extent(&self, sheet: xlcalc::SheetId) -> Option<(u32, u32)> {
+    fn paper_extent(&self, sheet: xlcalc_core::address::SheetId) -> Option<(u32, u32)> {
         let wb = self.wbr();
         let u = wb
+            .model
             .merges(sheet)
             .into_iter()
-            .fold(wb.used_range(sheet), |u, m| {
+            .fold(wb.model.used_range(sheet), |u, m| {
                 Some(u.map_or(m, |u| u.union_bounds(&m)))
             })?;
         Some((u.r1 + 1, u.c1 + 1))
     }
 
-    fn doc_sheet(&self, args: &[Operand]) -> Result<xlcalc::SheetId, Value> {
+    fn doc_sheet(&self, args: &[Operand]) -> Result<xlcalc_core::address::SheetId, Value> {
         let Some(a) = args.get(1) else {
-            return Ok(self.wbr().active_sheet());
+            return Ok(self.wbr().model.active_sheet());
         };
         let Value::Text(t) = first_element(first_value(self.wbr(), a)) else {
             return Err(Value::Error(XlError::NA));
         };
         let n = t.rsplit_once(']').map_or(&*t, |x| x.1).to_string();
         self.wbr()
+            .model
             .sheet_by_name(&n)
             .map(|s| s.id)
             .ok_or(Value::Error(XlError::REF))
@@ -755,7 +769,7 @@ impl AppEnv<'_, '_> {
                 let v = self.inv(book, "UpdateRemoteReferences", Call::GET, &[], &[])?;
                 Ok(variant_value(&v).unwrap_or(na))
             }
-            ("GET.DOCUMENT", 48) => Ok(Value::Number(self.wbr().standard_width())),
+            ("GET.DOCUMENT", 48) => Ok(Value::Number(self.wbr().model.standard_width())),
             ("GET.WORKBOOK", 17) => {
                 let v = self.inv(book, "ReadOnlyRecommended", Call::GET, &[], &[])?;
                 Ok(variant_value(&v).unwrap_or(na))
@@ -768,9 +782,16 @@ impl AppEnv<'_, '_> {
 
             ("GET.DOCUMENT", 78) => Ok(Value::Number(600.0)),
             ("GET.DOCUMENT", 42) => {
-                let active = self.wbr().active_sheet();
-                if let Some(spid) = self.wbr().notes(active).map(|(_, n)| n.spid).min() {
-                    let n = self.wbr().legacy_shape_number(active, spid);
+                let active = self.wbr().model.active_sheet();
+                if let Some(spid) = self
+                    .wbr()
+                    .model
+                    .doc()
+                    .notes(active)
+                    .map(|(_, n)| n.spid)
+                    .min()
+                {
+                    let n = self.wbr().model.doc().legacy_shape_number(active, spid);
                     return Ok(Value::Text(format!("Comment {n}").into()));
                 }
                 let s = Self::dispatch(self.inv(root, "ActiveSheet", Call::GET, &[], &[])?)?;
@@ -827,7 +848,7 @@ impl AppEnv<'_, '_> {
                     Err(v) => return Ok(v),
                 };
                 if ty == 87 {
-                    let pos = self.wbr().sheet_position(sheet);
+                    let pos = self.wbr().model.sheet_position(sheet);
                     return Ok(pos.map_or(na, |p| Value::Number((p + 1) as f64)));
                 }
                 let s = match args.get(1) {
@@ -850,18 +871,21 @@ impl AppEnv<'_, '_> {
 
                 let cells = self
                     .wbr()
+                    .model
                     .merges(sheet)
                     .into_iter()
                     .chain(
                         self.wbr()
+                            .model
+                            .doc()
                             .notes(sheet)
-                            .map(|((r, c), _)| xlcalc::Rect::new(r, c, r, c)),
+                            .map(|((r, c), _)| xlcalc_core::address::Rect::new(r, c, r, c)),
                     )
-                    .chain(self.wbr().used_range(sheet))
-                    .fold(self.wbr().ever_used(sheet), |u, m| {
+                    .chain(self.wbr().model.used_range(sheet))
+                    .fold(self.wbr().model.ever_used(sheet), |u, m| {
                         Some(u.map_or(m, |u| u.union_bounds(&m)))
                     });
-                let rows = self.wbr().marked_rows(sheet);
+                let rows = self.wbr().model.marked_rows(sheet);
                 let n = match (cells, rows) {
                     (None, None) => 0,
                     (c, r) => {
@@ -1020,7 +1044,7 @@ impl AppEnv<'_, '_> {
                     Ok(out.remove(0))
                 } else {
                     let cols = out.len() as u32;
-                    Ok(xlcalc::Array::new(1, cols, out).into_value())
+                    Ok(xlcalc_core::Array::new(1, cols, out).into_value())
                 }
             }
             ("GET.WORKBOOK", 4) => {
@@ -1046,7 +1070,7 @@ impl AppEnv<'_, '_> {
                     Ok(s) => s,
                     Err(v) => return Ok(v),
                 };
-                let (above, left, _) = self.wbr().outline_settings(sheet);
+                let (above, left, _) = self.wbr().model.doc().outline_settings(sheet);
                 Ok(Value::Bool(if ty == 38 { !above } else { !left }))
             }
             ("GET.DOCUMENT", 51) => {
@@ -1056,7 +1080,7 @@ impl AppEnv<'_, '_> {
                 };
 
                 Ok(Value::Number(f64::from(u8::from(
-                    self.wbr().notes(sheet).next().is_some(),
+                    self.wbr().model.doc().notes(sheet).next().is_some(),
                 ))))
             }
 
@@ -1082,9 +1106,13 @@ impl AppEnv<'_, '_> {
                 Ok(variant_value(&v).unwrap_or(na))
             }
 
-            ("GET.DOCUMENT", 28 | 29) if self.wbr().style_table().get("Normal").is_some() => {
+            ("GET.DOCUMENT", 28 | 29)
+                if self.wbr().model.doc().style_table().get("Normal").is_some() =>
+            {
                 let f = self
                     .wbr()
+                    .model
+                    .doc()
                     .style_table()
                     .get("Normal")
                     .map(|s| s.style.font.clone());
@@ -1154,7 +1182,10 @@ impl AppEnv<'_, '_> {
     }
 
     fn range_command(&mut self, name: &str, args: &[Operand]) -> Result<Value, XlmError> {
-        let num = |wb: &Workbook, i: usize| match args.get(i).map(|a| first_value(wb, a)) {
+        let num = |wb: xlcalc_calc::host::BookRef<'_>, i: usize| match args
+            .get(i)
+            .map(|a| first_value(wb, a))
+        {
             Some(Value::Number(n)) => Some(n),
             Some(Value::Bool(b)) => Some(f64::from(u8::from(b))),
             _ => None,
@@ -1219,10 +1250,10 @@ impl AppEnv<'_, '_> {
 
     fn select_cmd(&mut self, args: &[Operand]) -> Result<Value, XlmError> {
         let wb = self.wbr();
-        let s = wb.active_sheet();
-        let cur = wb.selection_of(s);
+        let s = wb.model.active_sheet();
+        let cur = wb.model.selection_of(s);
         let (ar, ac) = cur.active;
-        let areas: Vec<xlcalc::Rect> = match args.first() {
+        let areas: Vec<xlcalc_core::address::Rect> = match args.first() {
             None | Some(Operand::Missing) => cur.areas.clone(),
             Some(Operand::Ref(r)) => {
                 if r.areas().iter().any(|a| a.sheet != s) {
@@ -1238,7 +1269,7 @@ impl AppEnv<'_, '_> {
                 _ => return Ok(Value::Bool(false)),
             },
         };
-        let mut sel = xlcalc::Selection::of(&areas);
+        let mut sel = xlcalc_model::workbook::Selection::of(&areas);
         match args.get(1) {
             Some(Operand::Ref(r)) => match r.areas().first() {
                 Some(a) if a.sheet == s && sel.contains(a.rect.r0, a.rect.c0) => {
@@ -1266,13 +1297,15 @@ impl AppEnv<'_, '_> {
 }
 
 impl XlmEnv for AppEnv<'_, '_> {
-    fn wb(&self) -> &Workbook {
+    fn wb(&self) -> xlcalc_calc::host::BookRef<'_> {
         self.wbr()
     }
 
     fn store(&mut self, addr: CellAddr, v: Value) {
         if let Ok(b) = self.app.book_mut(self.book) {
-            b.wb.xlm_store(addr, v);
+            b.wb.own_mut()
+                .expect("a read-only view book is never borrowed mutably")
+                .xlm_store(addr, v);
         }
     }
 
@@ -1280,10 +1313,15 @@ impl XlmEnv for AppEnv<'_, '_> {
         if let Ok(b) = self.app.book_mut(self.book) {
             let mut plain = false;
             for (addr, v) in cells {
-                plain |= b.wb.xlm_write_value(addr, v);
+                plain |=
+                    b.wb.own_mut()
+                        .expect("a read-only view book is never borrowed mutably")
+                        .xlm_write_value(addr, v);
             }
             if plain {
-                b.wb.note_number_format(None);
+                b.wb.own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .note_number_format(None);
             }
         }
     }
@@ -1291,7 +1329,7 @@ impl XlmEnv for AppEnv<'_, '_> {
     fn command(&mut self, name: &str, args: &[Operand], at: CellAddr) -> Result<Value, XlmError> {
         let yes = Ok(Value::Bool(true));
         match name {
-            "SET.VALUE" => Ok(xlcalc::xlm::set_value_command(self, args, at)),
+            "SET.VALUE" => Ok(xlcalc_calc::xlm::set_value_command(self, args, at)),
 
             "FORMULA.ARRAY" => {
                 let text = match args.first().map(|op| first_value(self.wbr(), op)) {
@@ -1303,12 +1341,13 @@ impl XlmEnv for AppEnv<'_, '_> {
                     return Ok(Value::Bool(false));
                 };
                 let a1 = if text.starts_with('=') {
-                    if crate::range::r1c1_to_a1(&text, area.rect.r0, area.rect.c0)
+                    if crate::range::r1c1_to_a1(self.app.grid, &text, area.rect.r0, area.rect.c0)
                         .is_some_and(|t| t.contains('\u{1}'))
                     {
                         return Ok(Value::Error(XlError::VALUE));
                     }
-                    match crate::range::r1c1_to_a1(&text, area.rect.r0, area.rect.c0) {
+                    match crate::range::r1c1_to_a1(self.app.grid, &text, area.rect.r0, area.rect.c0)
+                    {
                         Some(t) => t,
                         None => return Ok(Value::Bool(false)),
                     }
@@ -1331,11 +1370,11 @@ impl XlmEnv for AppEnv<'_, '_> {
                     Some(op) => Self::reference(op).cloned(),
                     None => {
                         let wb = self.wbr();
-                        let s = wb.active_sheet();
-                        let (r, c) = wb.active_cell_of(s);
+                        let s = wb.model.active_sheet();
+                        let (r, c) = wb.model.active_cell_of(s);
                         Some(Area {
                             sheet: s,
-                            rect: xlcalc::Rect::new(r, c, r, c),
+                            rect: xlcalc_core::address::Rect::new(r, c, r, c),
                         })
                     }
                 };
@@ -1344,11 +1383,14 @@ impl XlmEnv for AppEnv<'_, '_> {
                 };
 
                 if let Ok(b) = self.app.book_mut(self.book) {
-                    b.wb.note_number_format(None);
+                    b.wb.own_mut()
+                        .expect("a read-only view book is never borrowed mutably")
+                        .note_number_format(None);
                 }
 
                 if let Value::Text(t) = &text {
-                    if t.starts_with('=') && xlm_formula_a1(t, area.rect.r0, area.rect.c0).is_none()
+                    if t.starts_with('=')
+                        && xlm_formula_a1(self.app.grid, t, area.rect.r0, area.rect.c0).is_none()
                     {
                         return Ok(Value::Error(XlError::VALUE));
                     }
@@ -1369,11 +1411,14 @@ impl XlmEnv for AppEnv<'_, '_> {
                     return Ok(Value::Bool(false));
                 };
                 let sheet = t.rsplit_once(']').map_or(&*t, |x| x.1).to_string();
-                let found = self.wbr().sheet_by_name(&sheet).map(|s| s.id);
+                let found = self.wbr().model.sheet_by_name(&sheet).map(|s| s.id);
                 match found {
                     Some(id) => {
                         if let Ok(b) = self.app.book_mut(self.book) {
-                            let _ = b.wb.set_active_sheet(id);
+                            let _ =
+                                b.wb.own_mut()
+                                    .expect("a read-only view book is never borrowed mutably")
+                                    .set_active_sheet(id);
                         }
                         yes
                     }
@@ -1403,13 +1448,13 @@ impl XlmEnv for AppEnv<'_, '_> {
                         Some(a) => self.area_text(a),
                         None => match op {
                             Operand::Val(Value::Text(t)) if t.starts_with('=') => {
-                                match xlm_formula_a1(t, at.row, at.col) {
+                                match xlm_formula_a1(self.app.grid, t, at.row, at.col) {
                                     Some(a1) => a1,
                                     None => return Ok(Value::Error(XlError::VALUE)),
                                 }
                             }
 
-                            Operand::Val(v) => match xlcalc::xlm::const_text(v) {
+                            Operand::Val(v) => match xlcalc_calc::xlm::const_text(v) {
                                 Some(t) => t,
                                 None => return Ok(Value::Error(XlError::VALUE)),
                             },
@@ -1418,20 +1463,24 @@ impl XlmEnv for AppEnv<'_, '_> {
                     },
                     None => return Ok(Value::Error(XlError::VALUE)),
                 };
-                let ok = self
-                    .app
-                    .book_mut(self.book)
-                    .is_ok_and(|b| b.wb.define_name(&n, &refers, None).is_ok());
+                let ok = self.app.book_mut(self.book).is_ok_and(|b| {
+                    b.wb.own_mut()
+                        .expect("a read-only view book is never borrowed mutably")
+                        .define_name(&n, &refers, None)
+                        .is_ok()
+                });
                 Ok(Value::Bool(ok))
             }
             "DELETE.NAME" => {
                 let Some(Value::Text(n)) = args.first().map(|a| first_value(self.wbr(), a)) else {
                     return Ok(Value::Error(XlError::VALUE));
                 };
-                let ok = self
-                    .app
-                    .book_mut(self.book)
-                    .is_ok_and(|b| b.wb.delete_name(&n, None).is_some());
+                let ok = self.app.book_mut(self.book).is_ok_and(|b| {
+                    b.wb.own_mut()
+                        .expect("a read-only view book is never borrowed mutably")
+                        .delete_name(&n, None)
+                        .is_some()
+                });
                 Ok(Value::Bool(ok))
             }
             "PASTE" | "PASTE.SPECIAL" | "SORT" | "FILTER" | "WORKBOOK.INSERT"
@@ -1477,7 +1526,7 @@ impl XlmEnv for AppEnv<'_, '_> {
     fn persist(&mut self, vars: &XlmVars, names: &XlmNames) {
         let mut defs = Vec::new();
         for ((sheet, key), op) in vars {
-            let Some(text) = xlcalc::xlm::var_text(self.wbr(), op) else {
+            let Some(text) = xlcalc_calc::xlm::var_text(self.wbr(), op) else {
                 continue;
             };
             let shown = names
@@ -1490,7 +1539,10 @@ impl XlmEnv for AppEnv<'_, '_> {
             return;
         };
         for (sheet, key, text) in defs {
-            let _ = b.wb.define_name(&key, &text, Some(sheet));
+            let _ =
+                b.wb.own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .define_name(&key, &text, Some(sheet));
         }
     }
 }
@@ -1506,24 +1558,23 @@ fn run_error(e: XlmError) -> OmError {
     }
 }
 
-thread_local! {
-
-    static SETTLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 impl Application<'_> {
     pub(crate) fn xlm_info_settle(&mut self) {
-        if SETTLING.get() {
+        if self.xlm_settling {
             return;
         }
-        SETTLING.set(true);
+        self.xlm_settling = true;
         let ids: Vec<BookId> = self.books.iter().map(|b| b.id).collect();
         let mut asked_any = Vec::new();
         for _ in 0..8 {
             let mut any = false;
             for &book in &ids {
                 let asked = match self.book_mut(book) {
-                    Ok(b) => b.wb.xlm_info_take(),
+                    Ok(b) => {
+                        b.wb.own_mut()
+                            .expect("a read-only view book is never borrowed mutably")
+                            .xlm_info_take()
+                    }
                     Err(_) => continue,
                 };
                 if asked.is_empty() {
@@ -1548,7 +1599,9 @@ impl Application<'_> {
                     })
                     .collect();
                 if let Ok(b) = self.book_mut(book) {
-                    b.wb.xlm_info_answer(answers);
+                    b.wb.own_mut()
+                        .expect("a read-only view book is never borrowed mutably")
+                        .xlm_info_answer(answers);
                 }
             }
             if !any {
@@ -1557,10 +1610,12 @@ impl Application<'_> {
         }
         for book in asked_any {
             if let Ok(b) = self.book_mut(book) {
-                b.wb.xlm_info_forget();
+                b.wb.own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .xlm_info_forget();
             }
         }
-        SETTLING.set(false);
+        self.xlm_settling = false;
     }
 }
 
@@ -1573,7 +1628,11 @@ impl AppEnv<'_, '_> {
                     let book = self.app.book(self.book).map(|b| b.name.clone());
                     let sheet = t.rsplit_once(']').map_or(&*t, |x| x.1);
                     book.is_ok_and(|b| b.eq_ignore_ascii_case(&t))
-                        || self.wbr().sheet_by_name(sheet.trim_matches('\'')).is_some()
+                        || self
+                            .wbr()
+                            .model
+                            .sheet_by_name(sheet.trim_matches('\''))
+                            .is_some()
                 }
                 _ => false,
             };
@@ -1590,17 +1649,17 @@ impl Application<'_> {
         let book = self.active_book().ok()?;
         let wb = &book.wb;
         let key = text.to_uppercase();
-        if let Some(t) = xlm::name_target(wb, &key, wb.active_sheet()) {
+        if let Some(t) = xlm::name_target(wb.read(), &key, wb.model().active_sheet()) {
             return Some((book.id, t));
         }
         let (sheet, cell) = text.rsplit_once('!')?;
-        let sheet = wb.sheet_by_name(sheet.trim_matches('\''))?;
+        let sheet = wb.model().sheet_by_name(sheet.trim_matches('\''))?;
 
-        if let Some(t) = xlm::name_target(wb, &cell.to_uppercase(), sheet.id) {
+        if let Some(t) = xlm::name_target(wb.read(), &cell.to_uppercase(), sheet.id) {
             return Some((book.id, t));
         }
         let s = Some(sheet).filter(|s| s.kind.is_macro())?;
-        let at = xlcalc::parse_cell_ref(wb, &cell.replace('$', ""), s.id)?;
+        let at = xlcalc::parse_cell_ref(wb.own().ok()?, &cell.replace('$', ""), s.id)?;
         Some((book.id, at))
     }
 
@@ -1651,7 +1710,7 @@ impl Application<'_> {
         let (book, host) = {
             let b = self.active_book()?;
 
-            let s = b.wb.active_sheet();
+            let s = b.wb.model().active_sheet();
             (b.id, CellAddr::new(s, 1, 1))
         };
         let mut env = AppEnv {

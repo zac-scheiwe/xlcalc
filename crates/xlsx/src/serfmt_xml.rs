@@ -1,5 +1,5 @@
 use crate::xml::Node;
-use xlcalc::drawing::{DataLabels, ErrorBars, SeriesFmt, Trendline};
+use xlcalc_model::drawing::{DataLabels, ErrorBars, SeriesFmt, Trendline};
 
 fn srgb(c: i32) -> String {
     format!(

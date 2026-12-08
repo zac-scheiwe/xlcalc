@@ -1,6 +1,7 @@
-use xlcalc::drawing::{pt_to_emu, Chart, Pos, Shape, ShapeKind, ShapeProps, EMU_PT};
-use xlcalc::objfmla::ObjFmla;
-use xlcalc::{Rect, SheetId, Workbook};
+use xlcalc::Workbook;
+use xlcalc_core::address::{Rect, SheetId};
+use xlcalc_model::drawing::{pt_to_emu, Chart, Pos, Shape, ShapeKind, ShapeProps, EMU_PT};
+use xlcalc_model::objfmla::ObjFmla;
 use xlcalc_variant::Variant;
 
 mod clip;
@@ -309,7 +310,7 @@ impl Item {
 
 impl Application<'_> {
     pub(crate) fn draw_wb(&mut self, b: BookId) -> Result<&mut Workbook, OmError> {
-        Ok(&mut self.book_mut(b)?.wb)
+        self.book_mut(b)?.wb.own_mut()
     }
 
     pub(crate) fn draw_obj(&mut self, b: BookId, s: SheetId, id: u32, kind: DrawKind) -> Variant {
@@ -330,26 +331,27 @@ impl Application<'_> {
         let src_name = book.name.clone();
         let sheet_name = book
             .wb
+            .model()
             .sheet(s)
             .map(|x| x.name.to_string())
             .ok_or_else(OmError::object_required)?;
-        let mut drawing = book.wb.drawing(s).cloned().unwrap_or_default();
-        for sh in &mut drawing.shapes {
-            if let Some(c) = &mut sh.chart {
-                c.carry_label_cells(None);
-                for p in c.parts_mut() {
-                    if let Some(t) = crate::charts::external_text(&book.wb, p, &src_name) {
-                        *p = xlcalc::drawing::Part::External(t);
-                    }
-                }
-            }
-        }
+        let mut drawing = book.wb.doc().drawing(s).cloned().unwrap_or_default();
+        let links: Vec<_> = drawing
+            .shapes
+            .iter_mut()
+            .filter_map(|s| s.chart.as_mut())
+            .map(|c| crate::chart_copy::take_links(self.grid, book.wb.read(), &src_name, c))
+            .collect();
         let name = format!("Book{}", self.next_book_number());
         let mut wb = Workbook::empty();
         let ns = wb
             .add_chart_sheet_before(&sheet_name, None)
             .map_err(|_| OmError::app_defined())?;
-        *wb.drawing_mut(ns) = drawing;
+        let charts = drawing.shapes.iter_mut().filter_map(|s| s.chart.as_mut());
+        for (c, links) in charts.zip(links) {
+            crate::chart_copy::put_links(wb.book(), ns, c, links);
+        }
+        *wb.doc_mut().drawing_mut(ns) = drawing;
         let id = self.open_new(wb, name, String::new());
         self.book_mut(id)?.saved = true;
         Ok(Variant::Bool(true))
@@ -358,13 +360,14 @@ impl Application<'_> {
     pub(crate) fn chart_sheet_ref(&mut self, b: BookId, s: SheetId) -> Result<DrawRef, OmError> {
         let wb = self.draw_wb(b)?;
         let found = wb
+            .doc()
             .drawing(s)
             .and_then(|d| d.shapes.iter().find(|x| x.chart.is_some()).map(|x| x.id));
         let id = match found {
             Some(id) => id,
             None => {
                 let id = wb.add_shape(s, ShapeKind::Chart, "Chart", [0.0, 0.0, 480.0, 288.0]);
-                if let Some(sh) = wb.drawing_mut(s).get_mut(id) {
+                if let Some(sh) = wb.doc_mut().drawing_mut(s).get_mut(id) {
                     let mut c = Chart::new();
                     c.plot_by = 1;
                     sh.chart = Some(c);
@@ -390,8 +393,9 @@ impl Application<'_> {
         let on_sheet = self
             .book(b)?
             .wb
+            .model()
             .sheet(r.sheet)
-            .is_some_and(|x| x.kind == xlcalc::SheetKind::Chart);
+            .is_some_and(|x| x.kind == xlcalc_model::workbook::SheetKind::Chart);
         let chart = self
             .shape_clone(r)?
             .chart
@@ -403,6 +407,7 @@ impl Application<'_> {
                     if let Some(n) = name {
                         self.book_mut(b)?
                             .wb
+                            .own_mut()?
                             .rename_sheet(r.sheet, &n)
                             .map_err(|_| OmError::app_defined())?;
                     }
@@ -414,18 +419,24 @@ impl Application<'_> {
                     None => loop {
                         let n = format!("Chart{}", book.next_chart);
                         book.next_chart += 1;
-                        if book.wb.sheet_by_name(&n).is_none() {
+                        if book.wb.model().sheet_by_name(&n).is_none() {
                             break n;
                         }
                     },
                 };
                 let new = book
                     .wb
+                    .own_mut()?
                     .add_chart_sheet_before(&name, Some(r.sheet))
                     .map_err(|_| OmError::app_defined())?;
-                book.wb.drawing_mut(r.sheet).shapes.retain(|x| x.id != r.id);
+                book.wb
+                    .own_mut()?
+                    .doc_mut()
+                    .drawing_mut(r.sheet)
+                    .shapes
+                    .retain(|x| x.id != r.id);
                 let nr = self.chart_sheet_ref(b, new)?;
-                if let Some(sh) = self.draw_wb(b)?.drawing_mut(new).get_mut(nr.id) {
+                if let Some(sh) = self.draw_wb(b)?.doc_mut().drawing_mut(new).get_mut(nr.id) {
                     sh.chart = Some(chart);
                 }
                 Ok(self.alloc(Object::Chart(b, new)))
@@ -434,18 +445,22 @@ impl Application<'_> {
                 let name = name.ok_or_else(OmError::app_defined)?;
                 let wb = self.draw_wb(b)?;
                 let host = wb
+                    .model()
                     .sheet_by_name(&name)
                     .map(|x| x.id)
                     .ok_or_else(OmError::app_defined)?;
                 let id = wb.add_shape(host, ShapeKind::Chart, "Chart", [0.0, 0.0, 360.0, 216.0]);
-                if let Some(sh) = wb.drawing_mut(host).get_mut(id) {
+                if let Some(sh) = wb.doc_mut().drawing_mut(host).get_mut(id) {
                     sh.chart = Some(chart);
                 }
                 if on_sheet {
                     wb.delete_sheet(r.sheet)
                         .map_err(|_| OmError::app_defined())?;
                 } else {
-                    wb.drawing_mut(r.sheet).shapes.retain(|x| x.id != r.id);
+                    wb.doc_mut()
+                        .drawing_mut(r.sheet)
+                        .shapes
+                        .retain(|x| x.id != r.id);
                 }
                 Ok(self.draw_obj(b, host, id, DrawKind::Chart))
             }
@@ -464,6 +479,7 @@ impl Application<'_> {
     pub(crate) fn shape_clone(&self, r: &DrawRef) -> Result<Shape, OmError> {
         let bk = self.book(r.book)?;
         bk.wb
+            .doc()
             .drawing(r.sheet)
             .and_then(|d| d.get(r.id))
             .cloned()
@@ -474,6 +490,7 @@ impl Application<'_> {
         let bk = self.book(b)?;
         Ok(bk
             .wb
+            .doc()
             .drawing(s)
             .map(|d| {
                 d.shapes
@@ -502,7 +519,7 @@ impl Application<'_> {
             return Ok(Vec::new());
         }
         let bk = self.book(b)?;
-        let blocks: Vec<Vec<u32>> = match bk.wb.drawing(s) {
+        let blocks: Vec<Vec<u32>> = match bk.wb.doc().drawing(s) {
             Some(d) => top.iter().map(|x| d.block(x.id)).collect(),
             None => Vec::new(),
         };
@@ -543,7 +560,7 @@ impl Application<'_> {
     fn z_position(&mut self, b: BookId, s: SheetId, id: u32) -> Result<i32, OmError> {
         let top = self.top_level(b, s)?;
         let controls = self.control_slots(b, s, &top)?;
-        let Some(d) = self.book(b)?.wb.drawing(s) else {
+        let Some(d) = self.book(b)?.wb.doc().drawing(s) else {
             return Ok(1);
         };
         let pos = d.index_of(id).unwrap_or(0);
@@ -555,7 +572,7 @@ impl Application<'_> {
     fn z_move(&mut self, b: BookId, s: SheetId, id: u32, cmd: i32) -> Result<(), OmError> {
         let top = self.top_level(b, s)?;
         if !top.iter().any(|x| x.id == id) {
-            self.draw_wb(b)?.z_order(s, id, cmd);
+            self.draw_wb(b)?.doc_mut().z_order(s, id, cmd);
             return Ok(());
         }
 
@@ -579,6 +596,7 @@ impl Application<'_> {
         let block = self
             .book(b)?
             .wb
+            .doc()
             .drawing(s)
             .map(|d| d.block(id))
             .unwrap_or_default();
@@ -595,7 +613,7 @@ impl Application<'_> {
             }
         }
         if neighbour.is_none() {
-            self.draw_wb(b)?.z_order(s, id, cmd);
+            self.draw_wb(b)?.doc_mut().z_order(s, id, cmd);
         }
         Ok(())
     }
@@ -605,13 +623,14 @@ impl Application<'_> {
         let mut notes: Vec<(u32, u32)> = self
             .book(b)?
             .wb
+            .doc()
             .notes(s)
             .map(|(_, n)| (n.spid, n.id))
             .collect();
         notes.sort_unstable();
         let wb = &self.book(b)?.wb;
         v.extend(notes.into_iter().map(|(spid, id)| {
-            let name = format!("Comment {}", wb.legacy_shape_number(s, spid));
+            let name = format!("Comment {}", wb.doc().legacy_shape_number(s, spid));
             (Item::Note(id), name)
         }));
         Ok(v)
@@ -633,7 +652,7 @@ impl Application<'_> {
             .controls
             .get(&s)
             .map_or(0, |c| c.list.iter().filter(|c| c.spid < spid).count());
-        let notes = bk.wb.notes(s).filter(|(_, n)| n.spid < spid).count();
+        let notes = bk.wb.doc().notes(s).filter(|(_, n)| n.spid < spid).count();
         Ok(Variant::I4((others + controls + notes) as i32 + 1))
     }
 
@@ -647,7 +666,7 @@ impl Application<'_> {
             return Ok(());
         }
         let bk = self.book(b)?;
-        let legacy = bk.wb.notes(s).next().is_some()
+        let legacy = bk.wb.doc().notes(s).next().is_some()
             || bk
                 .controls
                 .get(&s)
@@ -656,8 +675,8 @@ impl Application<'_> {
             return Ok(());
         };
         let wb = &mut self.book_mut(current)?.wb;
-        let sheet = wb.active_sheet();
-        wb.legacy_drawing_ensure(sheet);
+        let sheet = wb.model().active_sheet();
+        wb.own_mut()?.doc_mut().legacy_drawing_ensure(sheet);
         Ok(())
     }
 
@@ -762,6 +781,7 @@ impl Application<'_> {
                 let kind = self
                     .book(b)?
                     .wb
+                    .doc()
                     .drawing(s)
                     .and_then(|d| d.get(*id))
                     .and_then(|sh| match sh.kind {
@@ -797,7 +817,7 @@ impl Application<'_> {
         };
         let found = match index {
             Variant::Bstr(name) => {
-                let flat = self.book(r.book)?.wb.drawing(r.sheet).and_then(|d| {
+                let flat = self.book(r.book)?.wb.doc().drawing(r.sheet).and_then(|d| {
                     d.shapes
                         .iter()
                         .find(|x| {
@@ -853,7 +873,7 @@ impl Application<'_> {
         use InvokeKind::*;
         let (b, s) = (r.book, r.sheet);
         let shapes = r.kind == DrawKind::Shapes;
-        if self.book(b)?.wb.sheet(s).is_none() {
+        if self.book(b)?.wb.model().sheet(s).is_none() {
             return Err(OmError::object_required());
         }
         match (m.name, m.kind) {
@@ -863,7 +883,7 @@ impl Application<'_> {
                     let read = self.merged_items(b, s)?.len();
                     let bk = self.book(b)?;
                     let husks = bk.controls.get(&s).map_or(0, |c| c.husks);
-                    read + bk.wb.notes(s).count() + husks
+                    read + bk.wb.doc().notes(s).count() + husks
                 } else {
                     self.top_level(b, s)?
                         .iter()
@@ -930,7 +950,7 @@ impl Application<'_> {
                 ];
                 let wb = self.draw_wb(b)?;
                 let id = wb.add_shape(s, ShapeKind::Chart, "Chart", rect);
-                if let Some(sh) = wb.drawing_mut(s).get_mut(id) {
+                if let Some(sh) = wb.doc_mut().drawing_mut(s).get_mut(id) {
                     let mut c = Chart::new();
                     c.chart_type = ty;
 
@@ -972,7 +992,7 @@ impl Application<'_> {
                 check_extent(&[rect[2], rect[3]])?;
                 let wb = self.draw_wb(b)?;
                 let id = wb.add_shape(s, ShapeKind::Line, "Straight Connector", rect);
-                if let Some(sh) = wb.drawing_mut(s).get_mut(id) {
+                if let Some(sh) = wb.doc_mut().drawing_mut(s).get_mut(id) {
                     sh.flip_h = ex < bx;
                     sh.flip_v = ey < by;
                 }
@@ -1013,12 +1033,12 @@ impl Application<'_> {
                 let (x, y) = (pt_to_emu(num(a, 3)?), pt_to_emu(num(a, 4)?));
                 let wb = self.draw_wb(b)?;
 
-                wb.drawing_mut(s).next_id += 1;
+                wb.doc_mut().drawing_mut(s).next_id += 1;
                 let id = wb.add_shape(s, ShapeKind::Picture, "Picture", [0.0; 4]);
                 wb.set_shape_rect(s, id, (x, y, w, h));
                 wb.set_shape_placement(s, id, 2);
-                if let Some(sh) = wb.drawing_mut(s).get_mut(id) {
-                    sh.image = Some(xlcalc::drawing::Image {
+                if let Some(sh) = wb.doc_mut().drawing_mut(s).get_mut(id) {
+                    sh.image = Some(xlcalc_model::drawing::Image {
                         ext: ext.to_string(),
                         bytes,
                         linked: link,
@@ -1033,15 +1053,21 @@ impl Application<'_> {
                 let rect = [num(a, 0)?, num(a, 1)?, num(a, 2)?, num(a, 3)?];
                 let wb = self.draw_wb(b)?;
                 let id = wb.add_shape(s, ShapeKind::Chart, "Chart", rect);
-                if let Some(sh) = wb.drawing_mut(s).get_mut(id) {
+                if let Some(sh) = wb.doc_mut().drawing_mut(s).get_mut(id) {
                     sh.chart = Some(Chart::new());
                 }
 
-                let (row, col) = wb.active_cell_of(s);
-                let region = wb.current_region(s, Rect::cell(row, col));
+                let (row, col) = wb.model().active_cell_of(s);
+                let region = wb.book().current_region(s, Rect::cell(row, col));
                 let mut seen = Chart::new();
-                let (by, series) =
-                    xlcalc::chart_src::series_from_block(wb, s, region, None, seen.chart_type, &[]);
+                let (by, series) = xlcalc_model::chart_src::series_from_block(
+                    wb.model(),
+                    s,
+                    region,
+                    None,
+                    seen.chart_type,
+                    &[],
+                );
                 seen.plot_by = by;
                 seen.series = series;
                 let dref = DrawRef {
@@ -1057,7 +1083,8 @@ impl Application<'_> {
             }
             ("Delete", _) if !shapes => {
                 let wb = self.draw_wb(b)?;
-                wb.drawing_mut(s)
+                wb.doc_mut()
+                    .drawing_mut(s)
                     .shapes
                     .retain(|x| x.kind != ShapeKind::Chart);
                 Ok(Variant::Empty)
@@ -1073,7 +1100,7 @@ impl Application<'_> {
 
         let q = sh.rotation.rem_euclid(180.0);
         let pos = if (45.0..135.0).contains(&q) {
-            let (x, y, w, h) = wb.shape_rect_emu(r.sheet, &sh.pos);
+            let (x, y, w, h) = wb.model().shape_rect_emu(r.sheet, &sh.pos);
             let (cx, cy) = (x + w / 2, y + h / 2);
             Pos::Abs {
                 x: (cx - h / 2).max(0),
@@ -1084,7 +1111,7 @@ impl Application<'_> {
         } else {
             sh.pos
         };
-        let (tl, bright) = wb.shape_cells(r.sheet, &pos);
+        let (tl, bright) = wb.read().shape_cells(r.sheet, &pos);
         let (row, col) = if br { bright } else { tl };
         self.new_range(r.book, r.sheet, Rect::cell(row, col), Mode::Cells)
     }
@@ -1108,7 +1135,7 @@ impl Application<'_> {
             }
             sh => sh?,
         };
-        let rect = self.book(b)?.wb.shape_rect_emu(s, &sh.pos);
+        let rect = self.book(b)?.wb.model().shape_rect_emu(s, &sh.pos);
         let put = m.kind == Put || m.kind == PutRef;
         let is_group = matches!(sh.kind, ShapeKind::Group(_));
         let set_rect = |app: &mut Self, rc: (i64, i64, i64, i64)| -> Result<Variant, OmError> {
@@ -1133,7 +1160,7 @@ impl Application<'_> {
 
         if put
             && matches!(m.name, "Left" | "Top" | "Width" | "Height")
-            && self.book(b)?.wb.slicer_position_locked(s, id)
+            && self.book(b)?.wb.doc().slicer_position_locked(s, id)
         {
             return Err(OmError::exception(0x8007_0057_u32 as i32, None));
         }
@@ -1151,7 +1178,7 @@ impl Application<'_> {
                 if !chart_obj && !(1..=254).contains(&name.encode_utf16().count()) {
                     return Err(out_of_range());
                 }
-                if let Some(x) = self.draw_wb(b)?.drawing_mut(s).get_mut(id) {
+                if let Some(x) = self.draw_wb(b)?.doc_mut().drawing_mut(s).get_mut(id) {
                     x.name = name;
                 }
                 Ok(Variant::Empty)
@@ -1237,7 +1264,7 @@ impl Application<'_> {
             ("LockAspectRatio", false) => Ok(Variant::I4(if sh.lock_aspect { -1 } else { 0 })),
             ("LockAspectRatio", true) => {
                 let v = !matches!(a.put.as_ref(), Some(Variant::I4(0) | Variant::Bool(false)));
-                if let Some(x) = self.draw_wb(b)?.drawing_mut(s).get_mut(id) {
+                if let Some(x) = self.draw_wb(b)?.doc_mut().drawing_mut(s).get_mut(id) {
                     x.lock_aspect = v;
                 }
                 Ok(Variant::Empty)
@@ -1252,7 +1279,7 @@ impl Application<'_> {
                     return Err(OmError::unable_to_set("Placement", r.kind.interface_name()));
                 }
                 let wb = self.draw_wb(b)?;
-                let block = wb.drawing_mut(s).block(id);
+                let block = wb.doc_mut().drawing_mut(s).block(id);
                 for i in block {
                     wb.set_shape_placement(s, i, p);
                 }
@@ -1272,7 +1299,7 @@ impl Application<'_> {
                     Some(v) => crate::controls::num_arg(v, a.lcid)? != 0.0,
                     None => return Err(OmError::type_mismatch()),
                 };
-                let d = self.draw_wb(b)?.drawing_mut(s);
+                let d = self.draw_wb(b)?.doc_mut().drawing_mut(s);
                 for i in d.block(id) {
                     if let Some(x) = d.get_mut(i) {
                         x.visible = v;
@@ -1295,7 +1322,7 @@ impl Application<'_> {
                 let old = base_name(&sh.kind);
                 let new_kind = ShapeKind::Auto(v);
                 let new_base = base_name(&new_kind);
-                if let Some(x) = self.draw_wb(b)?.drawing_mut(s).get_mut(id) {
+                if let Some(x) = self.draw_wb(b)?.doc_mut().drawing_mut(s).get_mut(id) {
                     if matches!(sh.kind, ShapeKind::TextBox) {
                         x.props.text_auto = v;
                     } else {
@@ -1370,7 +1397,7 @@ impl Application<'_> {
             ("Decorative", true) => {
                 let v = put_i32(a)? != 0;
                 if v {
-                    if let Some(x) = self.draw_wb(b)?.drawing_mut(s).get_mut(id) {
+                    if let Some(x) = self.draw_wb(b)?.doc_mut().drawing_mut(s).get_mut(id) {
                         x.alt_text.clear();
                     }
                 }
@@ -1485,7 +1512,7 @@ impl Application<'_> {
                         Some("The shape is locked and cannot be rotated."),
                     ));
                 }
-                if let Some(x) = self.draw_wb(b)?.drawing_mut(s).get_mut(id) {
+                if let Some(x) = self.draw_wb(b)?.doc_mut().drawing_mut(s).get_mut(id) {
                     if cmd == 0.0 {
                         x.flip_h = !x.flip_h;
                     } else {
@@ -1500,7 +1527,7 @@ impl Application<'_> {
                     Some(Variant::Null) => 0.0,
                     _ => num(a, 0)?,
                 };
-                if let Some(x) = self.draw_wb(b)?.drawing_mut(s).get_mut(id) {
+                if let Some(x) = self.draw_wb(b)?.doc_mut().drawing_mut(s).get_mut(id) {
                     x.rotation = (x.rotation + d).rem_euclid(360.0);
                 }
                 Ok(Variant::Empty)
@@ -1576,7 +1603,7 @@ impl Application<'_> {
                 let units = (v * 60000.0).round().clamp(-2147483648.0, 2147483647.0);
                 let rot = (units / 60000.0).rem_euclid(360.0);
                 let wb = self.draw_wb(b)?;
-                if let Some(x) = wb.drawing_mut(s).get_mut(id) {
+                if let Some(x) = wb.doc_mut().drawing_mut(s).get_mut(id) {
                     x.rotation = rot;
                     if !chart_obj && !is_group {
                         let rc = fit_turned_on_sheet(rect, rot);
@@ -1591,7 +1618,7 @@ impl Application<'_> {
             ("Locked", false) => Ok(Variant::Bool(sh.locked)),
             ("Locked", true) => {
                 let v = matches!(a.put.as_ref(), Some(Variant::Bool(true)));
-                if let Some(x) = self.draw_wb(b)?.drawing_mut(s).get_mut(id) {
+                if let Some(x) = self.draw_wb(b)?.doc_mut().drawing_mut(s).get_mut(id) {
                     x.locked = v;
                 }
                 Ok(Variant::Empty)
@@ -1603,12 +1630,12 @@ impl Application<'_> {
                     Some(Variant::Null) => String::new(),
                     _ => crate::controls::put_text(a)?,
                 };
-                if let Some(x) = self.draw_wb(b)?.drawing_mut(s).get_mut(id) {
+                if let Some(x) = self.draw_wb(b)?.doc_mut().drawing_mut(s).get_mut(id) {
                     x.alt_text = t;
                 }
                 Ok(Variant::Empty)
             }
-            ("Copy" | "Cut", _) if !chart_obj => {
+            ("Copy" | "Cut", _) => {
                 self.shape_to_clipboard(r, sh, (rect.2, rect.3), m.name == "Cut", m)
             }
             ("Duplicate", _) => {
@@ -1645,8 +1672,9 @@ impl Application<'_> {
                     ));
                 }
                 let wb = &mut self.book_mut(b)?.wb;
-                wb.drawing_mut(s).list_group(id);
+                wb.own_mut()?.doc_mut().drawing_mut(s).list_group(id);
                 let leaves = wb
+                    .doc()
                     .drawing(s)
                     .map(|d| d.listed_leaves(id))
                     .unwrap_or_default();
@@ -1658,7 +1686,12 @@ impl Application<'_> {
                 Ok(got)
             }
             ("ParentGroup", false) => {
-                let top = self.book(b)?.wb.drawing(s).and_then(|d| d.top_group(id));
+                let top = self
+                    .book(b)?
+                    .wb
+                    .doc()
+                    .drawing(s)
+                    .and_then(|d| d.top_group(id));
                 match top {
                     Some(g) => Ok(self.draw_obj(b, s, g, DrawKind::Shape)),
                     None => Err(OmError::exception(
@@ -1682,6 +1715,7 @@ impl Application<'_> {
                 }
                 let kids = self
                     .draw_wb(b)?
+                    .doc_mut()
                     .ungroup_shape(s, id)
                     .ok_or_else(OmError::object_required)?;
                 Ok(self.new_shape_range(b, s, kids))
@@ -1710,7 +1744,7 @@ impl Application<'_> {
         id: u32,
         f: impl FnOnce(&mut ShapeProps),
     ) -> Result<Variant, OmError> {
-        if let Some(x) = self.draw_wb(b)?.drawing_mut(s).get_mut(id) {
+        if let Some(x) = self.draw_wb(b)?.doc_mut().drawing_mut(s).get_mut(id) {
             f(&mut x.props);
         }
         Ok(Variant::Empty)
@@ -1728,6 +1762,7 @@ impl Application<'_> {
             let text = self
                 .book(b)?
                 .wb
+                .read()
                 .object_formula((s, id), ObjFmla::Drawing)
                 .unwrap_or_default();
 
@@ -1739,7 +1774,12 @@ impl Application<'_> {
             return Ok(Variant::Bstr(text));
         }
         let text = crate::controls::put_text(a)?;
-        if !self.book_mut(b)?.wb.drawing_formula_put((s, id), &text) {
+        if !self
+            .book_mut(b)?
+            .wb
+            .own_mut()?
+            .drawing_formula_put((s, id), &text)
+        {
             return Err(OmError::unable_to_set(m.name, r.kind.interface_name()));
         }
         Ok(Variant::Empty)

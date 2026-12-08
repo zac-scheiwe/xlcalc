@@ -3,7 +3,7 @@ use xlcalc::Workbook;
 use xlcalc_om::flags;
 use xlcalc_variant::{SafeArray, VarType, Variant};
 
-use super::omsteps::{self, ref_path, Arg, OmSession};
+use super::omsteps::{self, ref_path, Arg, OmSlot};
 use super::{Outcome, Tally};
 
 pub struct Ctx<'a> {
@@ -109,7 +109,7 @@ fn text_to_columns_args(step: &J) -> Vec<Arg> {
     ]
 }
 
-pub fn run(om: &mut Option<OmSession>, wb: &mut Workbook, cx: &Ctx, tally: &mut Tally) -> bool {
+pub fn run(om: &mut OmSlot<'_>, wb: &mut Workbook, cx: &Ctx, tally: &mut Tally) -> bool {
     let (op, step, rec, n) = (cx.op, cx.step, cx.rec, cx.n);
     let refer = |k: &str| ref_path(step[k].as_str().unwrap_or(""));
     let path = match op {

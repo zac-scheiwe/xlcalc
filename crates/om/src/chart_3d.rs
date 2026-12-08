@@ -1,4 +1,4 @@
-use xlcalc::drawing::{BagVal, Chart};
+use xlcalc_model::drawing::{BagVal, Chart};
 
 const PAD: f64 = 0.014;
 

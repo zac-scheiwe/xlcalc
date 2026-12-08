@@ -476,9 +476,9 @@ fn text_rec(w: &mut W, id: u16, s: &str) {
     let wide = true;
     let mut d = Vec::new();
     d.extend(0u16.to_le_bytes());
-    d.push(xlcalc::wide::units(s).count().min(255) as u8);
+    d.push(xlcalc_core::text::wide::units(s).count().min(255) as u8);
     d.push(u8::from(wide));
-    for u in xlcalc::wide::units(s).take(255) {
+    for u in xlcalc_core::text::wide::units(s).take(255) {
         if wide {
             d.extend(u.to_le_bytes());
         } else {

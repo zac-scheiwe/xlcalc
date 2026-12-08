@@ -1,14 +1,17 @@
-use xlcalc::{
-    CalcMode, DateSystem, EditError, Notice, Rect, SheetId, SheetKind, SheetState, Workbook,
-};
-use xlcalc_variant::{ObjectId, SafeArray, VarType, Variant};
+use xlcalc::Workbook;
+use xlcalc_calc::calc_notes::Notice;
+use xlcalc_core::address::{Rect, SheetId};
+use xlcalc_core::datetime::DateSystem;
+use xlcalc_model::workbook::{CalcMode, EditError, SheetKind, SheetState};
+use xlcalc_variant::{HResult, ObjectId, SafeArray, VarType, Variant};
 
-use crate::addr::{max_cols, max_rows, parse_areas_text, parse_range_text};
+use crate::addr::{parse_areas_text, parse_range_text};
 use crate::app::{unsupported, Application, BookId, Mode, Object, SheetsKind, SortOwner};
 use crate::conv::{command_number, is_missing, sfix, Args};
 use crate::error::OmError;
 use crate::panes::Lines;
 use crate::typelib::{InvokeKind, Member};
+use xlcalc_pivot::slicer::BUILTIN_LISTS;
 
 #[derive(Clone)]
 struct NameEntry {
@@ -41,8 +44,8 @@ pub(crate) fn edit_error(e: EditError) -> OmError {
     .with_detail(detail)
 }
 
-pub(crate) fn whole_sheet() -> Rect {
-    Rect::new(0, 0, max_rows() - 1, max_cols() - 1)
+pub(crate) fn whole_sheet(grid: crate::addr::Grid) -> Rect {
+    Rect::new(0, 0, grid.rows() - 1, grid.cols() - 1)
 }
 
 impl Application<'_> {
@@ -60,9 +63,8 @@ impl Application<'_> {
         v: &Variant,
     ) -> Result<(SheetId, Rect), OmError> {
         match v {
-            Variant::Bstr(t) => {
-                parse_range_text(&self.book(book)?.wb, sheet, t).ok_or_else(OmError::app_defined)
-            }
+            Variant::Bstr(t) => parse_range_text(self.book(book)?.wb.read(), sheet, t)
+                .ok_or_else(OmError::app_defined),
             Variant::Dispatch(Some(id)) => match self.arena.get(*id) {
                 Some(Object::Range(r)) => self.resolve(r),
                 _ => Err(OmError::app_defined()),
@@ -82,7 +84,7 @@ impl Application<'_> {
 
         if let (Variant::Bstr(t), None) = (first, a.get(1)) {
             if t.contains([',', ' ', '(']) {
-                let (s, rects) = parse_areas_text(&self.book(book)?.wb, sheet, t)
+                let (s, rects) = parse_areas_text(self.book(book)?.wb.read(), sheet, t)
                     .ok_or_else(OmError::app_defined)?;
                 return self.new_multi(book, s, &rects, Mode::Cells);
             }
@@ -102,7 +104,8 @@ impl Application<'_> {
 
         if matches!(first, Variant::Bstr(_)) {
             if let Ok(b) = self.book_mut(book) {
-                b.wb.note_cell_format(xlcalc::CellAddr::new(s, rect.r0, rect.c0));
+                b.wb.own_mut()?
+                    .note_cell_format(xlcalc_core::address::CellAddr::new(s, rect.r0, rect.c0));
             }
         }
         self.new_range(book, s, rect, Mode::Cells)
@@ -114,7 +117,7 @@ impl Application<'_> {
         sheet: SheetId,
         mode: Mode,
     ) -> Result<Variant, OmError> {
-        self.new_range(book, sheet, whole_sheet(), mode)
+        self.new_range(book, sheet, whole_sheet(self.grid), mode)
     }
 
     pub(crate) fn application_member(
@@ -206,20 +209,20 @@ impl Application<'_> {
             ("ActiveSheet", Get) if self.active.is_none() => Ok(Variant::Dispatch(None)),
             ("ActiveSheet", Get) => {
                 let b = self.active_book()?;
-                let (id, sheet) = (b.id, b.wb.active_sheet());
+                let (id, sheet) = (b.id, b.wb.model().active_sheet());
                 Ok(self.sheet_object(id, sheet))
             }
             ("ActiveChart", Get) => {
                 let b = self.active_book()?;
-                let (id, sheet) = (b.id, b.wb.active_sheet());
+                let (id, sheet) = (b.id, b.wb.model().active_sheet());
                 Ok(self.active_chart(id, sheet))
             }
             ("Selection", Get) => self.app_selection(),
             ("Goto", Func) => self.app_goto(a),
             ("ActiveCell", Get) => {
                 let b = self.active_book()?;
-                let (id, sheet) = (b.id, b.wb.active_sheet());
-                let (r, c) = b.wb.active_cell();
+                let (id, sheet) = (b.id, b.wb.model().active_sheet());
+                let (r, c) = b.wb.model().active_cell();
                 self.new_range(id, sheet, Rect::cell(r, c), Mode::Cells)
             }
             ("Calculate", Func) => {
@@ -239,11 +242,13 @@ impl Application<'_> {
             ("Calculation", Get) => {
                 let wb = &self.active_book()?.wb;
 
-                Ok(match (wb.settings().mode, wb.is_semiautomatic()) {
-                    (CalcMode::Manual, _) => Variant::I4(-4135),
-                    (CalcMode::Automatic, true) => Variant::R8(2.0),
-                    (CalcMode::Automatic, false) => Variant::I4(-4105),
-                })
+                Ok(
+                    match (wb.model().settings().mode, wb.model().is_semiautomatic()) {
+                        (CalcMode::Manual, _) => Variant::I4(-4135),
+                        (CalcMode::Automatic, true) => Variant::R8(2.0),
+                        (CalcMode::Automatic, false) => Variant::I4(-4105),
+                    },
+                )
             }
 
             ("Calculation", Put) if matches!(a.put, Some(Variant::Bstr(_))) => {
@@ -265,7 +270,9 @@ impl Application<'_> {
                 })?;
                 Ok(Variant::Empty)
             }
-            ("Iteration", Get) => Ok(Variant::Bool(self.active_book()?.wb.settings().iteration)),
+            ("Iteration", Get) => Ok(Variant::Bool(
+                self.active_book()?.wb.model().settings().iteration,
+            )),
             ("Iteration", Put) => {
                 let on = self.put_bool(a)?;
                 self.with_active(|wb| {
@@ -274,7 +281,7 @@ impl Application<'_> {
                 Ok(Variant::Empty)
             }
             ("MaxIterations", Get) => Ok(Variant::R8(
-                self.active_book()?.wb.settings().max_iterations as f64,
+                self.active_book()?.wb.model().settings().max_iterations as f64,
             )),
             ("MaxIterations", Put) => {
                 let x = self
@@ -289,7 +296,9 @@ impl Application<'_> {
                 })?;
                 Ok(Variant::Empty)
             }
-            ("MaxChange", Get) => Ok(Variant::R8(self.active_book()?.wb.settings().max_change)),
+            ("MaxChange", Get) => Ok(Variant::R8(
+                self.active_book()?.wb.model().settings().max_change,
+            )),
             ("MaxChange", Put) => {
                 let x = self
                     .put_f64(a)
@@ -496,7 +505,7 @@ impl Application<'_> {
 
     fn active_sheet_ids(&self) -> Result<(BookId, SheetId), OmError> {
         let b = self.active_book()?;
-        Ok((b.id, b.wb.active_sheet()))
+        Ok((b.id, b.wb.model().active_sheet()))
     }
 
     fn calculate_linked(&mut self, full: bool) -> Result<(), OmError> {
@@ -533,7 +542,7 @@ impl Application<'_> {
 
         for b in self.books.iter_mut().filter(|_| changed) {
             if let crate::app::BookWb::Own(wb) = &mut b.wb {
-                if !wb.has_ext_links() {
+                if !wb.model().has_ext_links() {
                     continue;
                 }
                 let mark = wb.notices().len();
@@ -583,12 +592,43 @@ impl Application<'_> {
             ("Enabled", InvokeKind::Get) => Ok(Variant::Bool(self.multi_threaded)),
             ("Enabled", InvokeKind::Put) => {
                 let on = self.put_bool(a)?;
-                self.multi_threaded = on;
-                self.with_active(|wb| wb.set_multi_threaded(on))?;
+                self.set_multi_threaded(on)?;
+                Ok(Variant::Empty)
+            }
+            ("ThreadMode", InvokeKind::Get) => Ok(Variant::I4(i32::from(self.thread_manual))),
+            ("ThreadMode", InvokeKind::Put) => {
+                let manual = match self.put_i32(a)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(OmError::exception(HResult::E_INVALIDARG.0, None)),
+                };
+                self.thread_manual = manual;
+                self.set_multi_threaded(true)?;
+                Ok(Variant::Empty)
+            }
+            ("ThreadCount", InvokeKind::Get) => Ok(Variant::I4(match () {
+                () if !self.multi_threaded => 1,
+                () if self.thread_manual => self.thread_count,
+                () => processor_count(),
+            })),
+            ("ThreadCount", InvokeKind::Put) => {
+                let n = self.put_i32(a)?;
+                if !(1..=1024).contains(&n) {
+                    return Err(OmError::exception(HResult::E_INVALIDARG.0, None));
+                }
+                self.thread_count = n;
+                self.thread_manual = true;
+                self.set_multi_threaded(true)?;
                 Ok(Variant::Empty)
             }
             _ => Err(unsupported("MultiThreadedCalculation", m)),
         }
+    }
+
+    fn set_multi_threaded(&mut self, on: bool) -> Result<(), OmError> {
+        self.multi_threaded = on;
+        self.with_active(|wb| wb.settings_edit(|e| e.set_multi_threaded(on)))?;
+        Ok(())
     }
 
     pub(crate) fn put_bool(&self, a: &Args) -> Result<bool, OmError> {
@@ -1004,7 +1044,7 @@ impl Application<'_> {
 
             ("WindowNumber", InvokeKind::Get) => Ok(Variant::R8(f64::from(n))),
             ("ActiveChart", InvokeKind::Get) => {
-                let sheet = self.book(b)?.wb.active_sheet();
+                let sheet = self.book(b)?.wb.model().active_sheet();
                 Ok(self.active_chart(b, sheet))
             }
             ("OnWindow", InvokeKind::Get) => Err(OmError::app_defined_with(
@@ -1025,9 +1065,10 @@ impl Application<'_> {
             }
             ("Selection" | "VisibleRange", InvokeKind::Get) => {
                 let book = self.book(b)?;
-                let sheet = book.wb.active_sheet();
+                let sheet = book.wb.model().active_sheet();
                 let rect = if m.name == "Selection" {
                     book.wb
+                        .model()
                         .selection_of(sheet)
                         .areas
                         .first()
@@ -1035,7 +1076,10 @@ impl Application<'_> {
                         .unwrap_or(Rect::cell(0, 0))
                 } else {
                     let v = book.window.views.get(&sheet).cloned().unwrap_or_default();
-                    v.visible_rect(&Lines::rows(&book.wb, sheet), &Lines::cols(&book.wb, sheet))
+                    v.visible_rect(
+                        &Lines::rows(book.wb.read(), sheet),
+                        &Lines::cols(book.wb.read(), sheet),
+                    )
                 };
                 self.new_range(b, sheet, rect, Mode::Cells)
             }
@@ -1058,17 +1102,28 @@ impl Application<'_> {
                     .filter(|&i| i < 56)
                     .ok_or_else(OmError::app_defined)?;
                 let bgr = self.put_f64(a)? as u32 & 0xFF_FFFF;
-                self.book_mut(b)?.wb.style_table_mut().theme.palette[i] =
-                    crate::window::bgr_of(bgr);
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .doc_mut()
+                    .style_table_mut()
+                    .theme
+                    .palette[i] = crate::window::bgr_of(bgr);
                 return Ok(Variant::Empty);
             }
             ("ResetColors", Func) => {
-                self.book_mut(b)?.wb.style_table_mut().theme.palette = xlcalc::style::PALETTE;
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .doc_mut()
+                    .style_table_mut()
+                    .theme
+                    .palette = xlcalc_core::style::PALETTE;
                 return Ok(Variant::Empty);
             }
             ("DeleteNumberFormat", Func) => {
                 let code = a.string(0)?.unwrap_or_default();
-                return if self.book_mut(b)?.wb.delete_number_format(&code) {
+                return if self.book_mut(b)?.wb.own_mut()?.delete_number_format(&code) {
                     Ok(Variant::Bool(true))
                 } else {
                     Err(OmError::app_defined())
@@ -1092,7 +1147,7 @@ impl Application<'_> {
                     return Err(OmError::exception(0x8007_0057_u32 as i32, None));
                 }
                 let sub = a.string(1)?.unwrap_or_default();
-                let sheet = self.book(b)?.wb.active_sheet();
+                let sheet = self.book(b)?.wb.model().active_sheet();
                 self.follow_target(b, sheet, &address, &sub)?;
                 Ok(Variant::Empty)
             }
@@ -1138,11 +1193,11 @@ impl Application<'_> {
                 Ok(self.alloc(Object::Styles(b)))
             }
             ("ActiveSheet", Get) => {
-                let sheet = self.book(b)?.wb.active_sheet();
+                let sheet = self.book(b)?.wb.model().active_sheet();
                 Ok(self.sheet_object(b, sheet))
             }
             ("ActiveChart", Get) => {
-                let sheet = self.book(b)?.wb.active_sheet();
+                let sheet = self.book(b)?.wb.model().active_sheet();
                 Ok(self.active_chart(b, sheet))
             }
             ("Name", Get) => Ok(Variant::Bstr(self.book(b)?.name.clone())),
@@ -1175,23 +1230,29 @@ impl Application<'_> {
                 self.save_book_as(b, &file, Some(format), true)?;
                 Ok(Variant::Bool(true))
             }
-            ("PrecisionAsDisplayed", Get) => {
-                Ok(Variant::Bool(self.book(b)?.wb.precision_as_displayed()))
-            }
+            ("PrecisionAsDisplayed", Get) => Ok(Variant::Bool(
+                self.book(b)?.wb.model().precision_as_displayed(),
+            )),
             ("PrecisionAsDisplayed", Put) => {
                 if matches!(a.put, Some(Variant::Bstr(_))) {
                     return Err(OmError::unable_to_set("PrecisionAsDisplayed", "Workbook"));
                 }
                 let on = self.put_bool(a)?;
-                self.book_mut(b)?.wb.set_precision_as_displayed(on);
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .set_precision_as_displayed(on);
                 Ok(Variant::Empty)
             }
-            ("ForceFullCalculation", Get) => {
-                Ok(Variant::Bool(self.book(b)?.wb.settings().force_full))
-            }
+            ("ForceFullCalculation", Get) => Ok(Variant::Bool(
+                self.book(b)?.wb.model().settings().force_full,
+            )),
             ("ForceFullCalculation", Put) => {
                 let on = self.put_bool(a)?;
-                self.book_mut(b)?.wb.set_force_full(on);
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .settings_edit(|e| e.set_force_full(on));
                 Ok(Variant::Empty)
             }
             ("UpdateRemoteReferences", Get) => Ok(Variant::Bool(!self.book(b)?.no_remote_refs)),
@@ -1227,7 +1288,7 @@ impl Application<'_> {
                 Ok(Variant::Empty)
             }
             ("Date1904", Get) => Ok(Variant::Bool(
-                self.book(b)?.wb.settings().date_system == DateSystem::D1904,
+                self.book(b)?.wb.model().settings().date_system == DateSystem::D1904,
             )),
             ("Date1904", Put) => {
                 if matches!(a.put, Some(Variant::Bstr(_))) {
@@ -1239,7 +1300,7 @@ impl Application<'_> {
                 } else {
                     DateSystem::D1900
                 };
-                self.book_mut(b)?.wb.set_date_system(ds);
+                self.book_mut(b)?.wb.own_mut()?.set_date_system(ds);
                 Ok(Variant::Empty)
             }
 
@@ -1404,6 +1465,7 @@ impl Application<'_> {
         Ok(self
             .book(b)?
             .wb
+            .model()
             .sheets()
             .filter(|s| match kind {
                 SheetsKind::All => true,
@@ -1424,7 +1486,7 @@ impl Application<'_> {
         let kind = self
             .book(b)
             .ok()
-            .and_then(|bk| bk.wb.sheet(s))
+            .and_then(|bk| bk.wb.model().sheet(s))
             .map(|x| x.kind);
         self.alloc(match kind {
             Some(SheetKind::Chart) => Object::Chart(b, s),
@@ -1457,6 +1519,7 @@ impl Application<'_> {
             return self
                 .book(b)?
                 .wb
+                .model()
                 .sheet_by_name(name)
                 .map(|s| s.id)
                 .filter(|id| list.contains(id))
@@ -1547,20 +1610,22 @@ impl Application<'_> {
         }
         let bad = || OmError::unable_to_set("Visible", "Sheets");
 
-        let x = command_number(a.put.as_ref(), a.lcid, &self.book(b)?.wb).map_err(|()| bad())?;
+        let x =
+            command_number(a.put.as_ref(), a.lcid, self.book(b)?.wb.read()).map_err(|()| bad())?;
         let v = x.map_or(0, sfix);
         let ids = self.kind_sheets(b, kind)?;
         let wb = &self.book(b)?.wb;
-        let others_visible = wb
-            .sheets()
-            .any(|s| !ids.contains(&s.id) && wb.sheet_state(s.id) == Some(SheetState::Visible));
+        let others_visible = wb.model().sheets().any(|s| {
+            !ids.contains(&s.id) && wb.model().sheet_state(s.id) == Some(SheetState::Visible)
+        });
         if !matches!(v, 0 | 2) || ids.is_empty() || self.book(b)?.protect.is_some() {
             return Err(bad());
         }
         let first = ids[0];
-        if self.book(b)?.wb.sheet_state(first) == Some(SheetState::Visible) {
+        if self.book(b)?.wb.model().sheet_state(first) == Some(SheetState::Visible) {
             self.book_mut(b)?
                 .wb
+                .own_mut()?
                 .set_active_sheet(first)
                 .map_err(edit_error)?;
         }
@@ -1571,6 +1636,7 @@ impl Application<'_> {
         for id in ids {
             self.book_mut(b)?
                 .wb
+                .own_mut()?
                 .set_sheet_state(id, SheetState::Hidden)
                 .map_err(|_| bad())?;
         }
@@ -1588,7 +1654,7 @@ impl Application<'_> {
         if ids.is_empty()
             || ids
                 .iter()
-                .any(|s| wb.sheet_state(*s) != Some(SheetState::Visible))
+                .any(|s| wb.model().sheet_state(*s) != Some(SheetState::Visible))
         {
             return Err(OmError::app_defined());
         }
@@ -1608,8 +1674,11 @@ impl Application<'_> {
         Ok(ids
             .into_iter()
             .filter(|&id| {
-                wb.sheet_state(id) != Some(SheetState::VeryHidden)
-                    || wb.sheet(id).is_some_and(|s| s.kind == SheetKind::Module)
+                wb.model().sheet_state(id) != Some(SheetState::VeryHidden)
+                    || wb
+                        .model()
+                        .sheet(id)
+                        .is_some_and(|s| s.kind == SheetKind::Module)
             })
             .collect())
     }
@@ -1621,15 +1690,16 @@ impl Application<'_> {
         to_other_book: bool,
     ) -> Result<(), OmError> {
         let wb = &self.book(b)?.wb;
-        let visible = |id: SheetId| wb.sheet_state(id) == Some(SheetState::Visible);
-        let all_visible = wb.sheets().filter(|s| visible(s.id)).count();
+        let visible = |id: SheetId| wb.model().sheet_state(id) == Some(SheetState::Visible);
+        let all_visible = wb.model().sheets().filter(|s| visible(s.id)).count();
         if !to_other_book && taken.len() == all_visible {
             return Err(OmError::app_defined_with(
                 "There needs to be at least one visible sheet in the workbook.",
             ));
         }
         let taken_visible = taken.iter().filter(|&&id| visible(id)).count();
-        if to_other_book && taken_visible == all_visible && taken.len() != wb.sheet_count() {
+        if to_other_book && taken_visible == all_visible && taken.len() != wb.model().sheet_count()
+        {
             return Err(OmError::app_defined_with(
                 "A workbook must contain at least one visible worksheet. \n\nTo hide, delete, or \
                  move the selected sheet(s), you must first insert a new sheet or unhide a sheet \
@@ -1642,9 +1712,9 @@ impl Application<'_> {
     fn sheets_delete(&mut self, b: BookId, kind: SheetsKind) -> Result<Variant, OmError> {
         let ids = self.taken_sheets(b, self.kind_sheets(b, kind)?)?;
         let wb = &self.book(b)?.wb;
-        let left = wb
-            .sheets()
-            .any(|s| !ids.contains(&s.id) && wb.sheet_state(s.id) == Some(SheetState::Visible));
+        let left = wb.model().sheets().any(|s| {
+            !ids.contains(&s.id) && wb.model().sheet_state(s.id) == Some(SheetState::Visible)
+        });
         if ids.is_empty() || !left {
             return Err(OmError::app_defined());
         }
@@ -1661,22 +1731,31 @@ impl Application<'_> {
     pub(crate) fn delete_one_sheet(&mut self, b: BookId, id: SheetId) -> Result<(), OmError> {
         self.sheet_levels(b, id, "BeforeDelete", "SheetBeforeDelete", &[]);
         let wb = &self.book(b)?.wb;
-        let successor = (wb.active_sheet() == id)
-            .then(|| wb.sheet_after_delete(id))
+        let successor = (wb.model().active_sheet() == id)
+            .then(|| wb.model().sheet_after_delete(id))
             .flatten();
         if let Some(next) = successor {
             self.sheet_levels(b, id, "Deactivate", "SheetDeactivate", &[]);
             self.sheet_levels(b, next, "Activate", "SheetActivate", &[]);
         }
         let mark = self.notice_mark(b);
-        let name = self.book(b)?.wb.sheet(id).map(|s| s.name.to_string());
-        self.book_mut(b)?.wb.delete_sheet(id).map_err(edit_error)?;
+        let name = self
+            .book(b)?
+            .wb
+            .model()
+            .sheet(id)
+            .map(|s| s.name.to_string());
+        self.book_mut(b)?
+            .wb
+            .own_mut()?
+            .delete_sheet(id)
+            .map_err(edit_error)?;
         if let Some(name) = name {
             self.follow_source_sheet_deleted(b, &name);
         }
         let wb = &mut self.book_mut(b)?.wb;
         if successor.is_some() {
-            let log = wb.notices_mut();
+            let log = wb.own_mut()?.notices_mut();
             let mark = mark.min(log.len());
             let tail = log.split_off(mark);
             log.extend(
@@ -1781,7 +1860,7 @@ impl Application<'_> {
         };
         let last_of = |app: &Self, ob: BookId| -> Result<SheetId, OmError> {
             let wb = &app.book(ob)?.wb;
-            Ok(wb.sheet_at(wb.sheet_count() - 1).id)
+            Ok(wb.model().sheet_at(wb.model().sheet_count() - 1).id)
         };
 
         let target_book = before.or(after).map(|(tb, _)| tb);
@@ -1791,12 +1870,13 @@ impl Application<'_> {
         }
 
         let mut hidden = Vec::new();
-        if self.moving_group && ids.len() == self.book(b)?.wb.sheet_count() {
+        if self.moving_group && ids.len() == self.book(b)?.wb.model().sheet_count() {
             for (i, &s) in ids.iter().enumerate() {
-                if self.book(b)?.wb.sheet_state(s) == Some(SheetState::Hidden) {
+                if self.book(b)?.wb.model().sheet_state(s) == Some(SheetState::Hidden) {
                     hidden.push(i);
                     self.book_mut(b)?
                         .wb
+                        .own_mut()?
                         .set_sheet_state(s, SheetState::Visible)
                         .map_err(edit_error)?;
                 }
@@ -1806,7 +1886,7 @@ impl Application<'_> {
         let mut placed: Vec<(BookId, SheetId)> = Vec::new();
         let landed = |app: &Self| -> Result<(BookId, SheetId), OmError> {
             let tb = app.active.ok_or_else(OmError::app_defined)?;
-            Ok((tb, app.book(tb)?.wb.active_sheet()))
+            Ok((tb, app.book(tb)?.wb.model().active_sheet()))
         };
         let mut first: Option<(BookId, SheetId)> = None;
         match before.or(after) {
@@ -1814,7 +1894,7 @@ impl Application<'_> {
                 call(self, ids[0], None, None)?;
                 placed.push(landed(self)?);
                 if let Some(tb) = self.active {
-                    first = Some((tb, self.book(tb)?.wb.active_sheet()));
+                    first = Some((tb, self.book(tb)?.wb.model().active_sheet()));
                 }
                 for &s in &ids[1..] {
                     let tb = self.active.ok_or_else(OmError::app_defined)?;
@@ -1829,7 +1909,7 @@ impl Application<'_> {
                     let at = if i == 0 {
                         t
                     } else {
-                        self.book(tb)?.wb.active_sheet()
+                        self.book(tb)?.wb.model().active_sheet()
                     };
                     let h = self.sheet_object(tb, at);
 
@@ -1838,14 +1918,14 @@ impl Application<'_> {
                     } else {
                         call(self, s, None, Some(h))?;
                     }
-                    placed.push((tb, self.book(tb)?.wb.active_sheet()));
+                    placed.push((tb, self.book(tb)?.wb.model().active_sheet()));
                     if i == 0 {
-                        first = Some((tb, self.book(tb)?.wb.active_sheet()));
+                        first = Some((tb, self.book(tb)?.wb.model().active_sheet()));
                     }
                 }
             }
             Some((_, t)) => {
-                let order: Vec<SheetId> = self.book(b)?.wb.sheets().map(|s| s.id).collect();
+                let order: Vec<SheetId> = self.book(b)?.wb.model().sheets().map(|s| s.id).collect();
                 let pos = order.iter().position(|s| *s == t).unwrap_or(0);
                 let from = if before.is_some() { pos } else { pos + 1 };
                 let anchor = if moving {
@@ -1866,7 +1946,7 @@ impl Application<'_> {
                         call(self, s, None, Some(h))?;
                     }
                     if i == 0 {
-                        first = Some((b, self.book(b)?.wb.active_sheet()));
+                        first = Some((b, self.book(b)?.wb.model().active_sheet()));
                     }
                 }
             }
@@ -1874,6 +1954,7 @@ impl Application<'_> {
         if let Some((fb, fs)) = first {
             self.book_mut(fb)?
                 .wb
+                .own_mut()?
                 .set_active_sheet(fs)
                 .map_err(edit_error)?;
             self.active = Some(fb);
@@ -1882,6 +1963,7 @@ impl Application<'_> {
             let &(pb, ps) = placed.get(i).ok_or_else(OmError::app_defined)?;
             self.book_mut(pb)?
                 .wb
+                .own_mut()?
                 .set_sheet_state(ps, SheetState::Hidden)
                 .map_err(edit_error)?;
         }
@@ -1920,16 +2002,19 @@ impl Application<'_> {
             (Some((tb, t)), None) => (Some(tb), Some(t)),
             (None, Some((tb, t))) => {
                 let wb = &self.book(tb)?.wb;
-                let p = wb.sheet_position(t).ok_or_else(OmError::app_defined)?;
+                let p = wb
+                    .model()
+                    .sheet_position(t)
+                    .ok_or_else(OmError::app_defined)?;
                 (
                     Some(tb),
-                    (p + 1 < wb.sheet_count()).then(|| wb.sheet_at(p + 1).id),
+                    (p + 1 < wb.model().sheet_count()).then(|| wb.model().sheet_at(p + 1).id),
                 )
             }
         };
         if dest.is_none() {
-            let sh = self.book(b)?.wb.sheet(s).map(|x| x.kind);
-            if sh == Some(xlcalc::SheetKind::Chart) && !moving {
+            let sh = self.book(b)?.wb.model().sheet(s).map(|x| x.kind);
+            if sh == Some(xlcalc_model::workbook::SheetKind::Chart) && !moving {
                 return self.chart_sheet_to_new_book(b, s).map(Some);
             }
         }
@@ -1953,37 +2038,19 @@ impl Application<'_> {
             crate::app::BookWb::Own(w) => std::mem::swap(&mut **w, &mut dst),
             crate::app::BookWb::View(_) => return Err(OmError::app_defined()),
         }
-        let done = dst.import_sheet(&self.book(b)?.wb, s, &src_name, at);
+        let done = dst.import_sheet(self.book(b)?.wb.own()?, s, &src_name, at);
         let new_id = done.as_ref().ok().copied();
         let new_name = new_id
-            .and_then(|n| dst.sheet(n).map(|x| x.name.to_string()))
+            .and_then(|n| dst.model().sheet(n).map(|x| x.name.to_string()))
             .unwrap_or_default();
         if let Some(n) = new_id {
-            let drawing = self.book(b)?.wb.drawing(s).cloned();
+            let drawing = self.book(b)?.wb.doc().drawing(s).cloned();
             if let Some(mut d) = drawing {
                 let sw = &self.book(b)?.wb;
-                for sh in &mut d.shapes {
-                    if let Some(c) = &mut sh.chart {
-                        c.carry_label_cells(Some((s, n)));
-                        for p in c.parts_mut() {
-                            match p {
-                                xlcalc::drawing::Part::Refs(v) if v.iter().all(|e| e.0 == s) => {
-                                    v.iter_mut().for_each(|e| e.0 = n);
-                                }
-                                xlcalc::drawing::Part::Name(l) if l.scope == Some(s) => {
-                                    l.scope = Some(n);
-                                }
-                                _ => {
-                                    if let Some(t) = crate::charts::external_text(sw, p, &src_name)
-                                    {
-                                        *p = xlcalc::drawing::Part::External(t);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                for c in d.shapes.iter_mut().filter_map(|s| s.chart.as_mut()) {
+                    crate::chart_copy::copy_with_sheet(self.grid, sw.read(), &src_name, c, (s, n));
                 }
-                *dst.drawing_mut(n) = d;
+                *dst.doc_mut().drawing_mut(n) = d;
             }
         }
         if let crate::app::BookWb::Own(w) = &mut self.book_mut(tb)?.wb {
@@ -1992,7 +2059,7 @@ impl Application<'_> {
         done.map_err(edit_error)?;
         self.book_mut(tb)?.saved = false;
         self.sync_links();
-        if moving && self.book(b)?.wb.sheet_count() < 2 {
+        if moving && self.book(b)?.wb.model().sheet_count() < 2 {
             let close = Args {
                 values: vec![Some(Variant::Bool(false))],
                 put: None,
@@ -2000,9 +2067,14 @@ impl Application<'_> {
             };
             self.close_book(b, &close)?;
         } else if moving {
-            let ghost = self.book(b)?.wb.external_sheet(&dst_name, &new_name);
+            let ghost = self
+                .book(b)?
+                .wb
+                .model()
+                .external_sheet(&dst_name, &new_name);
             self.book_mut(b)?
                 .wb
+                .own_mut()?
                 .leave_sheet(s, ghost)
                 .map_err(edit_error)?;
             self.sync_links();
@@ -2106,11 +2178,16 @@ impl Application<'_> {
                 ) = self.arena.get(*id)
                 {
                     if *ob != b {
-                        let pos = self.book(*ob).map_err(|_| failed())?.wb.sheet_position(*s);
+                        let pos = self
+                            .book(*ob)
+                            .map_err(|_| failed())?
+                            .wb
+                            .model()
+                            .sheet_position(*s);
                         let p = pos.ok_or_else(failed)?;
                         let wb = &self.book(b).map_err(|_| failed())?.wb;
-                        if p < wb.sheet_count() {
-                            return Ok(Some(wb.sheet_at(p).id));
+                        if p < wb.model().sheet_count() {
+                            return Ok(Some(wb.model().sheet_at(p).id));
                         }
 
                         return Err(if i == 0 {
@@ -2132,7 +2209,8 @@ impl Application<'_> {
         }
 
         let wb = &self.book(b)?.wb;
-        let number = |v: &Variant| command_number(Some(v), a.lcid, wb).map_err(|()| failed());
+        let number =
+            |v: &Variant| command_number(Some(v), a.lcid, wb.read()).map_err(|()| failed());
         let count = match given(2) {
             None => 1,
             Some(v) => number(v)?.map_or(1, sfix),
@@ -2215,28 +2293,29 @@ impl Application<'_> {
         let mark = self.notice_mark(b);
         let book = self.book_mut(b)?;
 
-        let active = book.wb.active_sheet();
+        let active = book.wb.model().active_sheet();
         let source = (chart
             && book
                 .wb
+                .model()
                 .sheet(active)
                 .is_some_and(|x| x.kind == SheetKind::Worksheet))
-        .then(|| book.wb.selection_of(active).areas.first().copied())
+        .then(|| book.wb.model().selection_of(active).areas.first().copied())
         .flatten()
         .filter(|r| r.rows() * r.cols() > 1)
         .map(|r| (active, r));
 
         let next_after = after.and_then(|s| {
             let wb = &book.wb;
-            let pos = wb.sheet_position(s)?;
-            (pos + 1 < wb.sheet_count()).then(|| wb.sheet_at(pos + 1).id)
+            let pos = wb.model().sheet_position(s)?;
+            (pos + 1 < wb.model().sheet_count()).then(|| wb.model().sheet_at(pos + 1).id)
         });
         let mut last = None;
         let mut made = Vec::new();
         for _ in 0..count {
             let anchor = match (last, before) {
                 (Some(l), Some(_)) => l,
-                (_, b) => b.unwrap_or_else(|| book.wb.active_sheet()),
+                (_, b) => b.unwrap_or_else(|| book.wb.model().active_sheet()),
             };
             let (prefix, counter) = if legacy == Some(SheetKind::Module) {
                 ("Module", &mut book.next_legacy.0)
@@ -2251,16 +2330,20 @@ impl Application<'_> {
             };
             let mut name = format!("{prefix}{counter}");
             *counter += 1;
-            while book.wb.sheet_by_name(&name).is_some() {
+            while book.wb.model().sheet_by_name(&name).is_some() {
                 name = format!("{prefix}{counter}");
                 *counter += 1;
             }
             let target = match after {
                 Some(s) => {
-                    let pos = book.wb.sheet_position(s).ok_or_else(OmError::app_defined)?;
+                    let pos = book
+                        .wb
+                        .model()
+                        .sheet_position(s)
+                        .ok_or_else(OmError::app_defined)?;
 
-                    if pos + 1 < book.wb.sheet_count() {
-                        Some(book.wb.sheet_at(pos + 1).id)
+                    if pos + 1 < book.wb.model().sheet_count() {
+                        Some(book.wb.model().sheet_at(pos + 1).id)
                     } else {
                         chart.then(|| last.unwrap_or(s))
                     }
@@ -2268,13 +2351,17 @@ impl Application<'_> {
                 None => Some(anchor),
             };
             let id = if let Some(legacy) = legacy {
-                book.wb.add_legacy_sheet_before(&name, legacy, target)
+                book.wb
+                    .own_mut()?
+                    .add_legacy_sheet_before(&name, legacy, target)
             } else if let Some(intl) = macro_kind {
-                book.wb.add_macro_sheet_before(&name, intl, target)
+                book.wb
+                    .own_mut()?
+                    .add_macro_sheet_before(&name, intl, target)
             } else if chart {
-                book.wb.add_chart_sheet_before(&name, target)
+                book.wb.own_mut()?.add_chart_sheet_before(&name, target)
             } else {
-                book.wb.add_sheet_before(&name, target)
+                book.wb.own_mut()?.add_sheet_before(&name, target)
             }
             .map_err(edit_error)?;
             last = Some(id);
@@ -2285,17 +2372,21 @@ impl Application<'_> {
         if legacy == Some(SheetKind::Module) {
             for &module in &made {
                 book.wb
+                    .own_mut()?
                     .set_sheet_state(module, SheetState::VeryHidden)
                     .map_err(edit_error)?;
             }
-            book.wb.set_active_sheet(active).map_err(edit_error)?;
+            book.wb
+                .own_mut()?
+                .set_active_sheet(active)
+                .map_err(edit_error)?;
             if kind != SheetsKind::Modules {
                 id = active;
             }
         }
 
         if let Some(named) = before.or(next_after).or(after) {
-            let log = book.wb.notices_mut();
+            let log = book.wb.own_mut()?.notices_mut();
             let mark = mark.min(log.len());
             if let Some(Notice::SheetActivated { previous, .. }) = log[mark..]
                 .iter_mut()
@@ -2308,9 +2399,17 @@ impl Application<'_> {
             for &c in &made {
                 let r = self.chart_sheet_ref(b, c)?;
                 let wb = &mut self.book_mut(b)?.wb;
-                let (by, series) =
-                    xlcalc::chart_src::series_from_block(wb, ss, rect, None, 51, &[]);
+                let (by, series) = xlcalc_model::chart_src::series_from_block(
+                    wb.own()?.model(),
+                    ss,
+                    rect,
+                    None,
+                    51,
+                    &[],
+                );
                 if let Some(ch) = wb
+                    .own_mut()?
+                    .doc_mut()
                     .drawing_mut(c)
                     .get_mut(r.id)
                     .and_then(|s| s.chart.as_mut())
@@ -2332,7 +2431,7 @@ impl Application<'_> {
         a: &Args,
     ) -> Result<Variant, OmError> {
         use InvokeKind::*;
-        if self.book(b)?.wb.sheet(s).is_none() {
+        if self.book(b)?.wb.model().sheet(s).is_none() {
             return Err(OmError::object_required());
         }
         match (m.name, m.kind) {
@@ -2353,11 +2452,14 @@ impl Application<'_> {
 
     fn sheet_neighbour(&mut self, b: BookId, s: SheetId, next: bool) -> Result<Variant, OmError> {
         let wb = &self.book(b)?.wb;
-        let pos = wb.sheet_position(s).ok_or_else(OmError::object_required)?;
+        let pos = wb
+            .model()
+            .sheet_position(s)
+            .ok_or_else(OmError::object_required)?;
         let other = if next {
-            (pos + 1 < wb.sheet_count()).then(|| wb.sheet_at(pos + 1).id)
+            (pos + 1 < wb.model().sheet_count()).then(|| wb.model().sheet_at(pos + 1).id)
         } else {
-            pos.checked_sub(1).map(|p| wb.sheet_at(p).id)
+            pos.checked_sub(1).map(|p| wb.model().sheet_at(p).id)
         };
         Ok(match other {
             Some(o) => self.sheet_object(b, o),
@@ -2372,7 +2474,7 @@ impl Application<'_> {
         m: &'static Member,
         a: &Args,
     ) -> Result<Variant, OmError> {
-        let module = self.book(b)?.wb.sheet(s).map(|x| x.kind) == Some(SheetKind::Module);
+        let module = self.book(b)?.wb.model().sheet(s).map(|x| x.kind) == Some(SheetKind::Module);
         match m.name {
             "_CodeName" | "CodeName" => Err(OmError::app_defined()),
             "Shapes" if module => Err(OmError::app_defined()),
@@ -2388,8 +2490,8 @@ impl Application<'_> {
         a: &Args,
     ) -> Result<Variant, OmError> {
         use InvokeKind::*;
-        let sheet_gone = |wb: &Workbook| wb.sheet(s).is_none();
-        if sheet_gone(&self.book(b)?.wb) {
+        let sheet_gone = |wb: xlcalc_calc::host::BookRef<'_>| wb.model.sheet(s).is_none();
+        if sheet_gone(self.book(b)?.wb.read()) {
             return Err(OmError::object_required());
         }
         if let Some(r) = self.sheet_stored_option(b, s, m, a) {
@@ -2410,6 +2512,7 @@ impl Application<'_> {
             ("Name", Get) => Ok(Variant::Bstr(
                 self.book(b)?
                     .wb
+                    .model()
                     .sheet(s)
                     .map(|x| x.name.clone())
                     .unwrap_or_default(),
@@ -2439,6 +2542,7 @@ impl Application<'_> {
                 if self
                     .book(b)?
                     .wb
+                    .model()
                     .sheets()
                     .any(|x| x.id != s && x.name == name)
                 {
@@ -2448,9 +2552,15 @@ impl Application<'_> {
                     e.error_info = true;
                     return Err(e);
                 }
-                let was = self.book(b)?.wb.sheet(s).map(|x| x.name.to_string());
+                let was = self
+                    .book(b)?
+                    .wb
+                    .model()
+                    .sheet(s)
+                    .map(|x| x.name.to_string());
                 self.book_mut(b)?
                     .wb
+                    .own_mut()?
                     .rename_sheet(s, &name)
                     .map_err(edit_error)?;
                 if let Some(was) = was {
@@ -2459,7 +2569,7 @@ impl Application<'_> {
                 Ok(Variant::Empty)
             }
             ("Type", Get) => Ok(Variant::I4(
-                match self.book(b)?.wb.sheet(s).map(|x| x.kind) {
+                match self.book(b)?.wb.model().sheet(s).map(|x| x.kind) {
                     Some(SheetKind::Macro) => 3,
                     Some(SheetKind::MacroIntl) => 4,
                     _ => -4167,
@@ -2469,28 +2579,33 @@ impl Application<'_> {
             ("Index", Get) => Ok(Variant::I4(
                 self.book(b)?
                     .wb
+                    .model()
                     .sheet_position(s)
                     .map_or(0, |p| p as i32 + 1),
             )),
             ("Range", Get) => self.range_of_args(b, s, a, true),
             ("Cells", Get) => self.sheet_range(b, s, Mode::Cells),
-            ("Hyperlinks", Get) => Ok(self.alloc(Object::Hyperlinks(b, s, whole_sheet()))),
+            ("Hyperlinks", Get) => Ok(self.alloc(Object::Hyperlinks(b, s, whole_sheet(self.grid)))),
             ("Comments", Get) => Ok(self.alloc(Object::Comments(b, s))),
             ("CommentsThreaded", Get) => Ok(self.alloc(Object::ThreadList(b, s, None))),
             ("Rows", Get) => self.sheet_range(b, s, Mode::Rows),
             ("Columns", Get) => self.sheet_range(b, s, Mode::Columns),
             ("UsedRange", Get) => {
-                self.book_mut(b)?.wb.recompute_used_range_of(s);
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .recompute_used_range(Some(s));
                 let rect = self
                     .book(b)?
                     .wb
+                    .model()
                     .used_range_with_formats(s)
                     .unwrap_or_else(|| Rect::cell(0, 0));
                 self.new_range(b, s, rect, Mode::Cells)
             }
             ("Evaluate" | "_Evaluate", Func) => self.evaluate_member(Some(b), Some(s), a),
             ("Calculate", Func) => {
-                self.book_mut(b)?.wb.calculate_sheet(s);
+                self.book_mut(b)?.wb.own_mut()?.calculate_sheet(s);
                 Ok(Variant::Bool(true))
             }
             (
@@ -2519,6 +2634,7 @@ impl Application<'_> {
             ("Activate", Func) => {
                 self.book_mut(b)?
                     .wb
+                    .own_mut()?
                     .set_active_sheet(s)
                     .map_err(edit_error)?;
                 self.active = Some(b);
@@ -2527,7 +2643,7 @@ impl Application<'_> {
 
             ("Select", Func) => {
                 let wb = &mut self.book_mut(b)?.wb;
-                if wb.sheet_state(s) != Some(SheetState::Visible) {
+                if wb.model().sheet_state(s) != Some(SheetState::Visible) {
                     return Err(OmError::app_defined_with(
                         "Select method of Worksheet class failed",
                     ));
@@ -2544,7 +2660,7 @@ impl Application<'_> {
                 Ok(Variant::Bool(true))
             }
             ("Visible", Get) => Ok(Variant::I4(
-                match self.book(b)?.wb.sheet_state(s).unwrap_or_default() {
+                match self.book(b)?.wb.model().sheet_state(s).unwrap_or_default() {
                     SheetState::Visible => -1,
                     SheetState::Hidden => 0,
                     SheetState::VeryHidden => 2,
@@ -2554,7 +2670,7 @@ impl Application<'_> {
             ("Visible", Put) => {
                 let bad = || OmError::unable_to_set("Visible", "Worksheet");
                 let protected = self.book(b)?.protect.is_some();
-                let x = command_number(a.put.as_ref(), a.lcid, &self.book(b)?.wb)
+                let x = command_number(a.put.as_ref(), a.lcid, self.book(b)?.wb.read())
                     .map_err(|()| bad())?;
                 let state = match x.map_or(0, sfix) {
                     -1 | 1 => SheetState::Visible,
@@ -2566,7 +2682,7 @@ impl Application<'_> {
                 };
 
                 if protected {
-                    return if self.book(b)?.wb.sheet_state(s) == Some(state) {
+                    return if self.book(b)?.wb.model().sheet_state(s) == Some(state) {
                         Ok(Variant::Empty)
                     } else {
                         Err(bad())
@@ -2574,6 +2690,7 @@ impl Application<'_> {
                 }
                 self.book_mut(b)?
                     .wb
+                    .own_mut()?
                     .set_sheet_state(s, state)
                     .map_err(|_| bad())?;
                 Ok(Variant::Empty)
@@ -2585,7 +2702,7 @@ impl Application<'_> {
             ("CodeName", Get) => Ok(Variant::Bstr(self.code_name(b, Some(s))?)),
 
             ("Delete" | "Move" | "Copy", Func)
-                if self.book(b)?.wb.sheet_state(s) == Some(SheetState::VeryHidden) =>
+                if self.book(b)?.wb.model().sheet_state(s) == Some(SheetState::VeryHidden) =>
             {
                 Err(OmError::app_defined_with(&format!(
                     "{} method of Worksheet class failed",
@@ -2603,7 +2720,7 @@ impl Application<'_> {
             }
             ("ResetAllPageBreaks", Func) => {
                 let bk = self.book_mut(b)?;
-                bk.wb.reset_page_breaks(s);
+                bk.wb.own_mut()?.doc_mut().reset_page_breaks(s);
 
                 if let Some(p) = bk.page_setup.get_mut(&s) {
                     p.zoom = p.zoom.map(|_| 100);
@@ -2642,24 +2759,42 @@ impl Application<'_> {
                 let wb = &mut self.book_mut(b)?.wb;
 
                 let want = match (before, after) {
-                    (Some(t), _) => wb.sheet_position(t),
-                    (None, Some(t)) => wb.sheet_position(t).map(|p| p + 1),
+                    (Some(t), _) => wb.model().sheet_position(t),
+                    (None, Some(t)) => wb.model().sheet_position(t).map(|p| p + 1),
                     _ => None,
                 }
                 .ok_or_else(OmError::app_defined)?;
                 let shown = |wb: &xlcalc::Workbook, i: usize| {
-                    wb.sheet_state(wb.sheet_at(i).id) == Some(xlcalc::SheetState::Visible)
+                    wb.model().sheet_state(wb.model().sheet_at(i).id)
+                        == Some(xlcalc_model::workbook::SheetState::Visible)
                 };
-                let n = wb.sheet_count();
+                let n = wb.model().sheet_count();
                 let place = (want..n)
-                    .find(|&i| shown(wb, i))
-                    .unwrap_or_else(|| (0..n).rev().find(|&i| shown(wb, i)).map_or(n, |i| i + 1));
-                let target = (place < n).then(|| wb.sheet_at(place).id);
+                    .find(|&i| {
+                        shown(
+                            wb.own()
+                                .expect("a read-only view book is never borrowed mutably"),
+                            i,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (0..n)
+                            .rev()
+                            .find(|&i| {
+                                shown(
+                                    wb.own()
+                                        .expect("a read-only view book is never borrowed mutably"),
+                                    i,
+                                )
+                            })
+                            .map_or(n, |i| i + 1)
+                    });
+                let target = (place < n).then(|| wb.model().sheet_at(place).id);
 
                 if m.name == "Move" {
-                    wb.move_sheet(s, target).map_err(edit_error)?;
+                    wb.own_mut()?.move_sheet(s, target).map_err(edit_error)?;
                 } else {
-                    let copy = wb.copy_sheet(s, target).map_err(edit_error)?;
+                    let copy = wb.own_mut()?.copy_sheet(s, target).map_err(edit_error)?;
 
                     self.book_mut(b)?.next_sheet += 1;
                     self.copy_document_module(b, s, copy)?;
@@ -2667,7 +2802,9 @@ impl Application<'_> {
 
                     let book = self.book_mut(b)?;
                     if let Some(p) = book.sheet_prot.get(&s).cloned() {
-                        book.wb.set_contents_protected(copy, p.contents);
+                        book.wb
+                            .own_mut()?
+                            .formats_edit(|e| e.set_contents_protected(copy, p.contents));
                         book.sheet_prot.insert(copy, p);
                     }
                     if let Some(p) = book.page_setup.get(&s).cloned() {
@@ -2706,7 +2843,7 @@ impl Application<'_> {
                 Variant::Null
             }),
             ("CircularReference", Get) => {
-                let hit = self.book(b)?.wb.circular_ref_on(s);
+                let hit = self.book(b)?.wb.read().circular_ref_on(s);
                 match hit {
                     Some(c) => self.new_range(b, s, Rect::cell(c.row, c.col), Mode::Cells),
                     None => Ok(Variant::Dispatch(None)),
@@ -2719,13 +2856,14 @@ impl Application<'_> {
     fn name_list(&self, b: BookId, scope: Option<SheetId>) -> Result<Vec<NameEntry>, OmError> {
         let wb = &self.book(b)?.wb;
         let mut list: Vec<NameEntry> = wb
+            .model()
             .names()
             .iter()
             .filter(|d| scope.is_none() || d.scope == scope)
             .map(|d| NameEntry {
-                shown: match d.scope.and_then(|s| wb.sheet(s)) {
+                shown: match d.scope.and_then(|s| wb.model().sheet(s)) {
                     Some(sh) => {
-                        format!("{}!{}", xlcalc::testing::sheet_name_text(&sh.name), d.name)
+                        format!("{}!{}", xlcalc::sheet_name_text(&sh.name), d.name)
                     }
                     None => d.name.clone(),
                 },
@@ -2734,8 +2872,13 @@ impl Application<'_> {
             })
             .collect();
         if scope.is_none() {
-            for h in wb.names().hidden() {
-                if wb.names().get(&xlcalc::name_key(h), None).is_none() {
+            for h in wb.model().names().hidden() {
+                if wb
+                    .model()
+                    .names()
+                    .get(&xlcalc_core::text::name_key(h), None)
+                    .is_none()
+                {
                     list.push(NameEntry {
                         shown: h.to_string(),
                         bare: h.to_string(),
@@ -2746,12 +2889,12 @@ impl Application<'_> {
         }
 
         list.sort_by(|x, y| {
-            xlcalc::collate_compare(&x.bare, &y.bare)
+            xlcalc_core::text::collate_compare(&x.bare, &y.bare)
                 .then_with(|| x.scope.is_none().cmp(&y.scope.is_none()))
                 .then_with(|| {
                     let key = |e: &NameEntry| {
                         e.scope
-                            .and_then(|s| wb.sheet(s))
+                            .and_then(|s| wb.model().sheet(s))
                             .map_or_else(|| e.shown.to_lowercase(), |s| s.name.to_lowercase())
                     };
                     key(x).cmp(&key(y))
@@ -2761,10 +2904,10 @@ impl Application<'_> {
     }
 
     fn name_handle(&mut self, b: BookId, e: &NameEntry) -> Variant {
-        let key = xlcalc::name_key(&e.bare);
-        let serial = self
-            .book(b)
-            .map_or(0, |bk| bk.wb.names().definition_serial(&key, e.scope));
+        let key = xlcalc_core::text::name_key(&e.bare);
+        let serial = self.book(b).map_or(0, |bk| {
+            bk.wb.model().names().definition_serial(&key, e.scope)
+        });
         self.alloc(Object::Name(b, e.scope, key, serial))
     }
 
@@ -2782,22 +2925,29 @@ impl Application<'_> {
                 let found = match (a.get(0), a.get(1)) {
                     (Some(Variant::Bstr(t)), _) | (None, Some(Variant::Bstr(t))) => {
                         let wb = &self.book(b)?.wb;
-                        let first = wb.sheets().next().map(|x| x.id);
-                        let key = xlcalc::name_key(t);
+                        let first = wb.model().sheets().next().map(|x| x.id);
+                        let key = xlcalc_core::text::name_key(t);
                         let preferred = if scope.is_some() || t.contains('!') {
                             None
-                        } else if first.is_some_and(|f| wb.names().get(&key, Some(f)).is_some()) {
-                            first
-                        } else if wb.names().get(&key, None).is_some()
-                            && wb.names().get(&key, Some(wb.active_sheet())).is_some()
+                        } else if first
+                            .is_some_and(|f| wb.model().names().get(&key, Some(f)).is_some())
                         {
-                            Some(wb.active_sheet())
+                            first
+                        } else if wb.model().names().get(&key, None).is_some()
+                            && wb
+                                .model()
+                                .names()
+                                .get(&key, Some(wb.model().active_sheet()))
+                                .is_some()
+                        {
+                            Some(wb.model().active_sheet())
                         } else {
                             None
                         };
                         match preferred.and_then(|p| {
-                            list.iter()
-                                .find(|e| e.scope == Some(p) && xlcalc::name_key(&e.bare) == key)
+                            list.iter().find(|e| {
+                                e.scope == Some(p) && xlcalc_core::text::name_key(&e.bare) == key
+                            })
                         }) {
                             Some(e) => e.clone(),
 
@@ -2838,10 +2988,11 @@ impl Application<'_> {
                         let wb = &self.book(b)?.wb;
                         list.iter()
                             .find(|e| {
-                                wb.names()
-                                    .get(&xlcalc::name_key(&e.bare), e.scope)
+                                wb.model()
+                                    .names()
+                                    .get(&xlcalc_core::text::name_key(&e.bare), e.scope)
                                     .is_some_and(|d| {
-                                        format!("={}", wb.name_refers_to(d))
+                                        format!("={}", wb.read().name_refers_to(d))
                                             .eq_ignore_ascii_case(&t)
                                     })
                             })
@@ -2877,7 +3028,8 @@ impl Application<'_> {
                             .or(a.string(10)?)
                             .ok_or_else(OmError::app_defined)?;
                         if t.starts_with('=') {
-                            crate::range::r1c1_to_a1(&t, 0, 0).ok_or_else(OmError::app_defined)?
+                            crate::range::r1c1_to_a1(self.grid, &t, 0, 0)
+                                .ok_or_else(OmError::app_defined)?
                         } else {
                             t
                         }
@@ -2891,33 +3043,41 @@ impl Application<'_> {
                 };
                 let wb = &mut self.book_mut(b)?.wb;
                 if r1c1 {
-                    wb.define_name_active_r1c1(&name, &refers, scope)
+                    wb.own_mut()?.define_name_active_r1c1(&name, &refers, scope)
                 } else {
-                    wb.define_name_active(&name, &refers, scope)
+                    wb.own_mut()?.define_name_active(&name, &refers, scope)
                 }
                 .map_err(edit_error)?;
 
                 let text = refers.trim().trim_start_matches('=');
-                let active = wb.active_sheet();
-                match crate::addr::parse_range_text(wb, active, &text.replace('$', "")) {
+                let active = wb.model().active_sheet();
+                match crate::addr::parse_range_text(wb.read(), active, &text.replace('$', "")) {
                     Some((sheet, rect)) => {
-                        wb.note_exact_cell_format(xlcalc::CellAddr::new(sheet, rect.r0, rect.c0))
+                        wb.own_mut()?
+                            .note_exact_cell_format(xlcalc_core::address::CellAddr::new(
+                                sheet, rect.r0, rect.c0,
+                            ))
                     }
-                    None => wb.note_number_format(None),
+                    None => wb.own_mut()?.note_number_format(None),
                 }
                 let bare = name.rsplit_once('!').map_or(name.as_str(), |x| x.1);
 
                 let want = match name.rsplit_once('!') {
                     _ if scope.is_some() => scope,
-                    Some((sh, _)) => wb.sheet_by_name(sh.trim_matches('\'')).map(|s| s.id),
+                    Some((sh, _)) => wb
+                        .model()
+                        .sheet_by_name(sh.trim_matches('\''))
+                        .map(|s| s.id),
                     None => {
-                        let active = wb.active_sheet();
-                        wb.names()
-                            .get(&xlcalc::name_key(bare), Some(active))
+                        let active = wb.model().active_sheet();
+                        wb.model()
+                            .names()
+                            .get(&xlcalc_core::text::name_key(bare), Some(active))
                             .map(|_| active)
                     }
                 };
                 let def = wb
+                    .model()
                     .names()
                     .iter()
                     .filter(|d| d.name.eq_ignore_ascii_case(bare))
@@ -2931,16 +3091,18 @@ impl Application<'_> {
                 };
 
                 if let Some(t) = a.i32(3).ok().flatten().filter(|t| matches!(t, 1 | 2)) {
-                    let key = xlcalc::name_key(&def.name);
+                    let key = xlcalc_core::text::name_key(&def.name);
                     self.book_mut(b)?
                         .wb
-                        .set_name_macro_type(&key, def.scope, Some(t));
+                        .own_mut()?
+                        .names_edit(|e| e.set_macro_type(&key, def.scope, Some(t)));
                 }
                 if a.bool(2).ok().flatten() == Some(false) {
-                    let key = xlcalc::name_key(&def.name);
+                    let key = xlcalc_core::text::name_key(&def.name);
                     self.book_mut(b)?
                         .wb
-                        .set_name_visible(&key, def.scope, false);
+                        .own_mut()?
+                        .names_edit(|e| e.set_visible(&key, def.scope, false));
                 }
                 Ok(self.name_handle(b, &entry))
             }
@@ -2962,29 +3124,36 @@ impl Application<'_> {
                 .i32(0)?
                 .ok_or_else(OmError::app_defined)?;
             let wb = &mut self.book_mut(b)?.wb;
-            if wb.names().get(key, scope).is_none() {
+            if wb.model().names().get(key, scope).is_none() {
                 return Err(OmError::object_required());
             }
 
             if !matches!(t, 1 | 2 | -4142) {
                 return Err(OmError::app_defined());
             }
-            wb.set_name_macro_type(key, scope, (t != -4142).then_some(t));
+            wb.own_mut()?
+                .names_edit(|e| e.set_macro_type(key, scope, (t != -4142).then_some(t)));
             return Ok(Variant::Empty);
         }
 
         if matches!(m.name, "Category" | "CategoryLocal") {
-            let macro_name = self.book(b)?.wb.names().macro_type(key, scope).is_some();
+            let macro_name = self
+                .book(b)?
+                .wb
+                .model()
+                .names()
+                .macro_type(key, scope)
+                .is_some();
             if m.kind == InvokeKind::Get && macro_name {
                 return Ok(Variant::Bstr("User Defined".into()));
             }
             return Err(OmError::app_defined());
         }
         let wb = &self.book(b)?.wb;
-        let Some(def) = wb.names().get(key, scope).cloned() else {
+        let Some(def) = wb.model().names().get(key, scope).cloned() else {
             let h = scope
                 .is_none()
-                .then(|| wb.names().hidden_get(key).map(str::to_string))
+                .then(|| wb.model().names().hidden_get(key).map(str::to_string))
                 .flatten()
                 .ok_or_else(OmError::object_required)?;
             return match (m.name, m.kind) {
@@ -2996,23 +3165,23 @@ impl Application<'_> {
                 ("Visible", Get) => Ok(Variant::Bool(false)),
                 ("Parent", Get) => Ok(self.alloc(Object::Workbook(b))),
                 ("Delete", Func) => {
-                    self.book_mut(b)?.wb.delete_hidden_name(key);
+                    self.book_mut(b)?
+                        .wb
+                        .own_mut()?
+                        .names_edit(|e| e.delete_hidden(key));
                     Ok(Variant::Empty)
                 }
                 _ => Err(unsupported("Name", m)),
             };
         };
-        let shown = match def.scope.and_then(|s| wb.sheet(s)) {
-            Some(sh) => format!(
-                "{}!{}",
-                xlcalc::testing::sheet_name_text(&sh.name),
-                def.name
-            ),
+        let shown = match def.scope.and_then(|s| wb.model().sheet(s)) {
+            Some(sh) => format!("{}!{}", xlcalc::sheet_name_text(&sh.name), def.name),
             None => def.name.clone(),
         };
         match (m.name, m.kind) {
             ("Comment", Get) => Ok(Variant::Bstr(
-                wb.names()
+                wb.model()
+                    .names()
                     .notes(key, scope)
                     .map(|n| n.comment.clone())
                     .unwrap_or_default(),
@@ -3025,16 +3194,18 @@ impl Application<'_> {
                 let text: String = text.chars().take(255).collect();
                 self.book_mut(b)?
                     .wb
-                    .set_name_notes(key, scope, Some(text), None);
+                    .own_mut()?
+                    .names_edit(|e| e.set_notes(key, scope, Some(text), None));
                 Ok(Variant::Empty)
             }
 
-            ("ShortcutKey", Get | Put) if wb.names().macro_type(key, scope).is_none() => {
+            ("ShortcutKey", Get | Put) if wb.model().names().macro_type(key, scope).is_none() => {
                 Err(OmError::app_defined())
             }
 
             ("ShortcutKey", Get) => Ok(Variant::Bstr(
-                wb.names()
+                wb.model()
+                    .names()
                     .notes(key, scope)
                     .and_then(|n| n.shortcut.clone())
                     .unwrap_or_default(),
@@ -3054,7 +3225,8 @@ impl Application<'_> {
                 let key_text: String = first.into_iter().collect();
                 self.book_mut(b)?
                     .wb
-                    .set_name_notes(key, scope, None, Some(key_text));
+                    .own_mut()?
+                    .names_edit(|e| e.set_notes(key, scope, None, Some(key_text)));
                 Ok(Variant::Empty)
             }
             ("WorkbookParameter", Get) => Ok(Variant::Bool(false)),
@@ -3077,7 +3249,7 @@ impl Application<'_> {
                 }
 
                 if text.is_empty() {
-                    self.book_mut(b)?.wb.delete_name(key, scope);
+                    self.book_mut(b)?.wb.own_mut()?.delete_name(key, scope);
                     return Ok(Variant::Empty);
                 }
 
@@ -3087,6 +3259,7 @@ impl Application<'_> {
                 let name = def.name.clone();
                 self.book_mut(b)?
                     .wb
+                    .own_mut()?
                     .define_name(&name, &text, def.scope)
                     .map_err(|e| match e {
                         EditError::Compile(_) | EditError::Parse(_) => formula_refusal(&text),
@@ -3098,7 +3271,10 @@ impl Application<'_> {
                 let v = Application::put_value(a)
                     .bool(0)?
                     .ok_or_else(OmError::type_mismatch)?;
-                self.book_mut(b)?.wb.set_name_visible(key, scope, v);
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .names_edit(|e| e.set_visible(key, scope, v));
                 Ok(Variant::Empty)
             }
 
@@ -3107,22 +3283,27 @@ impl Application<'_> {
                     .string(0)?
                     .ok_or_else(OmError::type_mismatch)?;
                 let old = def.name.clone();
-                let done = self.book_mut(b)?.wb.rename_name(&old, def.scope, &new);
+                let done = self
+                    .book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .rename_name(&old, def.scope, &new);
                 if done.is_ok() && def.scope.is_none() {
                     self.follow_source_rename(b, true, &old, &new);
                 }
                 Ok(Variant::Empty)
             }
             ("Name" | "NameLocal", Get) => Ok(Variant::Bstr(shown)),
-            ("RefersTo" | "RefersToLocal" | "Value" | "_Default", Get) => {
-                Ok(Variant::Bstr(format!("={}", wb.name_refers_to(&def))))
-            }
-            ("RefersToR1C1" | "RefersToR1C1Local", Get) => {
-                Ok(Variant::Bstr(format!("={}", wb.name_refers_to_r1c1(&def))))
-            }
+            ("RefersTo" | "RefersToLocal" | "Value" | "_Default", Get) => Ok(Variant::Bstr(
+                format!("={}", wb.read().name_refers_to(&def)),
+            )),
+            ("RefersToR1C1" | "RefersToR1C1Local", Get) => Ok(Variant::Bstr(format!(
+                "={}",
+                wb.read().name_refers_to_r1c1(&def)
+            ))),
 
             ("ValidWorkbookParameter", Get) => {
-                let text = wb.name_refers_to(&def);
+                let text = wb.read().name_refers_to(&def);
                 let absolute = text
                     .rsplit('!')
                     .next()
@@ -3130,15 +3311,15 @@ impl Application<'_> {
                 Ok(Variant::Bool(
                     def.scope.is_none()
                         && absolute
-                        && parse_range_text(wb, wb.active_sheet(), &text)
+                        && parse_range_text(wb.read(), wb.model().active_sheet(), &text)
                             .is_some_and(|(_, rect)| rect.is_cell()),
                 ))
             }
             ("RefersToRange", Get) => {
-                let text = wb.name_refers_to(&def);
-                let default = def.scope.unwrap_or(wb.active_sheet());
+                let text = wb.read().name_refers_to(&def);
+                let default = def.scope.unwrap_or(wb.model().active_sheet());
                 let (sheet, rects) =
-                    parse_areas_text(wb, default, &text).ok_or_else(OmError::app_defined)?;
+                    parse_areas_text(wb.read(), default, &text).ok_or_else(OmError::app_defined)?;
                 self.new_multi(b, sheet, &rects, Mode::Cells)
             }
             ("Index", Get) => {
@@ -3148,16 +3329,16 @@ impl Application<'_> {
                     .position(|e| e.scope == def.scope && e.bare.eq_ignore_ascii_case(&def.name));
                 Ok(Variant::I4(at.map_or(1, |i| i as i32 + 1)))
             }
-            ("Visible", Get) => Ok(Variant::Bool(wb.names().is_visible(key, scope))),
+            ("Visible", Get) => Ok(Variant::Bool(wb.model().names().is_visible(key, scope))),
             ("MacroType", Get) => Ok(Variant::I4(
-                wb.names().macro_type(key, scope).unwrap_or(-4142),
+                wb.model().names().macro_type(key, scope).unwrap_or(-4142),
             )),
             ("Parent", Get) => Ok(self.alloc(match def.scope {
                 Some(s) => Object::Worksheet(b, s),
                 None => Object::Workbook(b),
             })),
             ("Delete", Func) => {
-                self.book_mut(b)?.wb.delete_name(key, scope);
+                self.book_mut(b)?.wb.own_mut()?.delete_name(key, scope);
                 Ok(Variant::Empty)
             }
             _ => Err(unsupported("Name", m)),
@@ -3171,9 +3352,10 @@ impl Application<'_> {
         rect: Rect,
     ) -> Result<Variant, OmError> {
         let wb = &self.book(b)?.wb;
-        let want = self.range_refers_text(wb, sheet, rect);
-        let found = wb.names().iter().find(|d| {
-            d.scope.is_none_or(|s| s == sheet) && wb.name_refers_to(d).eq_ignore_ascii_case(&want)
+        let want = self.range_refers_text(wb.own()?, sheet, rect);
+        let found = wb.model().names().iter().find(|d| {
+            d.scope.is_none_or(|s| s == sheet)
+                && wb.read().name_refers_to(d).eq_ignore_ascii_case(&want)
         });
         let entry = found
             .map(|d| NameEntry {
@@ -3194,10 +3376,11 @@ impl Application<'_> {
     ) -> Result<Variant, OmError> {
         let refers = format!(
             "={}",
-            self.range_refers_text(&self.book(b)?.wb, sheet, rect)
+            self.range_refers_text(self.book(b)?.wb.own()?, sheet, rect)
         );
         self.book_mut(b)?
             .wb
+            .own_mut()?
             .define_name_active(name, &refers, None)
             .map_err(edit_error)?;
         Ok(Variant::Empty)
@@ -3222,7 +3405,11 @@ impl Application<'_> {
         {
             let wb = &self.book(b)?.wb;
             let label = |r: u32, c: u32| {
-                label_name(wb.shown_text(xlcalc::CellAddr::new(sheet, r, c)).trim())
+                label_name(
+                    wb.read()
+                        .shown_text(xlcalc_core::address::CellAddr::new(sheet, r, c))
+                        .trim(),
+                )
             };
             for c in c_lo..=c_hi {
                 let col = Rect::new(r_lo, c, r_hi, c);
@@ -3247,12 +3434,13 @@ impl Application<'_> {
             let Some(name) = name else { continue };
             let refers = format!(
                 "={}",
-                self.range_refers_text(&self.book(b)?.wb, sheet, area)
+                self.range_refers_text(self.book(b)?.wb.own()?, sheet, area)
             );
 
             let _ = self
                 .book_mut(b)?
                 .wb
+                .own_mut()?
                 .define_name_active(&name, &refers, None);
         }
         Ok(())
@@ -3260,14 +3448,16 @@ impl Application<'_> {
 
     fn range_refers_text(&self, wb: &xlcalc::Workbook, sheet: SheetId, rect: Rect) -> String {
         let st = crate::addr::AddressStyle {
+            grid: self.grid,
             row_abs: true,
             col_abs: true,
             r1c1: false,
             relative_to: (0, 0),
         };
         let sh = wb
+            .model()
             .sheet(sheet)
-            .map(|s| xlcalc::testing::sheet_name_text(&s.name))
+            .map(|s| xlcalc::sheet_name_text(&s.name))
             .unwrap_or_default();
         format!("{sh}!{}", crate::addr::range_text(rect, &st))
     }
@@ -3293,10 +3483,8 @@ fn sheets_kind(property: &str) -> SheetsKind {
 }
 
 fn label_name(raw: &str) -> Option<String> {
-    xlcalc::name_from_label(raw)
+    xlcalc_parser::name_from_label(raw)
 }
-
-pub(crate) use xlcalc::slicer::BUILTIN_LISTS;
 
 impl Application<'_> {
     pub(crate) fn custom_list(&self, n: i32) -> Option<Vec<String>> {
@@ -3306,4 +3494,10 @@ impl Application<'_> {
             None => self.user_lists.get(i - BUILTIN_LISTS.len()).cloned(),
         }
     }
+}
+
+pub(crate) fn processor_count() -> i32 {
+    std::thread::available_parallelism()
+        .map_or(1, |n| i32::try_from(n.get()).unwrap_or(1024))
+        .clamp(1, 1024)
 }

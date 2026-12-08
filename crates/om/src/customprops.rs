@@ -1,6 +1,6 @@
 use std::cmp::Ordering;
 
-use xlcalc::SheetId;
+use xlcalc_core::address::SheetId;
 use xlcalc_variant::{change_type, VarType, Variant};
 
 use crate::app::{Application, BookId, Object};

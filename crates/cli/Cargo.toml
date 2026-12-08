@@ -10,6 +10,16 @@ repository.workspace = true
 name = "xlcalc"
 path = "src/main.rs"
 
+[features]
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
+xlcalc-formula.workspace = true
+xlcalc-calc.workspace = true
+xlcalc-core.workspace = true
+xlcalc-model.workspace = true
+mimalloc = { workspace = true, optional = true }
 xlcalc.workspace = true
+xlcalc-commands.workspace = true
 serde_json.workspace = true

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use xlcalc::style::{nearest_color_index, PALETTE};
-use xlcalc::{Rect, SheetId};
+use xlcalc_core::address::{Rect, SheetId};
+use xlcalc_core::style::{nearest_color_index, PALETTE};
 use xlcalc_variant::Variant;
 
 use crate::app::{unsupported, Application, BookId, Mode, Object, SheetsKind};
@@ -369,20 +369,21 @@ impl Application<'_> {
 
         let wb = &book.wb;
         let first = v.scroll_row.saturating_sub(1);
-        let rows =
-            if !exact || (wb.row_custom_heights(s).is_empty() && wb.hidden_rows(s).is_empty()) {
-                xlcalc::window_rows(z)
-            } else {
-                xlcalc::window_rows_with(z, &|r| {
-                    let row = first + r;
-                    if wb.row_hidden(s, row) {
-                        0
-                    } else {
-                        (wb.row_h8(s, row) + 2) / 4
-                    }
-                })
-            };
-        let cols = if !exact || v.formulas || wb.column_state(s).is_empty() {
+        let rows = if !exact
+            || (wb.model().row_custom_heights(s).is_empty() && wb.model().hidden_rows(s).is_empty())
+        {
+            xlcalc_model::rowheight::window_rows(z)
+        } else {
+            xlcalc::window_rows_with(z, &|r| {
+                let row = first + r;
+                if wb.model().row_hidden(s, row) {
+                    0
+                } else {
+                    (wb.model().row_h8(s, row) + 2) / 4
+                }
+            })
+        };
+        let cols = if !exact || v.formulas || wb.model().column_state(s).is_empty() {
             (WINDOW_WIDTH / (col_points(&v) * z / 100.0)).ceil() as u32
         } else {
             let first = v.scroll_col.saturating_sub(1);
@@ -390,8 +391,8 @@ impl Application<'_> {
             let (mut acc, mut n) = (0_i64, 0_u32);
             while acc < avail && first + n < 16_384 {
                 let c = first + n;
-                if !wb.col_hidden(s, c) {
-                    acc += (i64::from(wb.col_px(s, c)) * zi + 50) / 100;
+                if !wb.model().col_hidden(s, c) {
+                    acc += (i64::from(wb.model().col_px(s, c)) * zi + 50) / 100;
                 }
                 n += 1;
             }
@@ -413,7 +414,7 @@ impl Application<'_> {
     }
 
     fn palette_bgr_in(&self, b: BookId, i: i32) -> Result<u32, OmError> {
-        let theme = &self.book(b)?.wb.style_table().theme;
+        let theme = &self.book(b)?.wb.doc().style_table().theme;
         Ok(theme
             .indexed(u8::try_from(i + 7).unwrap_or(0))
             .map_or_else(|| palette_bgr(i), bgr_of))
@@ -421,9 +422,13 @@ impl Application<'_> {
 
     fn view_of(&self, b: BookId) -> Result<(SheetId, SheetView), OmError> {
         let book = self.book(b)?;
-        let sheet = book.wb.active_sheet();
+        let sheet = book.wb.model().active_sheet();
         let fresh = SheetView {
-            formulas: book.wb.sheet(sheet).is_some_and(|s| s.kind.is_macro()),
+            formulas: book
+                .wb
+                .model()
+                .sheet(sheet)
+                .is_some_and(|s| s.kind.is_macro()),
             ..SheetView::default()
         };
         Ok((
@@ -434,8 +439,12 @@ impl Application<'_> {
 
     fn set_view(&mut self, b: BookId, f: impl FnOnce(&mut SheetView)) -> Result<(), OmError> {
         let book = self.book_mut(b)?;
-        let sheet = book.wb.active_sheet();
-        let macro_sheet = book.wb.sheet(sheet).is_some_and(|s| s.kind.is_macro());
+        let sheet = book.wb.model().active_sheet();
+        let macro_sheet = book
+            .wb
+            .model()
+            .sheet(sheet)
+            .is_some_and(|s| s.kind.is_macro());
         f(book.window.views.entry(sheet).or_insert_with(|| SheetView {
             formulas: macro_sheet,
             ..SheetView::default()
@@ -452,8 +461,8 @@ impl Application<'_> {
         let book = self.book(b)?;
         f(
             &mut view,
-            &Lines::rows(&book.wb, sheet),
-            &Lines::cols(&book.wb, sheet),
+            &Lines::rows(book.wb.read(), sheet),
+            &Lines::cols(book.wb.read(), sheet),
         );
         self.book_mut(b)?.window.views.insert(sheet, view);
         Ok(())
@@ -463,7 +472,11 @@ impl Application<'_> {
         let sheets = self.selected_sheets(b)?;
         let book = self.book_mut(b)?;
         for sheet in sheets {
-            let macro_sheet = book.wb.sheet(sheet).is_some_and(|s| s.kind.is_macro());
+            let macro_sheet = book
+                .wb
+                .model()
+                .sheet(sheet)
+                .is_some_and(|s| s.kind.is_macro());
             f(book.window.views.entry(sheet).or_insert_with(|| SheetView {
                 formulas: macro_sheet,
                 ..SheetView::default()
@@ -502,8 +515,8 @@ impl Application<'_> {
 
     pub(crate) fn zoom_to_selection(&mut self, b: BookId) -> Result<(), OmError> {
         let book = self.book(b)?;
-        let sheet = book.wb.active_sheet();
-        let sel = book.wb.selection_of(sheet);
+        let sheet = book.wb.model().active_sheet();
+        let sel = book.wb.model().selection_of(sheet);
         let Some(first) = sel.areas.first().copied() else {
             return Ok(());
         };
@@ -521,17 +534,17 @@ impl Application<'_> {
             10
         } else {
             let row_hp = |r: u32| -> i64 {
-                if wb.row_hidden(sheet, r) {
+                if wb.model().row_hidden(sheet, r) {
                     0
                 } else {
-                    (i64::from(wb.row_h8(sheet, r)) + 2) / 4
+                    (i64::from(wb.model().row_h8(sheet, r)) + 2) / 4
                 }
             };
             let col_hp = |c: u32| -> i64 {
-                if wb.col_hidden(sheet, c) {
+                if wb.model().col_hidden(sheet, c) {
                     0
                 } else {
-                    i64::from(wb.col_px(sheet, c))
+                    i64::from(wb.model().col_px(sheet, c))
                 }
             };
             let at = |z: i64, f: &dyn Fn(u32) -> i64, lo: u32, hi: u32| -> i64 {
@@ -592,7 +605,7 @@ impl Application<'_> {
 
     pub(crate) fn selected_sheets(&self, b: BookId) -> Result<Vec<SheetId>, OmError> {
         let book = self.book(b)?;
-        let active = book.wb.active_sheet();
+        let active = book.wb.model().active_sheet();
         let (was, list) = &book.window.group;
         let mut ids: Vec<SheetId> = if *was == Some(active) {
             list.clone()
@@ -604,6 +617,7 @@ impl Application<'_> {
         }
         Ok(book
             .wb
+            .model()
             .sheets()
             .map(|s| s.id)
             .filter(|s| ids.contains(s))
@@ -627,10 +641,11 @@ impl Application<'_> {
         let book = self.book_mut(b)?;
         if !add {
             book.wb
+                .own_mut()?
                 .set_active_sheet(sheet)
                 .map_err(crate::objects::edit_error)?;
         }
-        let active = book.wb.active_sheet();
+        let active = book.wb.model().active_sheet();
         book.window.group = (Some(active), ids);
         Ok(())
     }
@@ -779,9 +794,9 @@ impl Application<'_> {
                 let wb = &self.book(b)?.wb;
                 let rows = m.name == "ScrollRow";
                 let lines = if rows {
-                    Lines::rows(wb, sheet)
+                    Lines::rows(wb.read(), sheet)
                 } else {
-                    Lines::cols(wb, sheet)
+                    Lines::cols(wb.read(), sheet)
                 };
                 Ok(Variant::R8(f64::from(v.shown_scroll(rows, &lines))))
             }
@@ -804,9 +819,9 @@ impl Application<'_> {
                 let (rows, unit, points) = geometry(&v, m.name);
                 let wb = &self.book(b)?.wb;
                 let lines = if rows {
-                    Lines::rows(wb, sheet)
+                    Lines::rows(wb.read(), sheet)
                 } else {
-                    Lines::cols(wb, sheet)
+                    Lines::cols(wb.read(), sheet)
                 };
                 let (count, size) = v.split_read(rows, &lines);
                 let split = if rows { v.split_row } else { v.split_col };
@@ -836,9 +851,9 @@ impl Application<'_> {
                 } else {
                     let wb = &self.book(b)?.wb;
                     let lines = if rows {
-                        Lines::rows(wb, sheet)
+                        Lines::rows(wb.read(), sheet)
                     } else {
-                        Lines::cols(wb, sheet)
+                        Lines::cols(wb.read(), sheet)
                     };
                     let first = match (v.frozen, rows) {
                         (true, true) if v.split_row > 0.0 => v.pane_row,
@@ -926,7 +941,7 @@ impl Application<'_> {
                     return Err(unable(m, true));
                 }
                 let on = self.put_bool(a)?;
-                let (r, c) = self.book(b)?.wb.active_cell();
+                let (r, c) = self.book(b)?.wb.model().active_cell();
                 self.set_panes(b, |v, rl, cl| {
                     let at_cell = v.split_row <= 0.0 && v.split_col <= 0.0;
                     if !on && v.frozen {
@@ -972,7 +987,7 @@ impl Application<'_> {
                 }
                 let (old, sheet) = {
                     let bk = self.book(b)?;
-                    (bk.window.view_mode, bk.wb.active_sheet())
+                    (bk.window.view_mode, bk.wb.model().active_sheet())
                 };
 
                 let leaving = if old == 2 && v == 1 {
@@ -998,7 +1013,7 @@ impl Application<'_> {
             }
 
             ("DisplayRightToLeft" | "_DisplayRightToLeft", _) => {
-                let sheet = self.book(b)?.wb.active_sheet();
+                let sheet = self.book(b)?.wb.model().active_sheet();
                 self.sheet_stored_option(b, sheet, m, a)
                     .unwrap_or_else(|| Err(unsupported("Window", m)))
             }
@@ -1050,20 +1065,20 @@ impl Application<'_> {
             }
             ("ActiveSheet", Get) => {
                 let book = self.book(b)?;
-                let s = book.wb.active_sheet();
+                let s = book.wb.model().active_sheet();
                 Ok(self.sheet_object(b, s))
             }
             ("SelectedSheets", Get) => Ok(self.alloc(Object::Sheets(b, SheetsKind::Selected))),
             ("ActiveCell", Get) => {
                 let book = self.book(b)?;
-                let sheet = book.wb.active_sheet();
-                let (r, c) = book.wb.active_cell();
+                let sheet = book.wb.model().active_sheet();
+                let (r, c) = book.wb.model().active_cell();
                 self.new_range(b, sheet, Rect::cell(r, c), Mode::Cells)
             }
             ("RangeSelection", Get) => {
                 let book = self.book(b)?;
-                let sheet = book.wb.active_sheet();
-                let sel = book.wb.selection_of(sheet);
+                let sheet = book.wb.model().active_sheet();
+                let sel = book.wb.model().selection_of(sheet);
                 let first = sel.areas.first().copied().unwrap_or(Rect::cell(0, 0));
                 self.new_range(b, sheet, first, Mode::Cells)
             }
@@ -1173,11 +1188,11 @@ impl Application<'_> {
 }
 
 impl SheetView {
-    pub(crate) fn visible_rect(&self, rows: &Lines, cols: &Lines) -> xlcalc::Rect {
-        let total_r = xlcalc::window_rows(self.zoom);
+    pub(crate) fn visible_rect(&self, rows: &Lines, cols: &Lines) -> xlcalc_core::address::Rect {
+        let total_r = xlcalc_model::rowheight::window_rows(self.zoom);
         let total_c = (WINDOW_WIDTH / (col_points(self) * self.zoom / 100.0)).ceil() as u32;
         let (r0, r1) = self.visible_lines(true, total_r, rows);
         let (c0, c1) = self.visible_lines(false, total_c, cols);
-        xlcalc::Rect::new(r0, c0, r1.min(1_048_575), c1.min(16_383))
+        xlcalc_core::address::Rect::new(r0, c0, r1.min(1_048_575), c1.min(16_383))
     }
 }

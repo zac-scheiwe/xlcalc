@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use xlcalc::{RtdSource, Value};
+use xlcalc_calc::host::RtdSource;
+use xlcalc_core::Value;
 use xlcalc_winbridge::rtd::RtdServer;
 
 use crate::app::Application;
@@ -36,7 +37,7 @@ impl RtdSource for RtdHost {
             st.servers.insert(key.clone(), s);
         }
         let (id, first) = st.servers.get_mut(&key)?.connect(topics).ok()?;
-        let value = variant_value(&first).unwrap_or(Value::Error(xlcalc::XlError::NA));
+        let value = variant_value(&first).unwrap_or(Value::Error(xlcalc_core::XlError::NA));
         st.ids.insert(id_key, id);
         st.values.insert((key.0, key.1, id), value.clone());
         Some(value)
@@ -52,7 +53,7 @@ impl RtdHost {
         let mut changed = false;
         for ((prog, server), s) in &mut st.servers {
             for (id, v) in s.refresh().unwrap_or_default() {
-                let value = variant_value(&v).unwrap_or(Value::Error(xlcalc::XlError::NA));
+                let value = variant_value(&v).unwrap_or(Value::Error(xlcalc_core::XlError::NA));
                 st.values.insert((prog.clone(), server.clone(), id), value);
                 changed = true;
             }

@@ -3,7 +3,7 @@ use crate::ext_in::read_link;
 use crate::package::{write_rels, Package, Rel};
 use crate::xlsb_enc::{error_code, ExtBookEnt};
 use crate::xlsb_rec::Recs;
-use xlcalc::Value;
+use xlcalc_core::Value;
 
 pub(super) struct ExtOut {
     pub ent: ExtBookEnt,
@@ -11,7 +11,7 @@ pub(super) struct ExtOut {
     pub rels: Vec<u8>,
 }
 
-fn name_rgce(sheets: &[String], n: &xlcalc::ExtName) -> Vec<u8> {
+fn name_rgce(sheets: &[String], n: &xlcalc_model::workbook::ext::ExtName) -> Vec<u8> {
     let Some(s) = sheets
         .iter()
         .position(|x| x.eq_ignore_ascii_case(&n.sheet))
@@ -43,7 +43,9 @@ fn name_rgce(sheets: &[String], n: &xlcalc::ExtName) -> Vec<u8> {
     v
 }
 
-fn unscoped_names(names: &[xlcalc::ExtName]) -> Vec<&xlcalc::ExtName> {
+fn unscoped_names(
+    names: &[xlcalc_model::workbook::ext::ExtName],
+) -> Vec<&xlcalc_model::workbook::ext::ExtName> {
     names.iter().filter(|n| n.scope.is_none()).collect()
 }
 
@@ -171,8 +173,9 @@ mod tests {
 
     #[test]
     fn sheet_local_names_are_left_out_of_the_names_written() {
-        let global = xlcalc::ExtName::parse("gn", "'[1]Data'!$A$1").unwrap();
-        let mut local = xlcalc::ExtName::parse("loc", "'[1]Data'!$A$2").unwrap();
+        let global = xlcalc_model::workbook::ext::ExtName::parse("gn", "'[1]Data'!$A$1").unwrap();
+        let mut local =
+            xlcalc_model::workbook::ext::ExtName::parse("loc", "'[1]Data'!$A$2").unwrap();
         local.scope = Some("Data".to_string());
         let names = [local, global];
         let kept: Vec<&str> = unscoped_names(&names)

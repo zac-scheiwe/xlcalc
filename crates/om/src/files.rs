@@ -22,7 +22,7 @@ pub trait FileSystem: Send {
     fn full_path(&self, path: &str) -> Option<String>;
 
     fn save_folder(&self, full: &str) -> String {
-        xlcalc::split_path(&self.expand(full)).0.to_string()
+        xlcalc_parser::split_path(&self.expand(full)).0.to_string()
     }
 
     fn expand(&self, path: &str) -> String {
@@ -205,7 +205,7 @@ fn text_of(o: &Operands, i: usize) -> Option<&str> {
 }
 
 fn text_len(o: &Operands, i: usize) -> Option<usize> {
-    text_of(o, i).map(|s| xlcalc::wide::units(s).count())
+    text_of(o, i).map(|s| xlcalc_core::text::wide::units(s).count())
 }
 
 struct OpenArgs {
@@ -421,9 +421,9 @@ fn content_of(bytes: &[u8]) -> Content {
     }
 }
 
-fn share_settings(from: &Workbook, to: &mut Workbook) {
-    let s = from.settings().clone();
-    if from.is_semiautomatic() {
+fn share_settings(from: xlcalc_calc::host::BookRef<'_>, to: &mut Workbook) {
+    let s = from.model.settings().clone();
+    if from.model.is_semiautomatic() {
         to.set_semiautomatic();
     } else {
         to.set_mode(s.mode);
@@ -482,7 +482,7 @@ impl Application<'_> {
         for i in 2..=n {
             let _ = wb.add_sheet(&format!("Sheet{i}"));
         }
-        let first = wb.sheet_at(0).id;
+        let first = wb.model().sheet_at(0).id;
         let _ = wb.set_active_sheet(first);
         wb
     }
@@ -549,15 +549,15 @@ impl Application<'_> {
                     6 => {
                         let name = format!("Book{}", self.next_book_number());
                         let mut wb = Workbook::new();
-                        let first = wb.sheet_at(0).id;
+                        let first = wb.model().sheet_at(0).id;
                         let module = wb
                             .add_legacy_sheet_before(
                                 "Module1",
-                                xlcalc::SheetKind::Module,
+                                xlcalc_model::workbook::SheetKind::Module,
                                 Some(first),
                             )
                             .map_err(|_| failed())?;
-                        wb.set_sheet_state(module, xlcalc::SheetState::VeryHidden)
+                        wb.set_sheet_state(module, xlcalc_model::workbook::SheetState::VeryHidden)
                             .map_err(|_| failed())?;
                         let _ = wb.set_active_sheet(first);
                         let id = self.open_new(wb, name, String::new());
@@ -567,8 +567,12 @@ impl Application<'_> {
                     7 => {
                         let name = format!("Book{}", self.next_book_number());
                         let mut wb = Workbook::empty();
-                        wb.add_legacy_sheet_before("Dialog1", xlcalc::SheetKind::Dialog, None)
-                            .map_err(|_| failed())?;
+                        wb.add_legacy_sheet_before(
+                            "Dialog1",
+                            xlcalc_model::workbook::SheetKind::Dialog,
+                            None,
+                        )
+                        .map_err(|_| failed())?;
                         let id = self.open_new(wb, name, String::new());
                         self.book_mut(id)?.saved = true;
                         id
@@ -625,7 +629,10 @@ impl Application<'_> {
         lcid: u32,
     ) -> Result<(Variant, Option<i32>), OmError> {
         let empty = Workbook::empty();
-        let reader = Reader { wb: &empty, lcid };
+        let reader = Reader {
+            wb: empty.book(),
+            lcid,
+        };
         let args =
             open_args(operands, reader, &mut self.no_delimiter).map_err(|_| open_failed())?;
         let file = args.file;
@@ -663,9 +670,9 @@ impl Application<'_> {
             }
 
             let imp = if self.no_delimiter {
-                xlcalc_xlsx::import_csv_unsplit(&bytes, &name, args.local)
+                xlcalc_commands::csv::import_csv_unsplit(&bytes, &name, args.local)
             } else {
-                xlcalc_xlsx::import_csv(&bytes, &name, args.local)
+                xlcalc_commands::csv::import_csv(&bytes, &name, args.local)
             };
             let mut wb = imp.workbook;
             if let Some(active) = self.active.and_then(|id| self.engine(id)) {
@@ -698,7 +705,7 @@ impl Application<'_> {
         let (_, mut done) = self.each_call(a.lcid, operands, |app, o| {
             let empty = Workbook::empty();
             let reader = Reader {
-                wb: &empty,
+                wb: empty.book(),
                 lcid: a.lcid,
             };
             let file = open_text_args(o, reader).map_err(|_| failed())?;
@@ -729,23 +736,25 @@ impl Application<'_> {
         {
             return Err(format_not_valid(file));
         }
-        let imp = xlcalc_xlsx::import_bytes(bytes).map_err(|e| OmError::app_defined_with(&e))?;
+        let imp = crate::load::import_bytes(bytes).map_err(|e| OmError::app_defined_with(&e))?;
         let ext_links = imp.ext_links.clone();
         let mut wb = imp.workbook;
         if let Some(active) = self.active.and_then(|id| self.engine(id)) {
             share_settings(active, &mut wb);
         } else {
-            self.calculate_before_save = wb.settings().calc_on_save;
+            self.calculate_before_save = wb.doc().calc_on_save;
         }
         let id = self.push_book(wb, name, path);
         let mut warnings = imp.warnings;
         let has_project = imp.vba.is_some();
         if !has_project {
             let b = self.book_mut(id)?;
-            let names: Vec<(xlcalc::SheetId, String)> = imp
+            let names: Vec<(xlcalc_core::address::SheetId, String)> = imp
                 .sheet_code_names
                 .iter()
-                .filter_map(|(sheet, code)| Some((b.wb.sheet_by_name(sheet)?.id, code.clone()?)))
+                .filter_map(|(sheet, code)| {
+                    Some((b.wb.model().sheet_by_name(sheet)?.id, code.clone()?))
+                })
                 .collect();
             b.vba.sheet_code_names = names;
         }
@@ -755,11 +764,11 @@ impl Application<'_> {
             warnings.append(&mut w);
             if !modules.is_empty() {
                 let b = self.book_mut(id)?;
-                let sheets: Vec<(xlcalc::SheetId, String)> = part
+                let sheets: Vec<(xlcalc_core::address::SheetId, String)> = part
                     .sheet_code_names
                     .iter()
                     .filter_map(|(sheet, code)| {
-                        let s = b.wb.sheet_by_name(sheet)?;
+                        let s = b.wb.model().sheet_by_name(sheet)?;
                         Some((s.id, code.clone()?))
                     })
                     .collect();
@@ -783,19 +792,19 @@ impl Application<'_> {
             (Content::Xls, _) => 56,
             (_, "xltx") => 54,
             (_, "xltm") => 53,
-            _ if !b.wb.date_compat() => 61,
+            _ if !b.wb.model().date_compat() => 61,
             _ if has_project => 52,
             (_, "xlsm") => 52,
             _ => 51,
         };
-        for sh in b.wb.sheets().map(|s| s.id).collect::<Vec<_>>() {
+        for sh in b.wb.model().sheets().map(|s| s.id).collect::<Vec<_>>() {
             let list = xlcalc_xlsx::read_controls(&imp.package, sh);
             if !list.is_empty() {
                 let mut sc = crate::controls::from_file(list);
                 for c in &mut sc.list {
-                    b.wb.legacy_shape_loaded(sh, c.spid);
-                    crate::controls::anchor_loaded(&mut b.wb, sh, c);
-                    crate::controls::bind(&mut b.wb, sh, c);
+                    b.wb.own_mut()?.doc_mut().legacy_shape_loaded(sh, c.spid);
+                    crate::controls::anchor_loaded(b.wb.own_mut()?, sh, c);
+                    crate::controls::bind(b.wb.own_mut()?, sh, c);
                 }
                 b.controls.insert(sh, sc);
             }
@@ -837,12 +846,12 @@ impl Application<'_> {
             Writes::Csv => {
                 let bk = self.book_mut(b)?;
                 if rename {
-                    xlcalc_xlsx::save_as_csv(&mut bk.wb, file, format)
+                    xlcalc_commands::csv::save_as_csv(bk.wb.own_mut()?, file, format)
                         .map(|s| s.bytes)
                         .map_err(|e| OmError::app_defined_with(&e))
                 } else {
-                    let sheet = bk.wb.active_sheet();
-                    xlcalc_xlsx::export_csv(&bk.wb, sheet, format)
+                    let sheet = bk.wb.model().active_sheet();
+                    xlcalc_commands::csv::export_csv(bk.wb.own()?.book(), sheet, format)
                         .map_err(|e| OmError::app_defined_with(&e))
                 }
             }
@@ -851,7 +860,9 @@ impl Application<'_> {
                     Writes::Package(kind) => kind,
                     _ if self.has_vb_project(b)? => FileKind::Xlsm,
 
-                    _ if self.book(b)?.wb.sheets().any(|s| s.kind.is_macro()) => FileKind::Xlsm,
+                    _ if self.book(b)?.wb.model().sheets().any(|s| s.kind.is_macro()) => {
+                        FileKind::Xlsm
+                    }
                     _ => FileKind::Xlsx,
                 };
                 let vba = match kind {
@@ -870,7 +881,7 @@ impl Application<'_> {
                     kind: Some(kind),
                     vba,
                     controls,
-                    dir: xlcalc::split_path(file).0.to_string(),
+                    dir: xlcalc_parser::split_path(file).0.to_string(),
                     read_only_recommended: bk.ro_recommended,
                     protection,
                     ui,
@@ -878,25 +889,40 @@ impl Application<'_> {
                     compat: bk.compat && matches!(writes, Writes::Package(_)),
                     ..SaveOptions::default()
                 };
-                let saved = xlcalc_xlsx::save(&bk.wb, bk.package.as_ref(), &opts)
-                    .map_err(|e| OmError::app_defined_with(&e))?;
-                let warnings = saved.warnings;
-                self.book_mut(b)?.warnings.extend(warnings);
-                if writes == Writes::Xls {
-                    let bk = self.book(b)?;
-                    let (bytes, more) =
-                        xlcalc_xlsx::xlsx_to_xls_of(&saved.bytes, &bk.wb, bk.compat)
+                let calc = bk.wb.own()?.book().save_data();
+                if matches!(writes, Writes::Package(_)) {
+                    let saved =
+                        xlcalc_xlsx::save(bk.wb.own()?.model(), &calc, bk.package.as_ref(), &opts)
                             .map_err(|e| OmError::app_defined_with(&e))?;
-                    self.book_mut(b)?.warnings.extend(more);
-                    return Ok(bytes);
+                    self.book_mut(b)?.warnings.extend(saved.warnings);
+                    return Ok(saved.bytes);
                 }
-                if writes == Writes::Xlsb {
-                    let (bytes, more) = xlcalc_xlsx::xlsx_to_xlsb(&saved.bytes)
+
+                if writes != Writes::Xls {
+                    let saved = xlcalc_xlsx::save_xlsb(
+                        bk.wb.own()?.model(),
+                        &calc,
+                        bk.package.as_ref(),
+                        &opts,
+                    )
+                    .map_err(|e| OmError::app_defined_with(&e))?;
+                    self.book_mut(b)?.warnings.extend(saved.warnings);
+                    return Ok(saved.bytes);
+                }
+                let (pkg, warnings) = xlcalc_xlsx::save_package(
+                    bk.wb.own()?.model(),
+                    &calc,
+                    bk.package.as_ref(),
+                    &opts,
+                )
+                .map_err(|e| OmError::app_defined_with(&e))?;
+                let (bytes, more) =
+                    xlcalc_xlsx::package_to_xls_of(&pkg, bk.wb.own()?.model(), &calc, bk.compat)
                         .map_err(|e| OmError::app_defined_with(&e))?;
-                    self.book_mut(b)?.warnings.extend(more);
-                    return Ok(bytes);
-                }
-                Ok(saved.bytes)
+                let bk = self.book_mut(b)?;
+                bk.warnings.extend(warnings);
+                bk.warnings.extend(more);
+                Ok(bytes)
             }
         }
     }
@@ -931,25 +957,30 @@ impl Application<'_> {
 
         self.retrack_book(b);
 
-        let settings = self.book(b)?.wb.settings();
+        let settings = self.book(b)?.wb.model().settings();
         if self.calculate_before_save
-            && (settings.mode != xlcalc::CalcMode::Automatic
+            && (settings.mode != xlcalc_model::workbook::CalcMode::Automatic
                 || settings.except_tables
-                || self.book(b)?.wb.save_calculates())
+                || self.book(b)?.wb.read().save_calculates())
         {
-            self.book_mut(b)?.wb.recalc_before_save();
+            self.book_mut(b)?.wb.own_mut()?.recalc_before_save();
             self.sync_links();
         }
 
         let on = self.calculate_before_save;
-        if self.book(b)?.wb.settings().calc_on_save != on {
-            self.book_mut(b)?.wb.set_calc_on_save(on);
+        if self.book(b)?.wb.doc().calc_on_save != on {
+            self.book_mut(b)?
+                .wb
+                .own_mut()?
+                .doc_mut()
+                .set_calc_on_save(on);
         }
 
         let dir = self.fs.save_folder(&full);
         let expanded: std::collections::HashMap<String, String> = self
             .book(b)?
             .wb
+            .doc()
             .hyperlink_addresses()
             .into_iter()
             .map(|a| {
@@ -958,13 +989,20 @@ impl Application<'_> {
             })
             .collect();
         let expand = |a: &str| expanded.get(a).cloned().unwrap_or_else(|| a.to_string());
-        self.book_mut(b)?.wb.hyperlinks_save_relative(&dir, &expand);
+        self.book_mut(b)?
+            .wb
+            .own_mut()?
+            .doc_mut()
+            .hyperlinks_save_relative(&dir, &expand);
 
-        let compat_before = self.book(b)?.wb.date_compat();
+        let compat_before = self.book(b)?.wb.model().date_compat();
         let compat_after = format != 61;
         let flip = !copy && compat_before != compat_after;
         if flip {
-            self.book_mut(b)?.wb.set_date_compat(compat_after);
+            self.book_mut(b)?
+                .wb
+                .own_mut()?
+                .set_date_compat(compat_after);
         }
 
         let written = match self.file_bytes(b, format, &name, !copy) {
@@ -976,7 +1014,10 @@ impl Application<'_> {
         };
         if let Err(e) = written {
             if flip {
-                self.book_mut(b)?.wb.set_date_compat(compat_before);
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .set_date_compat(compat_before);
             }
             return Err(e);
         }
@@ -990,7 +1031,7 @@ impl Application<'_> {
             .filter(|&i| i != bi)
             .flat_map(|i| {
                 let links = match &self.books[i].wb {
-                    crate::app::BookWb::Own(w) => w.ext_links(),
+                    crate::app::BookWb::Own(w) => w.model().ext_links(),
                     _ => Vec::new(),
                 };
                 links
@@ -1009,14 +1050,14 @@ impl Application<'_> {
             }
         }
         let bk = self.book_mut(b)?;
-        bk.wb.set_book_name(&name);
+        bk.wb.own_mut()?.doc_mut().set_book_name(&name);
         bk.name = name;
         bk.path = full;
         bk.file_format = format;
         bk.read_only = false;
-        bk.wb.recompute_used_range();
+        bk.wb.own_mut()?.recompute_used_range(None);
 
-        bk.saved = !csv || bk.wb.sheet_count() == 1;
+        bk.saved = !csv || bk.wb.model().sheet_count() == 1;
         Ok(())
     }
 
@@ -1100,7 +1141,11 @@ impl Application<'_> {
     pub(crate) fn has_vb_project(&self, b: BookId) -> Result<bool, OmError> {
         let bk = self.book(b)?;
         Ok(!bk.vba.modules.is_empty()
-            || bk.wb.sheets().any(|s| s.kind == xlcalc::SheetKind::Module)
+            || bk
+                .wb
+                .model()
+                .sheets()
+                .any(|s| s.kind == xlcalc_model::workbook::SheetKind::Module)
             || bk
                 .package
                 .as_ref()

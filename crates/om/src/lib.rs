@@ -9,6 +9,8 @@ mod afargs;
 mod app;
 mod appopts;
 mod aptos_adv;
+#[cfg(test)]
+mod aptos_kern;
 mod arena;
 mod atp;
 mod automation;
@@ -16,6 +18,7 @@ mod bag;
 mod cfdeco;
 mod cfv;
 mod chart_3d;
+mod chart_copy;
 mod chart_date;
 mod chart_ea_faces;
 mod chart_geom;
@@ -54,6 +57,7 @@ mod fsobj;
 mod host;
 mod identity;
 mod links;
+pub mod load;
 mod locale;
 mod members;
 #[cfg(test)]

@@ -1,5 +1,8 @@
 use serde_json::{json, Value as J};
-use xlcalc::{CalcMode, CellAddr, Entry, Value, Workbook, XlError};
+use xlcalc::Workbook;
+use xlcalc_core::address::CellAddr;
+use xlcalc_core::{Value, XlError};
+use xlcalc_model::workbook::{CalcMode, Entry};
 
 fn typed(v: &Value) -> J {
     match v {
@@ -13,6 +16,7 @@ fn typed(v: &Value) -> J {
 
 pub fn save(wb: &Workbook) -> J {
     let sheets: Vec<J> = wb
+        .model()
         .sheets()
         .map(|s| {
             let cells: Vec<J> = s
@@ -22,7 +26,7 @@ pub fn save(wb: &Workbook) -> J {
                     let v = match e {
                         Entry::Const(v) => typed(v),
                         Entry::Formula(_) => {
-                            json!({"t": "f", "v": wb.formula_text(a).unwrap_or_default()})
+                            json!({"t": "f", "v": wb.book().formula_text(a).unwrap_or_default()})
                         }
                     };
                     json!([a.a1(), v])
@@ -31,18 +35,18 @@ pub fn save(wb: &Workbook) -> J {
             json!({"name": s.name, "cells": cells})
         })
         .collect();
-    let name_of = |id| wb.sheet(id).map(|s| s.name.clone());
+    let name_of = |id| wb.model().sheet(id).map(|s| s.name.clone());
     let names: Vec<J> = wb
-        .names()
+        .model().names()
         .iter()
         .map(|n| json!({"name": n.name, "refers_to": format!("={}", n.refers_to), "scope": n.scope.and_then(name_of)}))
         .collect();
     let tables: Vec<J> = wb
-        .tables()
+        .model().tables()
         .iter()
         .map(|t| json!({"name": t.name, "sheet": name_of(t.sheet), "range": t.rect.a1(), "totals": t.totals, "headers": t.headers, "columns": t.columns}))
         .collect();
-    let s = wb.settings();
+    let s = wb.model().settings();
     json!({
         "sheets": sheets,
         "names": names,
@@ -53,6 +57,7 @@ pub fn save(wb: &Workbook) -> J {
 
 pub fn load(doc: &J) -> Result<Workbook, String> {
     let mut wb = Workbook::empty();
+    wb.set_options_from_env();
     wb.set_mode(CalcMode::Manual);
     let sheets = doc["sheets"].as_array().ok_or("missing sheets")?;
     for s in sheets {
@@ -61,7 +66,11 @@ pub fn load(doc: &J) -> Result<Workbook, String> {
     }
     let mut formulas = Vec::new();
     for s in sheets {
-        let id = wb.sheet_by_name(s["name"].as_str().unwrap()).unwrap().id;
+        let id = wb
+            .model()
+            .sheet_by_name(s["name"].as_str().unwrap())
+            .unwrap()
+            .id;
         for pair in s["cells"].as_array().into_iter().flatten() {
             let a = xlcalc::parse_cell_ref(&wb, pair[0].as_str().unwrap_or(""), id)
                 .ok_or("bad cell address")?;
@@ -85,6 +94,7 @@ pub fn load(doc: &J) -> Result<Workbook, String> {
 
     for t in doc["tables"].as_array().into_iter().flatten() {
         let sheet = wb
+            .model()
             .sheet_by_name(t["sheet"].as_str().unwrap_or(""))
             .ok_or("table on unknown sheet")?
             .id;
@@ -94,7 +104,7 @@ pub fn load(doc: &J) -> Result<Workbook, String> {
         let name = t["name"].as_str().unwrap_or("");
         let totals = t["totals"].as_bool().unwrap_or(false);
         let mut data = if totals {
-            xlcalc::Rect::new(rect.r0, rect.c0, rect.r1 - 1, rect.c1)
+            xlcalc_core::address::Rect::new(rect.r0, rect.c0, rect.r1 - 1, rect.c1)
         } else {
             rect
         };
@@ -107,9 +117,9 @@ pub fn load(doc: &J) -> Result<Workbook, String> {
             }
             data.r0 -= 1;
             for (i, c) in t["columns"].as_array().into_iter().flatten().enumerate() {
-                let a = xlcalc::CellAddr::new(sheet, data.r0, data.c0 + i as u32);
-                above.push((a, wb.value(a)));
-                wb.set_value(a, xlcalc::Value::from(c.as_str().unwrap_or("")));
+                let a = xlcalc_core::address::CellAddr::new(sheet, data.r0, data.c0 + i as u32);
+                above.push((a, wb.book().value(a)));
+                wb.set_value(a, xlcalc_core::Value::from(c.as_str().unwrap_or("")));
             }
         }
         wb.add_table(name, sheet, data).map_err(|e| e.to_string())?;
@@ -127,7 +137,7 @@ pub fn load(doc: &J) -> Result<Workbook, String> {
     for n in doc["names"].as_array().into_iter().flatten() {
         let scope = n["scope"]
             .as_str()
-            .and_then(|s| wb.sheet_by_name(s))
+            .and_then(|s| wb.model().sheet_by_name(s))
             .map(|s| s.id);
         wb.define_name(
             n["name"].as_str().unwrap_or(""),
@@ -141,7 +151,7 @@ pub fn load(doc: &J) -> Result<Workbook, String> {
             .map_err(|e| format!("{}: {e}", a.a1()))?;
     }
     let st = &doc["settings"];
-    let mut settings = wb.settings().clone();
+    let mut settings = wb.model().settings().clone();
     settings.iteration = st["iteration"].as_bool().unwrap_or(false);
     if let Some(n) = st["max_iterations"].as_u64() {
         settings.max_iterations = n as u32;

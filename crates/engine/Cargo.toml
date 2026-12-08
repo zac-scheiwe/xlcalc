@@ -12,7 +12,17 @@ smallvec.workspace = true
 rstar.workspace = true
 chrono.workspace = true
 xlcalc-stack.workspace = true
+xlcalc-legacy-tables.workspace = true
+xlcalc-core.workspace = true
+xlcalc-numfmt.workspace = true
+xlcalc-parser.workspace = true
+xlcalc-formula.workspace = true
+xlcalc-model.workspace = true
+xlcalc-calc.workspace = true
+xlcalc-pivot.workspace = true
+xlcalc-fnlib.workspace = true
 rayon = "1.10"
 
 [features]
-x87-emulate = []
+x87-emulate = ["xlcalc-core/x87-emulate"]
+shift-xcheck = ["xlcalc-calc/shift-xcheck"]

@@ -6,9 +6,12 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[package.metadata.xlcalc]
+role = "abi"
+
 [dependencies]
+xlcalc-core.workspace = true
 xlcalc-variant = { path = "../variant" }
-xlcalc.workspace = true
 xlcalc-stack.workspace = true
 
 [target.'cfg(windows)'.dependencies]

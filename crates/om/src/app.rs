@@ -1,4 +1,7 @@
-use xlcalc::{ColumnId, Rect, SheetId, TableId, TrackId, Workbook};
+use xlcalc::Workbook;
+use xlcalc_core::address::{Rect, SheetId};
+use xlcalc_model::workbook::tables::{ColumnId, TableId};
+use xlcalc_model::workbook::TrackId;
 use xlcalc_variant::{HResult, ObjectId, Variant};
 
 pub(crate) const INDEX_MISMATCH: &str = "index";
@@ -101,7 +104,7 @@ pub(crate) struct Book<'v> {
 
     pub ro_recommended: bool,
 
-    pub baselines_valid: std::collections::HashSet<xlcalc::SheetId>,
+    pub baselines_valid: std::collections::HashSet<xlcalc_core::address::SheetId>,
 
     pub write_reserved: bool,
 
@@ -110,25 +113,39 @@ pub(crate) struct Book<'v> {
 
 pub(crate) enum BookWb<'v> {
     Own(Box<Workbook>),
-    View(&'v Workbook),
+    View(xlcalc_calc::host::BookRef<'v>),
 }
 
-impl std::ops::Deref for BookWb<'_> {
-    type Target = Workbook;
-    fn deref(&self) -> &Workbook {
+impl BookWb<'_> {
+    pub(crate) fn read(&self) -> xlcalc_calc::host::BookRef<'_> {
         match self {
-            BookWb::Own(wb) => wb,
-            BookWb::View(wb) => wb,
+            BookWb::Own(wb) => wb.book(),
+            BookWb::View(b) => *b,
         }
     }
-}
 
-impl std::ops::DerefMut for BookWb<'_> {
-    fn deref_mut(&mut self) -> &mut Workbook {
+    pub(crate) fn model(&self) -> &xlcalc_model::workbook::Model {
         match self {
-            BookWb::Own(wb) => wb,
+            BookWb::Own(wb) => wb.model(),
+            BookWb::View(b) => b.model,
+        }
+    }
 
-            BookWb::View(_) => unreachable!("a read-only view workbook was borrowed mutably"),
+    pub(crate) fn doc(&self) -> &xlcalc_model::doc::DocData {
+        self.model().doc()
+    }
+
+    pub(crate) fn own(&self) -> Result<&Workbook, OmError> {
+        match self {
+            BookWb::Own(wb) => Ok(wb),
+            BookWb::View(_) => Err(OmError::app_defined()),
+        }
+    }
+
+    pub(crate) fn own_mut(&mut self) -> Result<&mut Workbook, OmError> {
+        match self {
+            BookWb::Own(wb) => Ok(wb),
+            BookWb::View(_) => Err(OmError::app_defined()),
         }
     }
 }
@@ -401,7 +418,7 @@ pub(crate) struct FieldExtra {
 }
 
 impl FieldExtra {
-    pub(crate) fn sort_color(&self) -> Option<xlcalc::SortColor> {
+    pub(crate) fn sort_color(&self) -> Option<xlcalc::edit::sort::SortColor> {
         if !(1..=2).contains(&self.sort_on) {
             return None;
         }
@@ -410,7 +427,7 @@ impl FieldExtra {
             let c = c as u32;
             ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
         });
-        Some(xlcalc::SortColor {
+        Some(xlcalc::edit::sort::SortColor {
             font: self.sort_on == 2,
             rgb,
         })
@@ -542,6 +559,12 @@ impl Object {
 
 pub struct Application<'v> {
     pub(crate) arena: Arena<Object>,
+
+    pub(crate) xlm_settling: bool,
+
+    pub(crate) grid: crate::addr::Grid,
+
+    pub(crate) chart_fonts: crate::chartfont::FontCell,
     pub(crate) books: Vec<Book<'v>>,
     next_book: u32,
     pub(crate) next_number: u32,
@@ -582,13 +605,19 @@ pub struct Application<'v> {
 
     pub(crate) default_file_path: String,
 
+    pub(crate) directory: String,
+
     pub(crate) calculate_before_save: bool,
 
     pub(crate) multi_threaded: bool,
 
+    pub(crate) thread_manual: bool,
+
+    pub(crate) thread_count: i32,
+
     pub(crate) opts: std::collections::HashMap<String, Variant>,
 
-    pub(crate) stub_bag: xlcalc::drawing::Bag,
+    pub(crate) stub_bag: xlcalc_model::drawing::Bag,
 
     pub(crate) user_lists: Vec<Vec<String>>,
 
@@ -689,7 +718,7 @@ pub struct Application<'v> {
 
     pub(crate) ticks: i32,
 
-    pub(crate) vifmt: xlcalc::LastFormat,
+    pub(crate) vifmt: xlcalc_model::workbook::LastFormat,
 }
 
 impl Default for Application<'_> {
@@ -699,11 +728,22 @@ impl Default for Application<'_> {
 }
 
 impl<'v> Application<'v> {
+    pub(crate) fn fonts(&self) -> crate::chartfont::Fonts {
+        self.chart_fonts.get()
+    }
+
+    pub(crate) fn font_scope(&self, f: crate::chartfont::Fonts) -> crate::chartfont::FontScope {
+        crate::chartfont::font_scope(&self.chart_fonts, f)
+    }
+
     pub fn new() -> Self {
         let mut arena = Arena::new();
         let root = arena.insert(Object::Application);
         Application {
             arena,
+            xlm_settling: false,
+            grid: crate::addr::Grid::default(),
+            chart_fonts: crate::chartfont::FontCell::default(),
             books: Vec::new(),
             next_book: 0,
             next_number: 1,
@@ -727,11 +767,16 @@ impl<'v> Application<'v> {
             default_file_path: std::env::current_dir()
                 .map(|d| d.to_string_lossy().to_string())
                 .unwrap_or_default(),
+            directory: std::env::current_dir()
+                .map(|d| d.to_string_lossy().to_string())
+                .unwrap_or_default(),
             fs: Box::new(crate::files::RealFs),
             calculate_before_save: true,
             multi_threaded: true,
+            thread_manual: false,
+            thread_count: crate::objects::processor_count(),
             opts: std::collections::HashMap::new(),
-            stub_bag: xlcalc::drawing::Bag::new(),
+            stub_bag: xlcalc_model::drawing::Bag::new(),
             user_lists: Vec::new(),
             active: None,
             wins: Vec::new(),
@@ -802,10 +847,19 @@ impl<'v> Application<'v> {
         self.push_book_wb(BookWb::Own(Box::new(wb)), name, path)
     }
 
+    pub fn set_directory(&mut self, dir: &str) {
+        self.directory = dir.to_string();
+        for b in &mut self.books {
+            if let BookWb::Own(wb) = &mut b.wb {
+                wb.set_directory(dir);
+            }
+        }
+    }
+
     pub(crate) fn share_custom_lists(&mut self) {
         for b in &mut self.books {
             if let BookWb::Own(wb) = &mut b.wb {
-                wb.set_custom_lists(self.user_lists.clone());
+                wb.doc_mut().set_custom_lists(self.user_lists.clone());
             }
         }
     }
@@ -817,9 +871,10 @@ impl<'v> Application<'v> {
         path: String,
     ) -> BookId {
         if let BookWb::Own(w) = &mut wb {
-            w.set_book_name(&name);
+            w.doc_mut().set_book_name(&name);
 
             w.share_last_format(&self.vifmt);
+            w.set_directory(&self.directory);
         }
         #[cfg(windows)]
         if let (Some(h), BookWb::Own(w)) = (&self.rtd, &mut wb) {
@@ -827,14 +882,14 @@ impl<'v> Application<'v> {
         }
 
         if let BookWb::Own(w) = &mut wb {
-            w.set_custom_lists(self.user_lists.clone());
-            w.slicer_reload_all();
+            w.doc_mut().set_custom_lists(self.user_lists.clone());
+            w.doc_mut().slicer_reload_all();
         }
         let id = BookId(self.next_book);
         self.next_book += 1;
 
         let next_sheet = if path.is_empty() {
-            wb.sheet_count() as u32 + 1
+            wb.model().sheet_count() as u32 + 1
         } else {
             1
         };
@@ -893,8 +948,11 @@ impl<'v> Application<'v> {
         self.active
     }
 
-    pub fn engine(&self, book: BookId) -> Option<&Workbook> {
-        self.books.iter().find(|b| b.id == book).map(|b| &*b.wb)
+    pub fn engine(&self, book: BookId) -> Option<xlcalc_calc::host::BookRef<'_>> {
+        self.books
+            .iter()
+            .find(|b| b.id == book)
+            .map(|b| b.wb.read())
     }
 
     pub(crate) fn book(&self, id: BookId) -> Result<&Book<'v>, OmError> {
@@ -938,11 +996,17 @@ impl<'v> Application<'v> {
         rect: Rect,
         mode: Mode,
     ) -> Result<RangeRef, OmError> {
-        crate::addr::set_compat(self.book(book)?.compat);
-        let rect = crate::addr::fit_grid(rect).ok_or_else(OmError::app_defined)?;
+        self.grid = crate::addr::Grid::new(self.book(book)?.compat);
+        let rect = self.grid.fit(rect).ok_or_else(OmError::app_defined)?;
         let track = match self.book(book)?.wb {
             BookWb::View(_) => Track::Fixed(sheet, rect),
-            BookWb::Own(_) => Track::Live(self.book_mut(book)?.wb.track(sheet, rect)),
+            BookWb::Own(_) => Track::Live(
+                self.book_mut(book)?
+                    .wb
+                    .own_mut()?
+                    .doc_mut()
+                    .track(sheet, rect),
+            ),
         };
         Ok(RangeRef {
             book,
@@ -993,8 +1057,9 @@ impl<'v> Application<'v> {
     pub(crate) fn resolve(&self, r: &RangeRef) -> Result<(SheetId, Rect), OmError> {
         let wb = &self.book(r.book)?.wb;
         match r.track {
-            Track::Live(t) => wb.tracked(t).ok_or_else(OmError::object_required),
+            Track::Live(t) => wb.doc().tracked(t).ok_or_else(OmError::object_required),
             Track::Fixed(sheet, rect) => wb
+                .model()
                 .sheet(sheet)
                 .map(|_| (sheet, rect))
                 .ok_or_else(OmError::object_required),
@@ -1009,7 +1074,12 @@ impl<'v> Application<'v> {
         if let Some(pin) = self.pins.remove(&id) {
             if !self.pins.values().any(|p| *p == pin) {
                 if let Ok(b) = self.book_mut(pin.0) {
-                    b.wb.drawing_mut(pin.1).listing.remove(&pin.2);
+                    b.wb.own_mut()
+                        .expect("a read-only view book is never borrowed mutably")
+                        .doc_mut()
+                        .drawing_mut(pin.1)
+                        .listing
+                        .remove(&pin.2);
                 }
             }
         }
@@ -1020,7 +1090,10 @@ impl<'v> Application<'v> {
         };
         for r in refs {
             if let (Track::Live(t), Ok(b)) = (r.track, self.book_mut(r.book)) {
-                b.wb.untrack(t);
+                b.wb.own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .doc_mut()
+                    .untrack(t);
             }
         }
     }
@@ -1437,7 +1510,7 @@ impl<'v> Application<'v> {
                         .filter(|k| k.0 == sheet)
                         .map(|k| (k.1, k.2))
                         .collect();
-                    b.wb.auto_keep(sheet, &rows);
+                    b.wb.own_mut()?.doc_mut().auto_keep(sheet, &rows);
                 }
             }
         }
@@ -1833,7 +1906,7 @@ impl Application<'_> {
             .object_book(obj)
             .and_then(|b| self.book(b).ok())
             .is_some_and(|b| b.compat);
-        crate::addr::set_compat(compat);
+        self.grid = crate::addr::Grid::new(compat);
         let r = match obj {
             Object::Application => self.application_member(m, a),
             Object::Workbooks => self.workbooks_member(m, a),
@@ -1997,7 +2070,7 @@ impl Application<'_> {
                     );
                     for b in &mut self.books {
                         if let BookWb::Own(wb) = &mut b.wb {
-                            wb.set_auto_fill_lists(on);
+                            wb.doc_mut().set_auto_fill_lists(on);
                         }
                     }
                 }
@@ -2218,8 +2291,8 @@ pub(crate) struct Stale {
     kind: StaleKind,
     member: String,
     snap: Vec<(u32, u32)>,
-    fmt: Option<xlcalc::refit::FormatSnap>,
-    test: xlcalc::refit::RefitTest,
+    fmt: Option<xlcalc_model::refit::FormatSnap>,
+    test: xlcalc_model::refit::RefitTest,
 }
 
 impl Application<'_> {
@@ -2257,10 +2330,16 @@ impl Application<'_> {
         let snap = if !matches!(kind, StaleKind::Width | StaleKind::Entry) {
             Vec::new()
         } else {
-            self.book(r.book).ok()?.wb.auto_snapshot(sheet)
+            self.book(r.book).ok()?.wb.model().auto_snapshot(sheet)
         };
         let fmt = if matches!(kind, StaleKind::Xf | StaleKind::Border) {
-            Some(self.book(r.book).ok()?.wb.format_snapshot(sheet, rect))
+            Some(
+                self.book(r.book)
+                    .ok()?
+                    .wb
+                    .model()
+                    .format_snapshot(sheet, rect),
+            )
         } else {
             None
         };
@@ -2273,8 +2352,8 @@ impl Application<'_> {
             snap,
             fmt,
             test: match kind {
-                StaleKind::Border => xlcalc::refit::RefitTest::HorizontalBorder,
-                _ => xlcalc::refit::RefitTest::Xf {
+                StaleKind::Border => xlcalc_model::refit::RefitTest::HorizontalBorder,
+                _ => xlcalc_model::refit::RefitTest::Xf {
                     font_put: matches!(obj, Object::Font(_)),
                 },
             },
@@ -2291,24 +2370,39 @@ impl Application<'_> {
             StaleKind::Width => false,
             StaleKind::Border | StaleKind::Xf => false,
             StaleKind::Scan => {
-                wb.post_scan_refit(st.sheet, st.rect.r0, st.rect.r1);
+                let (lo, hi) = wb.model().post_scan_span(st.sheet, st.rect.r0, st.rect.r1);
+                wb.own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .doc_mut()
+                    .auto_refit(st.sheet, lo, hi);
                 true
             }
-            StaleKind::Entry => constant && wb.holds_wrapped_text(st.sheet, st.rect),
+            StaleKind::Entry => constant && wb.read().holds_wrapped_text(st.sheet, st.rect),
         };
         if st.kind == StaleKind::Entry {
-            wb.note_table_rows(st.sheet, st.rect);
+            let rows = wb.model().rows_holding_cells(st.sheet, st.rect);
+            wb.own_mut()
+                .expect("a read-only view book is never borrowed mutably")
+                .doc_mut()
+                .note_table_rows(st.sheet, rows);
         }
         let mut xf_rows = Vec::new();
         if let Some(f) = &st.fmt {
-            xf_rows = wb.refit_rows_after(f, st.test);
+            xf_rows = wb.read().refit_rows_after(f, st.test);
             if st.kind == StaleKind::Border {
                 if !xf_rows.is_empty() {
-                    wb.post_scan_refit(st.sheet, st.rect.r0, st.rect.r1);
+                    let (lo, hi) = wb.model().post_scan_span(st.sheet, st.rect.r0, st.rect.r1);
+                    wb.own_mut()
+                        .expect("a read-only view book is never borrowed mutably")
+                        .doc_mut()
+                        .auto_refit(st.sheet, lo, hi);
                 }
             } else {
                 for &r in &xf_rows {
-                    wb.auto_refit(st.sheet, r, r);
+                    wb.own_mut()
+                        .expect("a read-only view book is never borrowed mutably")
+                        .doc_mut()
+                        .auto_refit(st.sheet, r, r);
                 }
 
                 if matches!(
@@ -2319,15 +2413,22 @@ impl Application<'_> {
                         | "WrapText"
                         | "ShrinkToFit"
                         | "Orientation"
-                ) && !wb.merges(st.sheet).is_empty()
+                ) && !wb.model().merges(st.sheet).is_empty()
                 {
-                    wb.post_scan_refit(st.sheet, st.rect.r0, st.rect.r1);
+                    let (lo, hi) = wb.model().post_scan_span(st.sheet, st.rect.r0, st.rect.r1);
+                    wb.own_mut()
+                        .expect("a read-only view book is never borrowed mutably")
+                        .doc_mut()
+                        .auto_refit(st.sheet, lo, hi);
                 }
             }
         }
         let refit = refit || !xf_rows.is_empty();
         if refit && st.kind == StaleKind::Entry && st.member != "NumberFormat" {
-            wb.auto_refit(st.sheet, st.rect.r0, st.rect.r1);
+            wb.own_mut()
+                .expect("a read-only view book is never borrowed mutably")
+                .doc_mut()
+                .auto_refit(st.sheet, st.rect.r0, st.rect.r1);
         }
         let keep: Vec<(u32, u32)> = st
             .snap
@@ -2335,7 +2436,11 @@ impl Application<'_> {
             .copied()
             .filter(|(r, _)| !(refit && (st.rect.r0..=st.rect.r1).contains(r)))
             .collect();
-        wb.auto_settle(st.sheet, &keep);
+        let changed = wb.model().auto_changed(st.sheet, &keep);
+        wb.own_mut()
+            .expect("a read-only view book is never borrowed mutably")
+            .doc_mut()
+            .auto_keep(st.sheet, &changed);
         refit
     }
 }

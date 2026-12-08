@@ -1,0 +1,114 @@
+{
+  "sheets": [
+    "Sheet1"
+  ],
+  "steps": [
+    {
+      "op": "vba_module",
+      "file": "vba_calls.bas"
+    },
+    {
+      "op": "om_put",
+      "path": "MultiThreadedCalculation",
+      "prop": "Enabled",
+      "value": true
+    },
+    {
+      "op": "om_put",
+      "path": "MultiThreadedCalculation",
+      "prop": "ThreadMode",
+      "value": 1
+    },
+    {
+      "op": "om_put",
+      "path": "MultiThreadedCalculation",
+      "prop": "ThreadCount",
+      "value": 1
+    },
+    {
+      "op": "mode",
+      "value": "auto"
+    },
+    {
+      "op": "setv",
+      "cell": "Sheet1!A3",
+      "value": {
+        "t": "n",
+        "v": 1
+      }
+    },
+    {
+      "op": "set",
+      "cell": "Sheet1!A2",
+      "input": "=A3*2"
+    },
+    {
+      "op": "mode",
+      "value": "manual"
+    },
+    {
+      "op": "setv",
+      "cell": "Sheet1!A3",
+      "value": {
+        "t": "n",
+        "v": 5
+      }
+    },
+    {
+      "op": "set",
+      "cell": "Sheet1!B1",
+      "input": "=Seen(OFFSET(A1,1,0),0)"
+    },
+    {
+      "op": "run",
+      "name": "GetSeenLog"
+    },
+    {
+      "op": "read",
+      "range": "Sheet1!A2:B2"
+    },
+    {
+      "op": "calc"
+    },
+    {
+      "op": "run",
+      "name": "GetSeenLog"
+    },
+    {
+      "op": "read",
+      "range": "Sheet1!A1:B3"
+    },
+    {
+      "op": "fullcalc"
+    },
+    {
+      "op": "run",
+      "name": "GetSeenLog"
+    },
+    {
+      "op": "setv",
+      "cell": "Sheet1!A3",
+      "value": {
+        "t": "n",
+        "v": 7
+      }
+    },
+    {
+      "op": "calc"
+    },
+    {
+      "op": "run",
+      "name": "GetSeenLog"
+    },
+    {
+      "op": "om_put",
+      "path": "MultiThreadedCalculation",
+      "prop": "Enabled",
+      "value": true
+    },
+    {
+      "op": "mode",
+      "value": "auto"
+    }
+  ]
+}

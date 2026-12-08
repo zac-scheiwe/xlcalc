@@ -240,8 +240,13 @@ struct Sink {
     t0: Instant,
 }
 
-thread_local! {
-    static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
+#[derive(Default)]
+pub struct Recorder(RefCell<Option<Sink>>);
+
+impl Recorder {
+    fn with<R>(&self, f: impl FnOnce(&RefCell<Option<Sink>>) -> R) -> R {
+        f(&self.0)
+    }
 }
 
 fn sig_hash(v: &[u32]) -> u64 {
@@ -297,8 +302,9 @@ impl Sink {
     }
 }
 
-pub fn item_begin() {
-    SINK.with(|s| {
+pub fn item_begin(rec: Option<&Recorder>) {
+    let Some(rec) = rec else { return };
+    rec.with(|s| {
         if let Some(s) = s.borrow_mut().as_mut() {
             cov::zero(&s.layout);
             s.t0 = Instant::now();
@@ -306,8 +312,9 @@ pub fn item_begin() {
     });
 }
 
-pub fn item_end(it: &J, idx: usize, failed: bool) {
-    SINK.with(|s| {
+pub fn item_end(rec: Option<&Recorder>, it: &J, idx: usize, failed: bool) {
+    let Some(rec) = rec else { return };
+    rec.with(|s| {
         if let Some(s) = s.borrow_mut().as_mut() {
             let class = value_class(it);
             let key = format!("{idx}\t{:012x}", item_id(it));
@@ -320,12 +327,13 @@ pub fn item_end(it: &J, idx: usize, failed: bool) {
     });
 }
 
-pub fn suite_begin() {
-    item_begin();
+pub fn suite_begin(rec: Option<&Recorder>) {
+    item_begin(rec);
 }
 
-pub fn suite_end(kind: &str, failed: bool) {
-    SINK.with(|s| {
+pub fn suite_end(rec: Option<&Recorder>, kind: &str, failed: bool) {
+    let Some(rec) = rec else { return };
+    rec.with(|s| {
         if let Some(s) = s.borrow_mut().as_mut() {
             s.record('S', kind, "", failed, "");
         }
@@ -458,23 +466,33 @@ pub fn sigs_cmd(args: &[String]) -> ExitCode {
         sink.layout.funcs.len()
     )
     .unwrap();
-    SINK.with(|s| *s.borrow_mut() = Some(sink));
+    let rec = Recorder::default();
+    let harness = crate::Harness::default();
+    rec.with(|s| *s.borrow_mut() = Some(sink));
     for (i, name) in mine.iter().enumerate() {
-        SINK.with(|s| s.borrow_mut().as_mut().unwrap().suite = name.clone());
+        rec.with(|s| s.borrow_mut().as_mut().unwrap().suite = name.clone());
         let path = crate::conf_dir()
             .join("golden")
             .join(format!("{name}.json"));
         let Ok(bytes) = fs::read(&path) else { continue };
         let gh = hash_bytes(&bytes);
-        SINK.with(|s| {
+        rec.with(|s| {
             let mut b = s.borrow_mut();
             let s = b.as_mut().unwrap();
             writeln!(s.out, "H\t{name}\t{gh:x}").unwrap();
         });
-        let t = crate::run_suite_bytes(name, &path, &bytes, None, false, &SuiteSel::All, true);
+        let t = crate::run_suite_bytes(
+            &harness,
+            name,
+            (&path, &bytes),
+            None,
+            false,
+            &SuiteSel::All,
+            Some(&rec),
+        );
         if let Some(t) = t {
             let bad = t.close + t.near + t.wrong;
-            SINK.with(|s| {
+            rec.with(|s| {
                 let mut b = s.borrow_mut();
                 let s = b.as_mut().unwrap();
                 writeln!(
@@ -493,7 +511,7 @@ pub fn sigs_cmd(args: &[String]) -> ExitCode {
             eprintln!("[{k}/{n}] {i}/{} {name}", mine.len());
         }
     }
-    SINK.with(|s| {
+    rec.with(|s| {
         if let Some(mut s) = s.borrow_mut().take() {
             s.out.flush().unwrap();
             s.covout.flush().unwrap();

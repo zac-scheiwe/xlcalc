@@ -1,5 +1,6 @@
-use xlcalc::solver::{solve, Lp, LpStatus, Rel, Row};
-use xlcalc::{CellAddr, Value};
+use xlcalc_core::address::CellAddr;
+use xlcalc_core::solver::{solve, Lp, LpStatus, Rel, Row};
+use xlcalc_core::Value;
 use xlcalc_variant::Variant;
 
 use crate::app::Application;
@@ -101,7 +102,7 @@ impl Application<'_> {
         let mut v = Vec::new();
         for row in r.r0..r.r0 + r.rows {
             for col in r.c0..r.c0 + r.cols {
-                match wb.value(CellAddr::new(c.sheet, row, col)) {
+                match wb.read().value(CellAddr::new(c.sheet, row, col)) {
                     Value::Number(x) => v.push(x),
                     _ => return Ok(None),
                 }
@@ -172,7 +173,7 @@ impl Application<'_> {
                 .map(|j| {
                     let r = m.adj.r0 + j as u32 / m.adj.cols;
                     let col = m.adj.c0 + j as u32 % m.adj.cols;
-                    match wb.value(CellAddr::new(c.sheet, r, col)) {
+                    match wb.read().value(CellAddr::new(c.sheet, r, col)) {
                         Value::Number(v) => v,
                         _ => 0.0,
                     }
@@ -215,6 +216,7 @@ impl Application<'_> {
                 tol,
                 conv,
                 scaling,
+                scale: &[],
             };
             let pre = if root && !int_vars.is_empty() { 2 } else { 1 };
             let (x, e, st) = crate::solver_grg::grg(&prob, xs, pre, &mut ev)?;
@@ -315,7 +317,7 @@ impl Application<'_> {
                     let mut v = Vec::new();
                     for row in r.r0..r.r0 + r.rows {
                         for col in r.c0..r.c0 + r.cols {
-                            match wb.value(CellAddr::new(c.sheet, row, col)) {
+                            match wb.read().value(CellAddr::new(c.sheet, row, col)) {
                                 Value::Number(x) => v.push(x),
                                 _ => return Ok(None),
                             }
@@ -356,7 +358,7 @@ impl Application<'_> {
                 .map(|j| {
                     let r = m.adj.r0 + j as u32 / m.adj.cols;
                     let col = m.adj.c0 + j as u32 % m.adj.cols;
-                    match wb.value(CellAddr::new(c.sheet, r, col)) {
+                    match wb.read().value(CellAddr::new(c.sheet, r, col)) {
                         Value::Number(v) => v,
                         _ => 0.0,
                     }
@@ -462,17 +464,19 @@ impl Application<'_> {
     fn sol_set_point(&mut self, c: &Ctx, m: &Model, x: &[f64]) -> Result<(), OmError> {
         let wb = &mut self.book_mut(c.book)?.wb;
 
-        let mode = wb.settings().mode;
-        wb.set_mode(xlcalc::CalcMode::Manual);
+        let mode = wb.model().settings().mode;
+        wb.own_mut()?
+            .set_mode(xlcalc_model::workbook::CalcMode::Manual);
         let mut k = 0;
         for r in m.adj.r0..m.adj.r0 + m.adj.rows {
             for col in m.adj.c0..m.adj.c0 + m.adj.cols {
-                wb.set_value(CellAddr::new(c.sheet, r, col), Value::Number(x[k]));
+                wb.own_mut()?
+                    .set_value(CellAddr::new(c.sheet, r, col), Value::Number(x[k]));
                 k += 1;
             }
         }
-        wb.recalc();
-        wb.set_mode(mode);
+        wb.own_mut()?.recalc();
+        wb.own_mut()?.set_mode(mode);
         Ok(())
     }
 
@@ -488,13 +492,13 @@ impl Application<'_> {
             let mut out = Vec::new();
             for row in r.r0..r.r0 + r.rows {
                 for col in r.c0..r.c0 + r.cols {
-                    out.push(num(wb.value(CellAddr::new(c.sheet, row, col)))?);
+                    out.push(num(wb.read().value(CellAddr::new(c.sheet, row, col)))?);
                 }
             }
             Ok(out)
         };
         let obj = match m.opt {
-            Some(a) => num(wb.value(a))?,
+            Some(a) => num(wb.read().value(a))?,
             None => 0.0,
         };
         let (mut lhs, mut rhs) = (Vec::new(), Vec::new());
@@ -510,7 +514,7 @@ impl Application<'_> {
                     Some(r) => cells(&r)?,
                     None => {
                         let a1 = CellAddr::new(c.sheet, 0, 0);
-                        vec![num(wb.cfv_eval(t, a1, a1))?]
+                        vec![num(wb.read().cfv_eval(t, a1, a1))?]
                     }
                 },
             });
@@ -580,19 +584,23 @@ impl Application<'_> {
         cells: &[(CellAddr, Value)],
     ) -> Result<(), OmError> {
         let wb = &mut self.book_mut(book)?.wb;
-        let mode = wb.settings().mode;
-        wb.set_mode(xlcalc::CalcMode::Manual);
+        let mode = wb.model().settings().mode;
+        wb.own_mut()?
+            .set_mode(xlcalc_model::workbook::CalcMode::Manual);
         for (a, v) in cells {
-            wb.set_value(*a, v.clone());
+            wb.own_mut()?.set_value(*a, v.clone());
         }
-        wb.recalc();
-        wb.set_mode(mode);
+        wb.own_mut()?.recalc();
+        wb.own_mut()?.set_mode(mode);
         Ok(())
     }
 
     pub(crate) fn sol_solve(&mut self, c: &Ctx, a: &Args) -> Result<Variant, OmError> {
         let Some(m) = self.sol_model(c) else {
-            self.book_mut(c.book)?.wb.set_mode(xlcalc::CalcMode::Manual);
+            self.book_mut(c.book)?
+                .wb
+                .own_mut()?
+                .set_mode(xlcalc_model::workbook::CalcMode::Manual);
             return int(13);
         };
         if m.eng == 3 && !m.bounded() {
@@ -612,7 +620,7 @@ impl Application<'_> {
         }
         let old: Vec<(CellAddr, Value)> = {
             let wb = &self.book(c.book)?.wb;
-            addrs.iter().map(|a| (*a, wb.value(*a))).collect()
+            addrs.iter().map(|a| (*a, wb.read().value(*a))).collect()
         };
         let show = match a.get(2) {
             Some(Variant::Bstr(s)) => Some(s.clone()),
@@ -688,7 +696,7 @@ impl Application<'_> {
             let mut v = Vec::with_capacity(n);
             for r in m.adj.r0..m.adj.r0 + m.adj.rows {
                 for col in m.adj.c0..m.adj.c0 + m.adj.cols {
-                    v.push(match wb.value(CellAddr::new(c.sheet, r, col)) {
+                    v.push(match wb.read().value(CellAddr::new(c.sheet, r, col)) {
                         Value::Number(x) => x,
                         _ => 0.0,
                     });
@@ -820,7 +828,7 @@ impl Application<'_> {
                 direct.push(false);
             }
         }
-        if xlcalc::solver::bounds_conflict(&lp, &direct) {
+        if xlcalc_core::solver::bounds_conflict(&lp, &direct) {
             return Ok((20, Some(zeros)));
         }
         lp.direct = direct.clone();

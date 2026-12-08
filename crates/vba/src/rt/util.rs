@@ -1,7 +1,7 @@
 use super::RtContext;
 use crate::VbaError;
-use xlcalc::wide;
-pub(super) use xlcalc::wide::from_units;
+use xlcalc_core::text::wide;
+use xlcalc_core::text::wide::from_units;
 use xlcalc_variant::{change_type, flags, HResult, VarType, Variant};
 
 pub(super) type R = Result<Variant, VbaError>;

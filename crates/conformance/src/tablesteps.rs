@@ -1,9 +1,10 @@
 use serde_json::Value as J;
-use xlcalc::{parse_range_ref, SheetId, Workbook};
+use xlcalc::{parse_range_ref, Workbook};
+use xlcalc_core::address::SheetId;
 use xlcalc_om::{flags, OmError};
 use xlcalc_variant::{HResult, ObjectId, Variant};
 
-use super::omsteps::{self, OmSession};
+use super::omsteps::{self, OmSession, OmSlot};
 use super::{oos_what, Outcome, Tally};
 
 fn message(e: &OmError) -> String {
@@ -69,7 +70,7 @@ pub(crate) fn find_table(
 
 fn range_of(wb: &Workbook, r: &str, default: SheetId) -> Option<(String, String)> {
     let (sheet, rect) = parse_range_ref(wb, r, default)?;
-    Some((wb.sheet(sheet)?.name.clone(), rect.a1()))
+    Some((wb.model().sheet(sheet)?.name.clone(), rect.a1()))
 }
 
 fn list_one(s: &mut OmSession, sheet: &str, lo: ObjectId, rich: bool) -> Result<String, OmError> {
@@ -203,7 +204,7 @@ pub struct Ctx<'a> {
     pub default_sheet: SheetId,
 }
 
-pub fn run(om: &mut Option<OmSession>, wb: &mut Workbook, cx: &Ctx, tally: &mut Tally) -> bool {
+pub fn run(om: &mut OmSlot<'_>, wb: &mut Workbook, cx: &Ctx, tally: &mut Tally) -> bool {
     if !matches!(
         cx.op,
         "table"
@@ -222,7 +223,7 @@ pub fn run(om: &mut Option<OmSession>, wb: &mut Workbook, cx: &Ctx, tally: &mut 
     let excel_err = !rec["error"].is_null();
     let name = step["name"].as_str().unwrap_or("");
     let sheet = step["sheet"].as_str();
-    let session = om.get_or_insert_with(|| OmSession::new(wb));
+    let session = om.session(wb);
     match op {
         "tables" => {
             let rich = rec["tables"]

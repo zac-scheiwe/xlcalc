@@ -1,6 +1,9 @@
 #![cfg(windows)]
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
+
+mod abi_state;
+use abi_state::{BOOL_OUT, BUF, CALC_ENDS, CALLBACK, LAST_CODE, VOL};
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
@@ -14,18 +17,19 @@ extern "system" {
 type MdCallBack12 = unsafe extern "system" fn(i32, i32, *mut *mut X, *mut X) -> i32;
 
 unsafe fn excel12v(xlfn: i32, res: *mut X, count: i32, opers: *mut *mut X) -> i32 {
-    static CALLBACK: AtomicUsize = AtomicUsize::new(0);
-    let mut cb = CALLBACK.load(Ordering::SeqCst);
-    if cb == 0 {
-        cb = GetProcAddress(
-            GetModuleHandleW(std::ptr::null()),
-            c"MdCallBack12".as_ptr().cast(),
-        );
-        CALLBACK.store(cb, Ordering::SeqCst);
-    }
-    if cb == 0 {
-        return 32;
-    }
+    let cb = match CALLBACK.get() {
+        Some(cb) => *cb,
+        None => {
+            let cb = GetProcAddress(
+                GetModuleHandleW(std::ptr::null()),
+                c"MdCallBack12".as_ptr().cast(),
+            );
+            if cb == 0 {
+                return 32;
+            }
+            *CALLBACK.get_or_init(|| cb)
+        }
+    };
     let f: MdCallBack12 = std::mem::transmute::<usize, MdCallBack12>(cb);
     f(xlfn, count, opers, res)
 }
@@ -391,10 +395,6 @@ unsafe extern "system" fn XlcT_R(p: *const u8) -> *mut X {
     give_text(&format!("R {}", describe_old(p)))
 }
 
-static VOL: AtomicU32 = AtomicU32::new(0);
-static CALC_ENDS: AtomicU32 = AtomicU32::new(0);
-static LAST_CODE: AtomicU32 = AtomicU32::new(0);
-
 #[no_mangle]
 unsafe extern "system" fn XlcType(a: *const X) -> *mut X {
     give_text(&describe(a))
@@ -409,8 +409,6 @@ unsafe extern "system" fn XlcDbl(a: f64) -> f64 {
 unsafe extern "system" fn XlcInt(a: i32) -> i32 {
     a * 2
 }
-
-static BOOL_OUT: AtomicU32 = AtomicU32::new(0);
 
 #[no_mangle]
 unsafe extern "system" fn XlcBool(a: *const i32) -> *const u32 {
@@ -447,10 +445,6 @@ unsafe extern "system" fn XlcShort(a: i16) -> i16 {
 #[no_mangle]
 unsafe extern "system" fn XlcMix(a: f64, b: i32, s: *const u16) -> f64 {
     a * f64::from(b) + zstr(s).chars().count() as f64
-}
-
-thread_local! {
-    static BUF: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[no_mangle]

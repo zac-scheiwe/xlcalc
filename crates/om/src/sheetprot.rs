@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use xlcalc::{CellAddr, Rect, SheetId};
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
 
 use crate::app::{unsupported, Application, BookId, Object};
 use crate::conv::Args;
@@ -107,7 +107,7 @@ fn title_ok(t: &str) -> bool {
     (1..=255).contains(&n)
         && t.chars()
             .enumerate()
-            .all(|(k, c)| c == ' ' || xlcalc::name_ch_xls(c, k == 0))
+            .all(|(k, c)| c == ' ' || xlcalc_formula::formula::name_ch_xls(c, k == 0))
 }
 
 fn title_exists(list: &[EditRange], t: &str) -> bool {
@@ -150,7 +150,9 @@ impl Application<'_> {
 
     fn set_sheet_prot(&mut self, b: BookId, s: SheetId, p: SheetProt) -> Result<(), OmError> {
         let book = self.book_mut(b)?;
-        book.wb.set_contents_protected(s, p.contents);
+        book.wb
+            .own_mut()?
+            .formats_edit(|e| e.set_contents_protected(s, p.contents));
         for r in book.edit_ranges.entry(s).or_default() {
             r.unlocked = false;
         }
@@ -254,7 +256,8 @@ impl Application<'_> {
         let v = self
             .book(b)?
             .wb
-            .value(xlcalc::CellAddr::new(sheet, rect.r0, rect.c0));
+            .read()
+            .value(xlcalc_core::address::CellAddr::new(sheet, rect.r0, rect.c0));
         let v = crate::conv::cell_variant(&v, "General", crate::conv::Flavour::Value2, false);
         er_value_text(Some(&v), a)
     }
@@ -373,8 +376,8 @@ impl Application<'_> {
                     if rects.iter().any(|r| {
                         r.r0 == 0
                             && r.c0 == 0
-                            && r.r1 + 1 >= crate::addr::max_rows()
-                            && r.c1 + 1 >= crate::addr::max_cols()
+                            && r.r1 + 1 >= self.grid.rows()
+                            && r.c1 + 1 >= self.grid.cols()
                     }) {
                         return Err(OmError::app_defined());
                     }
@@ -442,7 +445,7 @@ impl Application<'_> {
     pub(crate) fn protection_for_save(&self, b: BookId) -> Option<xlcalc_xlsx::Protection> {
         let bk = self.book(b).ok()?;
         let mut sheets = Vec::new();
-        for s in bk.wb.sheets().map(|s| s.id) {
+        for s in bk.wb.model().sheets().map(|s| s.id) {
             let sp = bk.sheet_prot.get(&s).filter(|p| p.any()).map(|p| {
                 xlcalc_xlsx::sheet_protection_xml(&xlcalc_xlsx::SheetProtection {
                     contents: p.contents,
@@ -478,11 +481,14 @@ impl Application<'_> {
         let Ok(bk) = self.book_mut(b) else {
             return;
         };
-        let ids: Vec<SheetId> = bk.wb.sheets().map(|s| s.id).collect();
+        let ids: Vec<SheetId> = bk.wb.model().sheets().map(|s| s.id).collect();
         for s in ids {
             let (prot, ranges) = xlcalc_xlsx::read_sheet_protection(pkg, s);
             if let Some(p) = prot.filter(|p| p.contents || p.objects || p.scenarios) {
-                bk.wb.set_contents_protected(s, p.contents);
+                bk.wb
+                    .own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .formats_edit(|e| e.set_contents_protected(s, p.contents));
                 bk.sheet_prot.insert(
                     s,
                     SheetProt {
@@ -593,7 +599,7 @@ impl Application<'_> {
         }
         (rect.r0..=rect.r1)
             .flat_map(|r| (rect.c0..=rect.c1).map(move |c| CellAddr::new(s, r, c)))
-            .map(|x| (x, book.wb.cell_style(x).locked))
+            .map(|x| (x, book.wb.model().cell_style(x).locked))
             .collect()
     }
 
@@ -602,17 +608,20 @@ impl Application<'_> {
             return;
         };
         for (x, locked) in flags {
-            if book.wb.cell_style(*x).locked != *locked {
+            if book.wb.model().cell_style(*x).locked != *locked {
                 let locked = *locked;
-                book.wb.set_style_with(
-                    x.sheet,
-                    Rect::new(x.row, x.col, x.row, x.col),
-                    &move |st: &xlcalc::style::Style| {
-                        let mut st = st.clone();
-                        st.locked = locked;
-                        st
-                    },
-                );
+                book.wb
+                    .own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .set_style_with(
+                        x.sheet,
+                        Rect::new(x.row, x.col, x.row, x.col),
+                        &move |st: &xlcalc_core::style::Style| {
+                            let mut st = st.clone();
+                            st.locked = locked;
+                            st
+                        },
+                    );
             }
         }
     }
@@ -627,7 +636,7 @@ impl Application<'_> {
             return false;
         };
 
-        let merges = book.wb.merges(s);
+        let merges = book.wb.model().merges(s);
         (rect.r0..=rect.r1)
             .flat_map(|r| (rect.c0..=rect.c1).map(move |c| (r, c)))
             .any(|(r, c)| {
@@ -636,7 +645,7 @@ impl Application<'_> {
                     .find(|m| m.r0 <= r && r <= m.r1 && m.c0 <= c && c <= m.c1)
                     .map_or((r, c), |m| (m.r0, m.c0));
 
-                book.wb.cell_style(CellAddr::new(s, r, c)).locked
+                book.wb.model().cell_style(CellAddr::new(s, r, c)).locked
                     && !book.edit_ranges.get(&s).is_some_and(|l| {
                         l.iter().any(|e| {
                             (e.password.is_none() || e.unlocked)
@@ -714,8 +723,8 @@ impl Application<'_> {
                 _ => Ok(()),
             };
         }
-        let entire_rows = rect.c0 == 0 && rect.c1 + 1 >= crate::addr::max_cols();
-        let entire_cols = rect.r0 == 0 && rect.r1 + 1 >= crate::addr::max_rows();
+        let entire_rows = rect.c0 == 0 && rect.c1 + 1 >= self.grid.cols();
+        let entire_cols = rect.r0 == 0 && rect.r1 + 1 >= self.grid.rows();
         let writes = matches!(
             name,
             "Value"
@@ -804,7 +813,7 @@ impl Application<'_> {
                     if rect.is_cell() {
                         let region = self
                             .book(b)
-                            .map(|bk| bk.wb.current_region(s, rect))
+                            .map(|bk| bk.wb.read().current_region(s, rect))
                             .unwrap_or(rect);
                         if self.any_locked(b, s, region) {
                             return Err(locked());

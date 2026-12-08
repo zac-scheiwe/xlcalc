@@ -1,0 +1,21 @@
+[package]
+name = "xlcalc-commands"
+description = "Excel data commands over the xlcalc engine: sort, subtotal, remove duplicates, text to columns, advanced filter, data series, goal seek, replace, find, trace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+xlcalc-calc.workspace = true
+xlcalc-fnlib.workspace = true
+xlcalc-formula.workspace = true
+xlcalc-model.workspace = true
+xlcalc.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+chrono.workspace = true
+xlcalc-core.workspace = true
+xlcalc-numfmt.workspace = true
+xlcalc-pivot.workspace = true
+xlcalc-parser.workspace = true

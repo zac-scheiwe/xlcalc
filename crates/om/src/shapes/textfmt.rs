@@ -1,6 +1,6 @@
-use xlcalc::drawing::{Shape, ShapeKind};
-use xlcalc::drawing_text::{CharFmt, FontColor, TextFrame};
-use xlcalc::style::{Theme, PALETTE};
+use xlcalc_core::drawing_text::{CharFmt, FontColor, TextFrame};
+use xlcalc_core::style::{Theme, PALETTE};
+use xlcalc_model::drawing::{Shape, ShapeKind};
 use xlcalc_variant::{HResult, Variant};
 
 use super::{put_f64, put_i32, tri, DrawKind, DrawRef};
@@ -26,7 +26,7 @@ fn not_found() -> OmError {
 }
 
 fn utf16_len(s: &str) -> usize {
-    xlcalc::wide::units(s).count()
+    xlcalc_core::text::wide::units(s).count()
 }
 
 fn swap_rb(c: u32) -> u32 {
@@ -162,6 +162,7 @@ impl super::Application<'_> {
     ) -> Result<R, OmError> {
         let x = self
             .draw_wb(r.book)?
+            .doc_mut()
             .drawing_mut(r.sheet)
             .get_mut(r.id)
             .ok_or_else(OmError::object_required)?;
@@ -176,13 +177,13 @@ impl super::Application<'_> {
         new: &str,
     ) -> Result<(), OmError> {
         self.with_frame(r, |x| {
-            let mut units: Vec<u16> = xlcalc::wide::units(&x.text).collect();
+            let mut units: Vec<u16> = xlcalc_core::text::wide::units(&x.text).collect();
             let (s, e) = span(units.len(), start, len);
-            let new_units: Vec<u16> = xlcalc::wide::units(new).collect();
+            let new_units: Vec<u16> = xlcalc_core::text::wide::units(new).collect();
             let old_len = units.len();
             x.props.tf.splice(old_len, s, e - s, new_units.len());
             units.splice(s..e, new_units);
-            x.text = xlcalc::wide::from_units(&units);
+            x.text = xlcalc_core::text::wide::from_units(&units);
         })
     }
 
@@ -202,8 +203,6 @@ impl super::Application<'_> {
         let obj = |app: &mut Self, k: DrawKind| Ok(app.draw_obj(book, r.sheet, r.id, k));
         let name = m.name;
         match (r.kind, name, put) {
-            (DrawKind::Fill, "Visible", false) if sh.kind == ShapeKind::Line => Ok(Variant::I4(0)),
-            (DrawKind::Fill | DrawKind::LineFmt, "Visible", false) => Ok(Variant::I4(-1)),
             (DrawKind::TextFrame2, "HasText", false) => Ok(tri(text_len > 0)),
             (DrawKind::TextFrame2, "DeleteText", false) => {
                 if capable {
@@ -289,9 +288,11 @@ impl super::Application<'_> {
             }
             (DrawKind::Chars(..), "Font", false) => obj(self, DrawKind::Font(rs, rl)),
             (DrawKind::Chars(..) | DrawKind::TextRange2(..), "Text" | "_Default", false) => {
-                let units: Vec<u16> = xlcalc::wide::units(&sh.text).collect();
+                let units: Vec<u16> = xlcalc_core::text::wide::units(&sh.text).collect();
                 let (s, e) = span(units.len(), rs, rl);
-                Ok(Variant::Bstr(xlcalc::wide::from_units(&units[s..e])))
+                Ok(Variant::Bstr(xlcalc_core::text::wide::from_units(
+                    &units[s..e],
+                )))
             }
             (DrawKind::Chars(..) | DrawKind::TextRange2(..), "Text", true) => {
                 let t = crate::controls::put_text(a)?;
@@ -611,11 +612,11 @@ impl super::Application<'_> {
             }
             ("ColorIndex", false) if mixed_color => Err(e_fail()),
             ("ColorIndex", false) => {
-                let theme = self.draw_wb(r.book)?.style_table().theme.clone();
+                let theme = self.draw_wb(r.book)?.doc().style_table().theme.clone();
                 Ok(Variant::I4(color_index(&theme, sh, first.color)))
             }
             ("ColorIndex", true) => {
-                let theme = self.draw_wb(r.book)?.style_table().theme.clone();
+                let theme = self.draw_wb(r.book)?.doc().style_table().theme.clone();
                 let c = match put_i32(a)? {
                     0 | -4105 => FontColor::Default,
                     -4142 => FontColor::NoFill,

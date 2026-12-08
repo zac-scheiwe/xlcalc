@@ -1,7 +1,8 @@
 use crate::rawxml::{escape_attr, escape_text};
 use crate::xml::Node;
-use xlcalc::cfv::Dv;
-use xlcalc::{Rect, SheetId, Workbook};
+use xlcalc_core::address::{Rect, SheetId};
+use xlcalc_model::cfv::Dv;
+use xlcalc_model::{workbook::Model, ModelBuilder};
 
 const KINDS: [&str; 8] = [
     "none",
@@ -108,29 +109,32 @@ fn limit(kind: i32, t: Option<String>) -> Option<String> {
     }
 }
 
-pub(crate) fn apply(wb: &mut Workbook, sheet: SheetId, defs: &[DvDef]) {
+pub(crate) fn apply(b: &mut ModelBuilder, sheet: SheetId, defs: &[DvDef]) {
     for d in defs {
         let two = matches!(d.kind, 1 | 2 | 4 | 5 | 6) && matches!(d.op, 1 | 2);
-        wb.cfv_sheet_mut(sheet).dvs.push(Dv {
-            applies: d.applies.clone(),
-            kind: d.kind,
-            alert: d.alert,
-            op: d.op,
-            f1: limit(d.kind, d.f1.clone()),
-            f2: if two {
-                limit(d.kind, d.f2.clone())
-            } else {
-                None
+        b.data_validation(
+            sheet,
+            Dv {
+                applies: d.applies.clone(),
+                kind: d.kind,
+                alert: d.alert,
+                op: d.op,
+                f1: limit(d.kind, d.f1.clone()),
+                f2: if two {
+                    limit(d.kind, d.f2.clone())
+                } else {
+                    None
+                },
+                ignore_blank: d.ignore_blank,
+                dropdown: d.dropdown,
+                show_input: d.show_input,
+                show_error: d.show_error,
+                input_title: d.input_title.clone(),
+                input_message: d.input_message.clone(),
+                error_title: d.error_title.clone(),
+                error_message: d.error_message.clone(),
             },
-            ignore_blank: d.ignore_blank,
-            dropdown: d.dropdown,
-            show_input: d.show_input,
-            show_error: d.show_error,
-            input_title: d.input_title.clone(),
-            input_message: d.input_message.clone(),
-            error_title: d.error_title.clone(),
-            error_message: d.error_message.clone(),
-        });
+        );
     }
 }
 
@@ -142,8 +146,8 @@ fn file_limit(kind: i32, f: &str) -> String {
     }
 }
 
-pub(crate) fn write(wb: &Workbook, sheet: SheetId) -> Option<String> {
-    let dvs = &wb.cfv_sheet(sheet)?.dvs;
+pub(crate) fn write(md: &Model, sheet: SheetId) -> Option<String> {
+    let dvs = &md.doc().cfv_sheet(sheet)?.dvs;
     let dvs: Vec<&Dv> = dvs
         .iter()
         .filter(|d| (0..=7).contains(&d.kind) && !d.applies.is_empty())
@@ -196,7 +200,9 @@ pub(crate) fn write(wb: &Workbook, sheet: SheetId) -> Option<String> {
             if let Some(f) = f.as_deref().filter(|f| !f.is_empty()) {
                 x.push_str(&format!(
                     "<{n}>{}</{n}>",
-                    escape_text(&xlcalc::stored_formula_text(&file_limit(d.kind, f)))
+                    escape_text(&xlcalc_parser::print::stored_formula_text(&file_limit(
+                        d.kind, f
+                    )))
                 ));
             }
         }

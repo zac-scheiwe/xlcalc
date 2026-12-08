@@ -79,7 +79,7 @@ impl Rec {
     }
 
     fn st(&mut self, s: &str) -> &mut Self {
-        self.u16(xlcalc::wide::units(s).count().min(255) as u16);
+        self.u16(xlcalc_core::text::wide::units(s).count().min(255) as u16);
         put_chars(&mut self.0, s);
         self
     }
@@ -208,7 +208,9 @@ fn sxaddl(o: &mut Out, sxc: u8, sxd: u8, data: &[u8]) {
 
 fn sxaddl_id(o: &mut Out, sxc: u8, s: &str) {
     let mut d = Rec::default();
-    d.u32(xlcalc::wide::units(s).count() as u32).u16(0).st(s);
+    d.u32(xlcalc_core::text::wide::units(s).count() as u32)
+        .u16(0)
+        .st(s);
     sxaddl(o, sxc, 0, &d.0);
 }
 
@@ -331,13 +333,13 @@ pub(super) fn write_caches(
                 .u16(rc.r1 as u16)
                 .u8(rc.c0 as u8)
                 .u8(rc.c1 as u8)
-                .u16(xlcalc::wide::units(&text).count() as u16 + 1)
+                .u16(xlcalc_core::text::wide::units(&text).count() as u16 + 1)
                 .u8(if text.is_ascii() { 0 } else { 1 });
             if text.is_ascii() {
                 d.u8(prefix).raw(text.as_bytes());
             } else {
                 d.u16(u16::from(prefix));
-                for u in xlcalc::wide::units(&text) {
+                for u in xlcalc_core::text::wide::units(&text) {
                     d.u16(u);
                 }
             }
@@ -659,7 +661,7 @@ pub(super) fn write_view(o: &mut Out, p: &PivotIn, cache: &CacheIn, warnings: &m
     let rc = loc
         .and_then(|l| l.attr("ref"))
         .and_then(crate::parse_rect)
-        .unwrap_or(xlcalc::Rect::new(0, 0, 0, 0));
+        .unwrap_or(xlcalc_core::address::Rect::new(0, 0, 0, 0));
     let first = |k: &str| loc.map_or(0, |l| int(l, k, 0)) as u16;
     let list = |tag: &str, item: &str| -> Vec<i64> {
         t.child(tag)
@@ -679,15 +681,15 @@ pub(super) fn write_view(o: &mut Out, p: &PivotIn, cache: &CacheIn, warnings: &m
     let nlines = |tag: &str| t.child(tag).map_or(0, |c| c.children("i").count());
     let name = t.attr("name").unwrap_or("");
     let data_name = t.attr("dataCaption").unwrap_or("Values");
-    let mut grbit = 0x020Bu16;
+    let mut flags = 0x020Bu16;
     if !on(t, "rowGrandTotals", true) {
-        grbit &= !1;
+        flags &= !1;
     }
     if !on(t, "colGrandTotals", true) {
-        grbit &= !2;
+        flags &= !2;
     }
     if !on(t, "useAutoFormatting", true) {
-        grbit &= !8;
+        flags &= !8;
     }
     let mut d = Rec::default();
     d.u16(rc.r0 as u16)
@@ -708,10 +710,10 @@ pub(super) fn write_view(o: &mut Out, p: &PivotIn, cache: &CacheIn, warnings: &m
         .u16(datas.len() as u16)
         .u16(nlines("rowItems") as u16)
         .u16(nlines("colItems") as u16)
-        .u16(grbit)
+        .u16(flags)
         .u16(1)
-        .u16(xlcalc::wide::units(name).count() as u16)
-        .u16(xlcalc::wide::units(data_name).count() as u16);
+        .u16(xlcalc_core::text::wide::units(name).count() as u16)
+        .u16(xlcalc_core::text::wide::units(data_name).count() as u16);
     put_chars(&mut d.0, name);
     put_chars(&mut d.0, data_name);
     o.rec(SXVIEW, &d.0);
@@ -934,9 +936,9 @@ pub(super) fn write_view(o: &mut Out, p: &PivotIn, cache: &CacheIn, warnings: &m
         .unwrap_or("");
     if !style.is_empty() {
         let mut d = Rec::default();
-        let n = xlcalc::wide::units(style).count() as u16;
+        let n = xlcalc_core::text::wide::units(style).count() as u16;
         d.raw(&[0; 6]).u16(n * 3).u16(n);
-        for u in xlcalc::wide::units(style) {
+        for u in xlcalc_core::text::wide::units(style) {
             d.u16(u);
         }
         sxaddl(o, 0, 0x1E, &d.0);

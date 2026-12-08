@@ -1,11 +1,11 @@
-use xlcalc::Rect;
+use xlcalc_core::address::Rect;
 use xlcalc_variant::Variant;
 
 use crate::app::{unsupported, Application, BookId, Object};
 use crate::conv::Args;
 use crate::error::OmError;
 use crate::typelib::{InvokeKind, Member};
-use xlcalc::SheetId;
+use xlcalc_core::address::SheetId;
 
 const MANUAL: i32 = -4135;
 const FULL: i32 = 1;
@@ -28,16 +28,20 @@ impl Application<'_> {
         };
         if parts.is_empty() {
             let wb = &self.book(b)?.wb;
-            let used = wb.merges(s).into_iter().fold(wb.used_range(s), |u, m| {
-                Some(u.map_or(m, |u| u.union_bounds(&m)))
-            });
+            let used = wb
+                .model()
+                .merges(s)
+                .into_iter()
+                .fold(wb.model().used_range(s), |u, m| {
+                    Some(u.map_or(m, |u| u.union_bounds(&m)))
+                });
             let Some(used) = used else {
-                return Ok(wb.page_breaks(s, rows));
+                return Ok(wb.model().page_breaks(s, rows));
             };
             let ps = self.page_setup(b, s);
             let win = self.break_window(b, s);
             let ub = crate::pagegeom::used_breaks(
-                wb,
+                wb.read(),
                 s,
                 &ps,
                 (used.r1 + 1, used.c1 + 1),
@@ -78,7 +82,7 @@ impl Application<'_> {
             &self.print_title_columns(b, s),
         );
         let (h, v) =
-            crate::pagegeom::cached_breaks(&self.book(b)?.wb, s, &ps, &parts, &titles, win);
+            crate::pagegeom::cached_breaks(self.book(b)?.wb.read(), s, &ps, &parts, &titles, win);
         let list = if rows { h } else { v };
         Ok(list.into_iter().map(|(i, _)| i - 1).collect())
     }
@@ -138,7 +142,11 @@ impl Application<'_> {
                     return Err(OmError::app_defined());
                 }
                 let bk = first.book;
-                self.book_mut(bk)?.wb.add_page_break(bs, rows, at);
+                self.book_mut(bk)?
+                    .wb
+                    .own_mut()?
+                    .doc_mut()
+                    .add_page_break(bs, rows, at);
                 Ok(self.alloc(Object::PageBreak(rows, bk, bs, at)))
             }
             ("Application", InvokeKind::Get) => Ok(Variant::Dispatch(Some(self.handle()))),
@@ -159,7 +167,12 @@ impl Application<'_> {
     ) -> Result<Variant, OmError> {
         match (m.name, m.kind) {
             ("Type", InvokeKind::Get) => {
-                let manual = self.book(b)?.wb.all_page_breaks(s, rows).contains(&at);
+                let manual = self
+                    .book(b)?
+                    .wb
+                    .doc()
+                    .all_page_breaks(s, rows)
+                    .contains(&at);
                 Ok(Variant::I4(if manual { MANUAL } else { AUTOMATIC }))
             }
             ("Extent", InvokeKind::Get) => Ok(Variant::I4(FULL)),
@@ -172,7 +185,11 @@ impl Application<'_> {
                 self.new_range(b, s, rect, crate::app::Mode::Cells)
             }
             ("Delete", InvokeKind::Func) => {
-                self.book_mut(b)?.wb.delete_page_break(s, rows, at);
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .doc_mut()
+                    .delete_page_break(s, rows, at);
                 Ok(Variant::Empty)
             }
 

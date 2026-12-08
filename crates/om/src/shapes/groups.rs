@@ -6,8 +6,8 @@ use crate::controls::Coll;
 use crate::conv::Args;
 use crate::error::OmError;
 use crate::typelib::{InvokeKind, Member};
-use xlcalc::drawing::ShapeKind;
-use xlcalc::SheetId;
+use xlcalc_core::address::SheetId;
+use xlcalc_model::drawing::ShapeKind;
 
 fn range_error(text: Option<&str>) -> OmError {
     OmError::exception(0x800A_03EC_u32 as i32, text)
@@ -42,7 +42,7 @@ impl Application<'_> {
         for w in &wanted {
             match w {
                 Variant::Bstr(name) => {
-                    let d = self.book(b)?.wb.drawing(s);
+                    let d = self.book(b)?.wb.doc().drawing(s);
                     let hit =
                         d.and_then(|d| d.shapes.iter().find(|x| x.name.eq_ignore_ascii_case(name)));
                     if let Some(hit) = hit {
@@ -95,7 +95,7 @@ impl Application<'_> {
                 .get(&s)
                 .and_then(|c| c.list.iter().find(|c| c.uid == *uid))
                 .map(|c| c.spid),
-            Item::Note(id) => bk.wb.note_by_id(s, *id).map(|(_, n)| n.spid),
+            Item::Note(id) => bk.wb.doc().note_by_id(s, *id).map(|(_, n)| n.spid),
             Item::Shape(_) => None,
         };
         all.retain(|i| spid(&i.0).is_some());
@@ -213,6 +213,7 @@ impl Application<'_> {
                     Some(Variant::Bstr(name)) => self
                         .book(b)?
                         .wb
+                        .doc()
                         .drawing(s)
                         .and_then(|d| {
                             ids.iter().copied().find(|i| {
@@ -256,7 +257,7 @@ impl Application<'_> {
             }
             ("Ungroup", _) => {
                 let any_group = {
-                    let d = self.book(b)?.wb.drawing(s);
+                    let d = self.book(b)?.wb.doc().drawing(s);
                     ids.iter().any(|i| {
                         d.and_then(|d| d.get(*i))
                             .is_some_and(|x| matches!(x.kind, ShapeKind::Group(_)))
@@ -269,7 +270,7 @@ impl Application<'_> {
                 }
                 let mut out = Vec::new();
                 for id in &ids {
-                    if let Some(k) = self.draw_wb(b)?.ungroup_shape(s, *id) {
+                    if let Some(k) = self.draw_wb(b)?.doc_mut().ungroup_shape(s, *id) {
                         out.extend(k);
                     }
                 }
@@ -285,9 +286,9 @@ impl Application<'_> {
                 let wb = &self.book(b)?.wb;
                 let vals: Vec<i64> = ids
                     .iter()
-                    .filter_map(|i| wb.drawing(s)?.get(*i))
+                    .filter_map(|i| wb.doc().drawing(s)?.get(*i))
                     .map(|x| {
-                        let rc = wb.shape_rect_emu(s, &x.pos);
+                        let rc = wb.model().shape_rect_emu(s, &x.pos);
                         match m.name {
                             "Left" => rc.0,
                             "Top" => rc.1,

@@ -1,4 +1,6 @@
-use xlcalc::{format_general, CellAddr, SheetId, Value, XlError};
+use xlcalc_core::address::{CellAddr, SheetId};
+use xlcalc_core::number::format_general;
+use xlcalc_core::{Value, XlError};
 use xlcalc_variant::{SafeArray, VarType, Variant};
 
 use crate::app::Application;
@@ -40,7 +42,7 @@ fn cell(s: &str) -> Option<(u32, u32)> {
     if l.is_empty() || !l.chars().all(|c| c.is_ascii_alphabetic()) {
         return None;
     }
-    let col = xlcalc::letters_to_col(l)?;
+    let col = xlcalc_core::address::letters_to_col(l)?;
     let row: u32 = d.parse().ok()?;
     (1..=1_048_576).contains(&row).then_some((row - 1, col))
 }
@@ -59,7 +61,7 @@ pub(crate) fn parse_ref(text: &str, sheet: &str) -> Option<Ref> {
     };
     let (r0, r1) = (a.0.min(b.0), a.0.max(b.0));
     let (c0, c1) = (a.1.min(b.1), a.1.max(b.1));
-    let one = |r: u32, c: u32| format!("${}${}", xlcalc::col_to_letters(c), r + 1);
+    let one = |r: u32, c: u32| format!("${}${}", xlcalc_core::address::col_to_letters(c), r + 1);
     let addr = if (r0, c0) == (r1, c1) {
         one(r0, c0)
     } else {
@@ -121,18 +123,21 @@ impl Application<'_> {
     fn solver_ctx(&self) -> Option<Ctx> {
         let book = self.active?;
         let wb = &self.book(book).ok()?.wb;
-        let sheet = wb.active_sheet();
+        let sheet = wb.model().active_sheet();
         Some(Ctx {
             book,
             sheet,
-            sname: wb.sheet(sheet)?.name.clone(),
+            sname: wb.model().sheet(sheet)?.name.clone(),
         })
     }
 
     pub(crate) fn sol_get(&self, c: &Ctx, name: &str) -> Option<String> {
         let wb = &self.book(c.book).ok()?.wb;
-        let d = wb.names().get(&name.to_uppercase(), Some(c.sheet))?;
-        Some(format!("={}", wb.name_refers_to(d)))
+        let d = wb
+            .model()
+            .names()
+            .get(&name.to_uppercase(), Some(c.sheet))?;
+        Some(format!("={}", wb.read().name_refers_to(d)))
     }
 
     pub(crate) fn sol_text(&self, c: &Ctx, name: &str) -> Option<String> {
@@ -146,15 +151,17 @@ impl Application<'_> {
 
     pub(crate) fn sol_set(&mut self, c: &Ctx, name: &str, refers: &str) -> Result<(), OmError> {
         let wb = &mut self.book_mut(c.book)?.wb;
-        wb.define_name(name, refers, Some(c.sheet))
+        wb.own_mut()?
+            .define_name(name, refers, Some(c.sheet))
             .map_err(|_| OmError::app_defined())?;
-        wb.set_name_visible(&name.to_uppercase(), Some(c.sheet), false);
+        wb.own_mut()?
+            .names_edit(|e| e.set_visible(&name.to_uppercase(), Some(c.sheet), false));
         Ok(())
     }
 
     pub(crate) fn sol_del(&mut self, c: &Ctx, name: &str) -> Result<(), OmError> {
         let wb = &mut self.book_mut(c.book)?.wb;
-        wb.delete_name(name, Some(c.sheet));
+        wb.own_mut()?.delete_name(name, Some(c.sheet));
         Ok(())
     }
 
@@ -177,7 +184,7 @@ impl Application<'_> {
         let wb = &self.book(c.book).map(|b| &b.wb);
         let Ok(wb) = wb else { return false };
         let a1 = CellAddr::new(c.sheet, 0, 0);
-        match wb.cfv_eval(text, a1, a1) {
+        match wb.read().cfv_eval(text, a1, a1) {
             Value::Number(_) | Value::Bool(_) | Value::Blank => true,
             Value::Text(t) => t.trim().parse::<f64>().is_ok(),
             _ => false,
@@ -667,7 +674,7 @@ impl Application<'_> {
         };
         if let Some(Variant::Bstr(s)) = a.get(2).filter(|v| !missing(Some(v))) {
             let wb = &self.book(c.book)?.wb;
-            match wb.sheet_by_name(s) {
+            match wb.model().sheet_by_name(s) {
                 Some(sh) => {
                     ctx.sheet = sh.id;
                     ctx.sname = sh.name.clone();

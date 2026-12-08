@@ -13,6 +13,7 @@ pub(crate) struct Names {
 }
 
 pub(crate) fn axis_layout_3d(
+    fonts: crate::chartfont::Fonts,
     i: &LayoutIn,
     view: &View3d,
     soft: Rect,
@@ -49,8 +50,8 @@ pub(crate) fn axis_layout_3d(
     if let Some(t) = titles[1] {
         o.dock([-1, t], th, 1, [0; 4], true, true);
     }
-    let val_font = crate::chartfont::fonts().val;
-    let cat_font = crate::chartfont::fonts().cat;
+    let val_font = fonts.val;
+    let cat_font = fonts.cat;
     let default_pos = view.kind1_pos(vol);
     let near = default_pos == 0x14;
     let widest_val = i.val_labels.iter().copied().max().unwrap_or(0);
@@ -67,7 +68,7 @@ pub(crate) fn axis_layout_3d(
     if view.bar {
         if i.cat_labels_on {
             let pos = if near != i.far_x { 0x14 } else { 0x12 };
-            let vbox = i.cat_width + cat_label_gap() + fx;
+            let vbox = i.cat_width + cat_label_gap(fonts) + fx;
 
             let vbox = if i.crosses_inside {
                 match i.cross_frac {
@@ -80,9 +81,9 @@ pub(crate) fn axis_layout_3d(
             };
             let n = i.cat_labels.len().max(1) as i64;
             let pad = if i.between {
-                (fy + cat_text_h() / 2 - s[2] / n / 2).max(0)
+                (fy + cat_text_h(fonts) / 2 - s[2] / n / 2).max(0)
             } else {
-                fy + cat_text_h() / 2
+                fy + cat_text_h(fonts) / 2
             };
             o.dock([vbox, -1], dock_side(pos), 0, [0, 0, pad, pad], false, near);
         }
@@ -121,7 +122,7 @@ pub(crate) fn axis_layout_3d(
     let dock_value = |o: &mut LObj| {
         if i.val_labels_on {
             let pos = if near != i.far_x { 0x14 } else { 0x12 };
-            let vbox = widest_val + label_gap() + fx;
+            let vbox = widest_val + label_gap(fonts) + fx;
             o.dock(
                 [vbox, -1],
                 dock_side(pos),
@@ -148,13 +149,13 @@ pub(crate) fn axis_layout_3d(
             let plan_w = hdx * 9 / 10;
             let room = o.hard[3] / 2;
             let extent = if names.series_labels.is_empty() {
-                cat_text_h()
+                cat_text_h(fonts)
             } else {
-                crate::chart_layout::labels_extent(&names.series_labels, false, plan_w, room)
+                crate::chart_layout::labels_extent(fonts, &names.series_labels, false, plan_w, room)
                     .min(room)
             };
-            let h =
-                extent + (half_cat + fy / 4 + crate::chartfont::line_emu(cat_font) - cat_text_h());
+            let h = extent
+                + (half_cat + fy / 4 + crate::chartfont::line_emu(cat_font) - cat_text_h(fonts));
             o.dock([-1, h], Dock::Bottom, 4, [0; 4], false, true);
         }
     }
@@ -164,8 +165,12 @@ pub(crate) fn axis_layout_3d(
 
     let (dx_now, dy_now) = view.edge_box(2, pos, vol, o.hard[2], o.hard[3]);
     if vertical(dx, dy) {
-        let widths: Vec<i64> = i.cat_labels.iter().map(|t| legend_text_emu(t)).collect();
-        let step = side_label_step(widths.len() as i64, dy_now, cat_text_h());
+        let widths: Vec<i64> = i
+            .cat_labels
+            .iter()
+            .map(|t| legend_text_emu(fonts, t))
+            .collect();
+        let step = side_label_step(widths.len() as i64, dy_now, cat_text_h(fonts));
         let widest = widths
             .iter()
             .step_by(step as usize)
@@ -185,19 +190,19 @@ pub(crate) fn axis_layout_3d(
         let room = o.hard[3] / 2;
         let h = if i.cat_labels_on && !i.crosses_inside {
             let extent = if i.cat_labels.is_empty() {
-                cat_text_h()
+                cat_text_h(fonts)
             } else {
-                label_extent(i, plan_w, room).min(room)
+                label_extent(fonts, i, plan_w, room).min(room)
             };
-            cat_foot() + extent - cat_text_h() + fy
+            cat_foot(fonts) + extent - cat_text_h(fonts) + fy
         } else if i.val_labels_on {
-            fy + crate::chart_layout::half_tick()
+            fy + crate::chart_layout::half_tick(fonts)
         } else {
             0
         };
         let dock = if i.far_y { Dock::Top } else { Dock::Bottom };
 
-        let (pl, pr) = crate::chart_layout::cat_pads(i, plan_w, s[2], room);
+        let (pl, pr) = crate::chart_layout::cat_pads(fonts, i, plan_w, s[2], room);
         o.dock([-1, h], dock, 1, [pl, pr, 0, 0], false, true);
     }
     if !view.depth_axis {

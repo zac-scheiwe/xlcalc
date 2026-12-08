@@ -4,7 +4,7 @@ use crate::xlsb_rec::{Recs, P};
 use crate::xlsb_styles::{color_bytes, color_xml, AUTO};
 use crate::xml::Node;
 use std::fmt::Write as _;
-use xlcalc::FormulaContext;
+use xlcalc_model::token_classes::FormulaContext;
 
 const NO_DXF: u32 = 0xFFFF_FFFF;
 
@@ -75,7 +75,7 @@ const VAL_TYPES: [&str; 8] = [
 ];
 
 fn cell_name(r: u32, c: u32) -> String {
-    format!("{}{}", xlcalc::col_to_letters(c), r + 1)
+    format!("{}{}", xlcalc_core::address::col_to_letters(c), r + 1)
 }
 
 fn range_name(r0: u32, c0: u32, r1: u32, c1: u32) -> String {
@@ -461,7 +461,7 @@ impl Reader {
 
 pub(crate) type Enc<'a> = dyn FnMut(&str, FormulaContext) -> Result<Rgce, String> + 'a;
 
-fn parse_sqref(s: &str) -> Vec<xlcalc::Rect> {
+fn parse_sqref(s: &str) -> Vec<xlcalc_core::address::Rect> {
     s.split_whitespace().filter_map(crate::parse_rect).collect()
 }
 

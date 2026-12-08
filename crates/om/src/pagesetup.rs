@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use xlcalc::{CellAddr, Evaluated, Rect, SheetId};
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_model::evaluated::Evaluated;
 use xlcalc_variant::{SafeArray, VarType, Variant};
 
 use crate::addr::{parse_areas_text, quote_sheet, range_text, AddressStyle};
@@ -183,8 +184,9 @@ fn titles_text(
     }
 }
 
-fn abs_style() -> AddressStyle {
+fn abs_style(grid: crate::addr::Grid) -> AddressStyle {
     AddressStyle {
+        grid,
         row_abs: true,
         col_abs: true,
         r1c1: false,
@@ -298,17 +300,18 @@ fn hf_munge(src: &[u16], which: usize, replace: Option<&[u16]>) -> Option<Vec<u1
 }
 
 fn hf_part(stored: &str, which: usize) -> String {
-    let src: Vec<u16> = xlcalc::wide::units(stored).collect();
-    hf_munge(&src, which, None).map_or_else(String::new, |v| xlcalc::wide::from_units(&v))
+    let src: Vec<u16> = xlcalc_core::text::wide::units(stored).collect();
+    hf_munge(&src, which, None)
+        .map_or_else(String::new, |v| xlcalc_core::text::wide::from_units(&v))
 }
 
 fn hf_replace(stored: &str, which: usize, text: &str) -> Option<String> {
-    let new: Vec<u16> = xlcalc::wide::units(text).collect();
+    let new: Vec<u16> = xlcalc_core::text::wide::units(text).collect();
     if new.len() > HF_ROOM {
         return None;
     }
-    let src: Vec<u16> = xlcalc::wide::units(stored).collect();
-    hf_munge(&src, which, Some(&new)).map(|v| xlcalc::wide::from_units(&v))
+    let src: Vec<u16> = xlcalc_core::text::wide::units(stored).collect();
+    hf_munge(&src, which, Some(&new)).map(|v| xlcalc_core::text::wide::from_units(&v))
 }
 
 fn hf_text(a: &Args) -> Result<String, OmError> {
@@ -355,7 +358,7 @@ impl Application<'_> {
         };
         let mut p = book.page_setup.get(&s).cloned().unwrap_or_default();
 
-        let sig = crate::pagegeom::layout_signature(&book.wb, s);
+        let sig = crate::pagegeom::layout_signature(book.wb.read(), s);
         if p.list_sig != sig {
             p.list_zoom = p.zoom.unwrap_or(0);
             p.list_sig = sig;
@@ -368,10 +371,11 @@ impl Application<'_> {
         let Ok(book) = self.book(b) else {
             return Vec::new();
         };
-        let Some(def) = book.wb.names().get(key, Some(s)).cloned() else {
+        let Some(def) = book.wb.model().names().get(key, Some(s)).cloned() else {
             return Vec::new();
         };
         book.wb
+            .read()
             .name_refers_to(&def)
             .split(',')
             .map(|p| p.rsplit_once('!').map_or(p, |x| x.1).to_string())
@@ -392,10 +396,13 @@ impl Application<'_> {
             return;
         };
         if parts.is_empty() {
-            book.wb.delete_name(key, Some(s));
+            book.wb
+                .own_mut()
+                .expect("a read-only view book is never borrowed mutably")
+                .delete_name(key, Some(s));
             return;
         }
-        let Some(sheet) = book.wb.sheet(s) else {
+        let Some(sheet) = book.wb.model().sheet(s) else {
             return;
         };
         let prefix = quote_sheet(&sheet.name);
@@ -409,7 +416,11 @@ impl Application<'_> {
         } else {
             "Print_Titles"
         };
-        let _ = book.wb.define_name(display, &format!("={refers}"), Some(s));
+        let _ = book
+            .wb
+            .own_mut()
+            .expect("a read-only view book is never borrowed mutably")
+            .define_name(display, &format!("={refers}"), Some(s));
     }
 
     fn title_part(&self, b: BookId, s: SheetId, rows: bool) -> String {
@@ -442,15 +453,15 @@ impl Application<'_> {
         let mut mine = Vec::new();
         if !text.is_empty() {
             let wb = &self.book(b)?.wb;
-            let Some((sheet, areas)) = parse_areas_text(wb, s, text) else {
+            let Some((sheet, areas)) = parse_areas_text(wb.read(), s, text) else {
                 return Err(set_fail(prop));
             };
             if sheet != s || areas.len() != 1 {
                 return Err(set_fail(prop));
             }
             let r = areas[0];
-            let all_cols = r.c0 == 0 && r.c1 + 1 >= crate::addr::max_cols();
-            let all_rows = r.r0 == 0 && r.r1 + 1 >= crate::addr::max_rows();
+            let all_cols = r.c0 == 0 && r.c1 + 1 >= self.grid.cols();
+            let all_rows = r.r0 == 0 && r.r1 + 1 >= self.grid.rows();
 
             if all_cols && all_rows {
                 return Err(set_fail(prop));
@@ -460,14 +471,14 @@ impl Application<'_> {
                 if all_rows && !all_cols {
                     return Err(set_fail(prop));
                 }
-                Rect::new(r.r0, 0, r.r1, crate::addr::max_cols() - 1)
+                Rect::new(r.r0, 0, r.r1, self.grid.cols() - 1)
             } else {
                 if all_cols && !all_rows {
                     return Err(set_fail(prop));
                 }
-                Rect::new(0, r.c0, crate::addr::max_rows() - 1, r.c1)
+                Rect::new(0, r.c0, self.grid.rows() - 1, r.c1)
             };
-            mine.push(range_text(r, &abs_style()));
+            mine.push(range_text(r, &abs_style(self.grid)));
         }
         let other = self.title_part(b, s, !rows);
         let mut parts = Vec::new();
@@ -508,7 +519,7 @@ impl Application<'_> {
         };
         let wb = &self.book(b)?.wb;
         let mut dot_name = false;
-        let areas = if let Some((sheet, areas)) = parse_areas_text(wb, s, text) {
+        let areas = if let Some((sheet, areas)) = parse_areas_text(wb.read(), s, text) {
             if sheet != s {
                 return Err(bad());
             }
@@ -516,15 +527,15 @@ impl Application<'_> {
         } else if text.starts_with('=') {
             return Err(bad());
         } else {
-            let (r, c) = wb.active_cell_of(s);
-            match wb.evaluate_text(text, CellAddr::new(s, r, c)) {
+            let (r, c) = wb.model().active_cell_of(s);
+            match wb.read().evaluate_text(text, CellAddr::new(s, r, c)) {
                 Evaluated::Ref(areas)
                     if !areas.is_empty() && areas.iter().all(|x| x.sheet == s) =>
                 {
                     areas.iter().map(|x| x.rect).collect()
                 }
 
-                _ => match wb.dot_notation_range(text, CellAddr::new(s, r, c)) {
+                _ => match wb.read().dot_notation_range(text, CellAddr::new(s, r, c)) {
                     Some(areas) if !areas.is_empty() && areas.iter().all(|x| x.sheet == s) => {
                         dot_name = true;
                         areas.iter().map(|x| x.rect).collect()
@@ -534,10 +545,16 @@ impl Application<'_> {
             }
         };
         if dot_name {
-            self.book_mut(b)?.wb.note_dot_notation_name(text);
+            self.book_mut(b)?
+                .wb
+                .own_mut()?
+                .names_edit(|e| e.note_dot_notation(text));
         }
         let areas = minimize_sqref(areas);
-        let parts: Vec<String> = areas.iter().map(|r| range_text(*r, &abs_style())).collect();
+        let parts: Vec<String> = areas
+            .iter()
+            .map(|r| range_text(*r, &abs_style(self.grid)))
+            .collect();
         self.set_name_parts(b, s, PRINT_AREA, &parts);
         Ok(())
     }
@@ -572,7 +589,7 @@ impl Application<'_> {
         use InvokeKind::*;
         match (m.name, m.kind) {
             ("Count", Get) => {
-                let used = self.book(b)?.wb.used_range(s).is_some();
+                let used = self.book(b)?.wb.model().used_range(s).is_some();
                 Ok(Variant::I4(i32::from(used)))
             }
             ("_NewEnum", Get) => Ok(self.alloc_enumerator(Vec::new())),
@@ -878,8 +895,8 @@ impl Application<'_> {
                             && r.c0 == r.c1
                             && self.book(b).is_ok_and(|bk| {
                                 matches!(
-                                    bk.wb.value(CellAddr::new(rs, r.r0, r.c0)),
-                                    xlcalc::Value::Blank
+                                    bk.wb.read().value(CellAddr::new(rs, r.r0, r.c0)),
+                                    xlcalc_core::Value::Blank
                                 )
                             });
                         if blank {

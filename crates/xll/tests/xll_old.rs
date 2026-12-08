@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use xlcalc::{CellAddr, SheetId, Value, Workbook};
+use xlcalc::Workbook;
+use xlcalc_core::address::{CellAddr, SheetId};
+use xlcalc_core::Value;
 use xlcalc_xll::XllHost;
 
 fn built() -> Option<String> {
@@ -61,7 +63,7 @@ fn old_callbacks_follow_excel() {
         }
         let mut wb = Workbook::new();
         wb.set_function_host(Some(Arc::new(host.clone())));
-        let s1 = wb.active_sheet();
+        let s1 = wb.model().active_sheet();
         let s2 = wb.add_sheet("Other").expect("a second sheet");
         wb.set_value(at(s2, "A1"), Value::Number(9.0));
         wb.set_value(at(s2, "B2"), Value::Number(5.0));
@@ -79,7 +81,7 @@ fn old_callbacks_follow_excel() {
             bad.push(format!("{cell} {formula}: error {e:?}, Excel [{want}]"));
             continue;
         }
-        let mut got = wb.display_text(target);
+        let mut got = wb.book().display_text(target);
 
         let mut want = want.to_string();
         if formula.contains("(16393)") {

@@ -1,4 +1,5 @@
-use xlcalc::{ColumnId, Rect, SheetId, Table, TableId};
+use xlcalc_core::address::{Rect, SheetId};
+use xlcalc_model::workbook::tables::{ColumnId, Table, TableId};
 use xlcalc_variant::Variant;
 
 use crate::addr::parse_areas_text;
@@ -36,6 +37,7 @@ impl Application<'_> {
     pub(crate) fn table_of(&self, b: BookId, id: TableId) -> Result<Table, OmError> {
         self.book(b)?
             .wb
+            .model()
             .table(id)
             .cloned()
             .ok_or_else(OmError::object_required)
@@ -45,6 +47,7 @@ impl Application<'_> {
         Ok(self
             .book(b)?
             .wb
+            .model()
             .tables()
             .iter()
             .filter(|t| t.sheet == s)
@@ -150,7 +153,7 @@ impl Application<'_> {
         let has_headers = a.i32(3)?.unwrap_or(0);
         let rect = self.list_source(b, s, a.get(1))?;
         if list.iter().any(|t| t.rect.intersects(&rect)) {
-            self.book_mut(b)?.wb.table_create_off_sheet(s);
+            self.book_mut(b)?.wb.own_mut()?.table_create_off_sheet(s);
             return Err(OmError::app_defined_with(
                 "A table can't overlap another table. ",
             ));
@@ -161,8 +164,9 @@ impl Application<'_> {
             rect.rows() > 1
                 && (rect.c0..=rect.c1).all(|c| {
                     matches!(
-                        wb.value(xlcalc::CellAddr::new(s, rect.r0, c)),
-                        xlcalc::Value::Text(_)
+                        wb.read()
+                            .value(xlcalc_core::address::CellAddr::new(s, rect.r0, c)),
+                        xlcalc_core::Value::Text(_)
                     )
                 })
         };
@@ -173,8 +177,8 @@ impl Application<'_> {
             _ => a.get(1).is_none() && guess(),
         };
 
-        if wb.list_add_meets_filter(s, rect, headed) {
-            self.book_mut(b)?.wb.table_create_off_sheet(s);
+        if wb.model().list_add_meets_filter(s, rect, headed) {
+            self.book_mut(b)?.wb.own_mut()?.table_create_off_sheet(s);
             return Err(OmError::app_defined_with(
                 "This will change a filtered range on your worksheet. To complete this task, please remove AutoFilters.",
             ));
@@ -198,7 +202,8 @@ impl Application<'_> {
         if let Some(style) = style {
             self.book_mut(b)?
                 .wb
-                .set_table_look(id, |t| t.style = Some(style));
+                .own_mut()?
+                .tables_edit(|e| e.set_style(id, Some(style)));
         }
         Ok(self.alloc(Object::Table(b, id, false)))
     }
@@ -273,7 +278,7 @@ impl Application<'_> {
         let wb = &self.book(b)?.wb;
         let (sheet, rect) = match source {
             None => {
-                let sel = wb.selection_of(s);
+                let sel = wb.model().selection_of(s);
                 let rect = match sel.areas.as_slice() {
                     [one] if !one.is_cell() => *one,
                     _ => {
@@ -284,7 +289,7 @@ impl Application<'_> {
                             c0: c,
                             c1: c,
                         };
-                        wb.current_region(s, cell)
+                        wb.read().current_region(s, cell)
                     }
                 };
                 return Ok(rect);
@@ -296,7 +301,7 @@ impl Application<'_> {
             },
             Some(Variant::Bstr(text)) if text.encode_utf16().count() <= 255 => {
                 let text = text.strip_prefix('=').unwrap_or(text);
-                match parse_areas_text(wb, s, text) {
+                match parse_areas_text(wb.read(), s, text) {
                     Some((sheet, areas)) if sheet == s => match areas.as_slice() {
                         [one] => (sheet, *one),
                         _ => return Err(OmError::app_defined()),
@@ -331,28 +336,33 @@ impl Application<'_> {
                 r1: rect.r0,
                 ..rect
             };
-            wb.insert_cells(sheet, first, true).map_err(edit_error)?;
+            wb.own_mut()?
+                .insert_cells(sheet, first, true)
+                .map_err(edit_error)?;
             rect.r1 += 1;
         }
 
-        let mut k = wb.tables_made() + 1;
-        while wb.table_by_name(&format!("Table{k}")).is_some()
-            || wb.display_name_in_use(&format!("Table{k}"))
+        let mut k = wb.model().tables_made() + 1;
+        while wb.model().table_by_name(&format!("Table{k}")).is_some()
+            || wb.model().display_name_in_use(&format!("Table{k}"))
         {
             k += 1;
         }
         let name = format!("Table{k}");
-        wb.add_table(&name, sheet, rect).map_err(edit_error)?;
+        wb.own_mut()?
+            .add_table(&name, sheet, rect)
+            .map_err(edit_error)?;
 
         let id = wb
+            .model()
             .table_by_name(&name)
             .map(|t| t.id)
             .ok_or_else(OmError::object_required)?;
         if emptied {
-            wb.set_table_look(id, |t| t.emptied = true);
+            wb.own_mut()?.tables_edit(|e| e.set_emptied(id));
         }
 
-        if wb.selection_of(sheet).areas != [rect] {
+        if wb.model().selection_of(sheet).areas != [rect] {
             let mark = self.notice_mark(b);
             self.note_selection(b, mark, crate::selection::At::Last, sheet, &[rect]);
         }
@@ -390,9 +400,9 @@ impl Application<'_> {
                 }
                 let wb = &mut self.book_mut(b)?.wb;
                 if m.name == "DisplayName" {
-                    wb.set_table_display_name(id, &new)
+                    wb.own_mut()?.set_table_display_name(id, &new)
                 } else {
-                    wb.rename_table(id, &new)
+                    wb.own_mut()?.rename_table(id, &new)
                 }
                 .map_err(edit_error)?;
                 Ok(Variant::Empty)
@@ -409,6 +419,7 @@ impl Application<'_> {
                 }
                 self.book_mut(b)?
                     .wb
+                    .own_mut()?
                     .set_table_totals(id, on)
                     .map_err(edit_error)?;
                 Ok(Variant::Empty)
@@ -422,6 +433,7 @@ impl Application<'_> {
                 }
                 self.book_mut(b)?
                     .wb
+                    .own_mut()?
                     .set_table_headers(id, on)
                     .map_err(edit_error)?;
                 Ok(Variant::Empty)
@@ -469,7 +481,10 @@ impl Application<'_> {
             }),
             ("TableStyle", Put) => {
                 let style = self.table_style_put(b, &t, a)?;
-                self.book_mut(b)?.wb.set_table_look(id, |t| t.style = style);
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .tables_edit(|e| e.set_style(id, style));
                 Ok(Variant::Empty)
             }
             (
@@ -491,7 +506,8 @@ impl Application<'_> {
                 let on = self.put_bool(a)?;
                 self.book_mut(b)?
                     .wb
-                    .set_table_look(id, |t| t.stripes[idx] = on);
+                    .own_mut()?
+                    .tables_edit(|e| e.set_stripe(id, idx, on));
                 Ok(Variant::Empty)
             }
             ("Comment", Get) => Ok(Variant::Bstr(t.comment.clone())),
@@ -502,7 +518,8 @@ impl Application<'_> {
                 }
                 self.book_mut(b)?
                     .wb
-                    .set_table_look(id, |t| t.comment = text);
+                    .own_mut()?
+                    .tables_edit(|e| e.set_comment(id, text));
                 Ok(Variant::Empty)
             }
 
@@ -529,12 +546,20 @@ impl Application<'_> {
             ("Sort", Get) => Ok(self.alloc(Object::Sort(SortOwner::Table(b, id)))),
             ("Parent", Get) => Ok(self.alloc(Object::Worksheet(b, t.sheet))),
             ("Unlist", Func) => {
-                self.book_mut(b)?.wb.unlist_table(id).map_err(edit_error)?;
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .unlist_table(id)
+                    .map_err(edit_error)?;
                 self.sorts.remove(&SortOwner::Table(b, id));
                 Ok(Variant::Empty)
             }
             ("Delete", Func) => {
-                self.book_mut(b)?.wb.delete_table(id).map_err(edit_error)?;
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .delete_table(id)
+                    .map_err(edit_error)?;
                 self.sorts.remove(&SortOwner::Table(b, id));
                 Ok(Variant::Empty)
             }
@@ -550,6 +575,7 @@ impl Application<'_> {
 
                 self.book_mut(b)?
                     .wb
+                    .own_mut()?
                     .resize_table(id, rect)
                     .map_err(edit_error)?;
                 Ok(Variant::Empty)
@@ -643,12 +669,14 @@ impl Application<'_> {
                         c1: c,
                         ..t.rect
                     };
-                    wb.insert_cells(t.sheet, cells, false).map_err(edit_error)?;
+                    wb.own_mut()?
+                        .insert_cells(t.sheet, cells, false)
+                        .map_err(edit_error)?;
                     let rect = Rect {
                         c1: t.rect.c1 + 1,
                         ..t.rect
                     };
-                    wb.resize_table(id, rect).map_err(edit_error)?;
+                    wb.own_mut()?.resize_table(id, rect).map_err(edit_error)?;
                 } else {
                     let col = t.rect.c0 + pos as u32;
                     let cells = Rect {
@@ -656,14 +684,16 @@ impl Application<'_> {
                         c1: col,
                         ..t.rect
                     };
-                    wb.insert_cells(t.sheet, cells, false).map_err(edit_error)?;
+                    wb.own_mut()?
+                        .insert_cells(t.sheet, cells, false)
+                        .map_err(edit_error)?;
 
                     if pos == 0 {
                         let rect = Rect {
                             c1: t.rect.c1 + 1,
                             ..t.rect
                         };
-                        wb.resize_table(id, rect).map_err(edit_error)?;
+                        wb.own_mut()?.resize_table(id, rect).map_err(edit_error)?;
                     }
                 }
                 let column = self.table_of(b, id)?.column_ids[pos];
@@ -711,9 +741,10 @@ impl Application<'_> {
                 {
                     return Ok(Variant::Empty);
                 }
-                let addr = xlcalc::CellAddr::new(t.sheet, t.rect.r0, col);
+                let addr = xlcalc_core::address::CellAddr::new(t.sheet, t.rect.r0, col);
                 self.book_mut(b)?
                     .wb
+                    .own_mut()?
                     .set_input(addr, &new)
                     .map_err(edit_error)?;
                 Ok(Variant::Empty)
@@ -736,13 +767,14 @@ impl Application<'_> {
                 }
                 self.book_mut(b)?
                     .wb
+                    .own_mut()?
                     .delete_cells(t.sheet, narrow(t.rect), false)
                     .map_err(edit_error)?;
                 Ok(Variant::Empty)
             }
             ("TotalsCalculation", Get) => {
                 let wb = &self.book(b)?.wb;
-                Ok(Variant::I4(wb.table_totals_calc(id, i)))
+                Ok(Variant::I4(wb.read().table_totals_calc(id, i)))
             }
             ("TotalsCalculation", Put) => {
                 let code = Application::put_value(a)
@@ -752,7 +784,9 @@ impl Application<'_> {
                     return Err(OmError::exception(0x8007_0057_u32 as i32, None));
                 }
                 let wb = &mut self.book_mut(b)?.wb;
-                wb.set_table_totals_calc(id, i, code).map_err(edit_error)?;
+                wb.own_mut()?
+                    .set_table_totals_calc(id, i, code)
+                    .map_err(edit_error)?;
                 Ok(Variant::Empty)
             }
             _ => Err(unsupported("ListColumn", m)),
@@ -831,12 +865,12 @@ impl Application<'_> {
                 };
                 let wb = &mut self.book_mut(b)?.wb;
 
-                if !always && pos == n && wb.list_row_append_free(id) {
+                if !always && pos == n && wb.read().list_row_append_free(id) {
                     let rect = Rect {
                         r1: t.rect.r1 + 1,
                         ..t.rect
                     };
-                    wb.resize_table(id, rect).map_err(edit_error)?;
+                    wb.own_mut()?.resize_table(id, rect).map_err(edit_error)?;
                     return Ok(self.alloc(Object::ListRow(b, id, pos)));
                 }
                 let cells = Rect {
@@ -844,15 +878,17 @@ impl Application<'_> {
                     r1: row,
                     ..t.rect
                 };
-                wb.insert_cells(t.sheet, cells, true).map_err(edit_error)?;
+                wb.own_mut()?
+                    .insert_cells(t.sheet, cells, true)
+                    .map_err(edit_error)?;
 
-                let grown = wb.table(id).map(|x| x.rect);
+                let grown = wb.model().table(id).map(|x| x.rect);
                 if grown == Some(t.rect) {
                     let rect = Rect {
                         r1: t.rect.r1 + 1,
                         ..t.rect
                     };
-                    wb.resize_table(id, rect).map_err(edit_error)?;
+                    wb.own_mut()?.resize_table(id, rect).map_err(edit_error)?;
                 }
                 Ok(self.alloc(Object::ListRow(b, id, pos)))
             }
@@ -896,6 +932,7 @@ impl Application<'_> {
                 };
                 self.book_mut(b)?
                     .wb
+                    .own_mut()?
                     .delete_cells(t.sheet, cells, true)
                     .map_err(edit_error)?;
                 Ok(Variant::Empty)
@@ -957,5 +994,5 @@ fn invalid_arg() -> OmError {
 }
 
 fn display_name_ok(s: &str) -> bool {
-    xlcalc::is_valid_name(s)
+    xlcalc_parser::is_valid_name(s)
 }

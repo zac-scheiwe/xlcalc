@@ -1,4 +1,4 @@
-use xlcalc::{CellAddr, Rect, SheetId};
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
 use xlcalc_variant::{HResult, Variant};
 
 use crate::app::{unsupported, Application, BookId, Mode, Object};
@@ -87,7 +87,7 @@ impl Application<'_> {
         let key = (sheet, rect.r0, rect.c0);
         let bk = self.book(book)?;
         if bk.threads.iter().any(|(k, _)| *k == key)
-            || bk.wb.note_at(sheet, rect.r0, rect.c0).is_some()
+            || bk.wb.doc().note_at(sheet, rect.r0, rect.c0).is_some()
         {
             return Err(OmError::app_defined());
         }
@@ -190,6 +190,7 @@ impl Application<'_> {
         let id = self
             .book(book)?
             .wb
+            .doc()
             .note_at(sheet, rect.r0, rect.c0)
             .map(|n| n.id);
         Ok(match id {
@@ -213,6 +214,7 @@ impl Application<'_> {
         let anchor = self
             .book(book)?
             .wb
+            .model()
             .merge_at(cell)
             .map_or((rect.r0, rect.c0), |m| (m.r0, m.c0));
         let key = (sheet, anchor.0, anchor.1);
@@ -233,6 +235,7 @@ impl Application<'_> {
         let existing = self
             .book(book)?
             .wb
+            .doc()
             .note_at(sheet, anchor.0, anchor.1)
             .map(|n| (n.id, n.text.clone()));
         if let Some((id, old)) = existing {
@@ -243,6 +246,8 @@ impl Application<'_> {
                 let new = set_note_text(&old, &text, 1, None);
                 self.book_mut(book)?
                     .wb
+                    .own_mut()?
+                    .doc_mut()
                     .note_edit(sheet, id, |n| n.text = new.clone());
             }
             return Ok(self.alloc(Object::Comment(book, sheet, id)));
@@ -257,6 +262,7 @@ impl Application<'_> {
         let id = self
             .book_mut(book)?
             .wb
+            .own_mut()?
             .note_add(at, &text, &author, false)
             .ok_or_else(OmError::app_defined)?;
         Ok(self.alloc(Object::Comment(book, sheet, id)))
@@ -278,6 +284,7 @@ impl Application<'_> {
         let old = self
             .book(book)?
             .wb
+            .doc()
             .note_at(sheet, at.row, at.col)
             .map(|n| n.text.clone());
         if a.get(0).is_none_or(|v| matches!(v, Variant::Empty)) {
@@ -300,12 +307,14 @@ impl Application<'_> {
         let wb = &mut self.book_mut(book)?.wb;
         match old {
             Some(_) => {
-                if let Some(id) = wb.note_at(sheet, at.row, at.col).map(|n| n.id) {
-                    wb.note_edit(sheet, id, |note| note.text = text);
+                if let Some(id) = wb.doc().note_at(sheet, at.row, at.col).map(|n| n.id) {
+                    wb.own_mut()?
+                        .doc_mut()
+                        .note_edit(sheet, id, |note| note.text = text);
                 }
             }
             None => {
-                wb.note_add(at, &text, &user_name(), false);
+                wb.own_mut()?.note_add(at, &text, &user_name(), false);
             }
         }
         Ok(Variant::R8(n as f64))
@@ -320,7 +329,7 @@ impl Application<'_> {
     ) -> Result<Variant, OmError> {
         let wb = &mut self.book_mut(book)?.wb;
         for r in rects {
-            wb.notes_clear(sheet, r);
+            wb.own_mut()?.doc_mut().notes_clear(sheet, r);
         }
 
         Ok(if m.name == "ClearNotes" {
@@ -341,6 +350,7 @@ impl Application<'_> {
         let ids: Vec<u32> = self
             .book(book)?
             .wb
+            .doc()
             .notes(sheet)
             .map(|(_, n)| n.id)
             .collect();
@@ -383,6 +393,7 @@ impl Application<'_> {
         let ((row, col), note) = self
             .book(book)?
             .wb
+            .doc()
             .note_by_id(sheet, id)
             .map(|(k, n)| (k, n.clone()))
             .ok_or_else(OmError::object_required)?;
@@ -395,18 +406,25 @@ impl Application<'_> {
                 let v = crate::chartparts::put_bool(a)?;
                 self.book_mut(book)?
                     .wb
+                    .own_mut()?
+                    .doc_mut()
                     .note_edit(sheet, id, |n| n.visible = v);
                 Ok(Variant::Empty)
             }
             ("Parent", Get) => self.new_range(book, sheet, Rect::cell(row, col), Mode::Cells),
             ("Delete", Func) => {
-                self.book_mut(book)?.wb.note_remove(sheet, id);
+                self.book_mut(book)?
+                    .wb
+                    .own_mut()?
+                    .doc_mut()
+                    .note_remove(sheet, id);
                 Ok(Variant::Empty)
             }
             ("Next" | "Previous", Func) => {
                 let ids: Vec<u32> = self
                     .book(book)?
                     .wb
+                    .doc()
                     .notes(sheet)
                     .map(|(_, n)| n.id)
                     .collect();
@@ -454,6 +472,8 @@ impl Application<'_> {
                 );
                 self.book_mut(book)?
                     .wb
+                    .own_mut()?
+                    .doc_mut()
                     .note_edit(sheet, id, |n| n.text = text.clone());
                 Ok(Variant::Bstr(text))
             }

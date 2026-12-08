@@ -1,12 +1,15 @@
 use crate::xlsb_ftab::ftab;
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use xlcalc::parser::ast::{ArrayItem, BinOp, Coord, Expr, RefKind, SheetSpec, UnaryOp};
-use xlcalc::{FormulaContext, TokenClass, TokenClasses};
+use xlcalc_model::{
+    token_classes::FormulaContext, token_classes::TokenClass, token_classes::TokenClasses,
+};
+use xlcalc_parser::ast::{ArrayItem, BinOp, Coord, Expr, RefKind, SheetSpec, UnaryOp};
 
 const MAX_ROW: u32 = 0xF_FFFF;
 const MAX_COL: u32 = 0x3FFF;
 
+#[derive(Clone)]
 pub(crate) struct NameEnt {
     pub name: String,
     pub scope: Option<u32>,
@@ -42,7 +45,7 @@ pub(crate) struct ExtBookEnt {
     pub names: Vec<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct State {
     pub xti: Vec<(u32, i32, i32)>,
     pub names: Vec<NameEnt>,
@@ -56,6 +59,8 @@ pub(crate) struct State {
     pub col: u32,
 
     pub addins: Vec<String>,
+
+    pub missed: bool,
 }
 
 pub(crate) const ADDIN_BOOK: u32 = u32::MAX;
@@ -210,11 +215,14 @@ impl State {
         self.names.len() as u32
     }
 
-    fn find_name(&self, name: &str, scope: Option<u32>) -> Option<u32> {
-        self.names
+    fn find_name(&mut self, name: &str, scope: Option<u32>) -> Option<u32> {
+        let found = self
+            .names
             .iter()
             .position(|n| n.scope == scope && n.name.eq_ignore_ascii_case(name))
-            .map(|i| i as u32 + 1)
+            .map(|i| i as u32 + 1);
+        self.missed |= found.is_none();
+        found
     }
 }
 
@@ -307,7 +315,7 @@ pub(crate) fn encode(
     context: FormulaContext,
 ) -> Result<Rgce, String> {
     let src = crate::ftext::dead_refs(src, true);
-    let expr = xlcalc::parser::parse(&src).map_err(|e| e.to_string())?;
+    let expr = xlcalc_parser::parse(&src).map_err(|e| e.to_string())?;
     let mut e = Enc {
         sheets,
         tables,
@@ -318,7 +326,7 @@ pub(crate) fn encode(
         volatile: false,
         lets: Vec::new(),
         context,
-        classes: xlcalc::token_classes(&expr, context),
+        classes: xlcalc_model::token_classes::token_classes(&expr, context),
         in_range: false,
     };
     e.emit(&expr)?;
@@ -328,6 +336,143 @@ pub(crate) fn encode(
     }
     rgce.extend(e.out);
     Ok(Rgce { rgce, rgcb: e.ex })
+}
+
+pub(crate) fn encode_ahead(
+    sheets: &[String],
+    tables: &[TableEnt],
+    st: &State,
+    cur: Option<u32>,
+    items: &[(usize, u32, u32, &str)],
+) -> HashMap<usize, Result<Rgce, String>> {
+    use rayon::prelude::*;
+    if items.len() < 512 {
+        return HashMap::new();
+    }
+    items
+        .par_chunks(1024)
+        .flat_map_iter(|chunk| {
+            let mut s = st.clone();
+            s.missed = false;
+            let lens = (s.xti.len(), s.names.len(), s.addins.len());
+
+            let mut last: HashMap<u32, (u32, &str, Rgce)> = HashMap::new();
+            chunk
+                .iter()
+                .filter_map(|&(key, row, col, text)| {
+                    (s.row, s.col) = (row, col);
+                    if let Some((r0, t0, e0)) = last.get(&col).filter(|_| !s.legacy) {
+                        if let Some(moved) = moved(e0, t0, i64::from(row) - i64::from(*r0), text) {
+                            #[cfg(debug_assertions)]
+                            {
+                                let full =
+                                    encode(sheets, tables, &mut s, cur, text, FormulaContext::Cell)
+                                        .map(|r| (r.rgce, r.rgcb));
+                                assert_eq!(
+                                    full,
+                                    Ok((moved.rgce.clone(), moved.rgcb.clone())),
+                                    "{t0} moved to {text}"
+                                );
+                            }
+                            return Some((key, Ok(moved)));
+                        }
+                    }
+                    let r = encode(sheets, tables, &mut s, cur, text, FormulaContext::Cell);
+                    if s.missed || (s.xti.len(), s.names.len(), s.addins.len()) != lens {
+                        s.xti.truncate(lens.0);
+                        s.names.truncate(lens.1);
+                        s.addins.truncate(lens.2);
+                        s.missed = false;
+                        return None;
+                    }
+                    if let Ok(e) = &r {
+                        if movable(e) && !text.contains('[') {
+                            let e = Rgce {
+                                rgce: e.rgce.clone(),
+                                rgcb: Vec::new(),
+                            };
+                            last.insert(col, (row, text, e));
+                        }
+                    }
+                    Some((key, r))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn ref_walk(rgce: &[u8], mut f: impl FnMut(usize, u8)) -> bool {
+    let mut i = 0;
+    while let Some(&t) = rgce.get(i) {
+        let n = match t {
+            0x03..=0x16 => 1,
+            0x17 => {
+                let Some(cch) = rgce.get(i + 1..i + 3) else {
+                    return false;
+                };
+                3 + 2 * usize::from(u16::from_le_bytes([cch[0], cch[1]]))
+            }
+            0x19 => match rgce.get(i + 1) {
+                Some(0x01 | 0x02 | 0x08 | 0x10 | 0x40 | 0x41) => 4,
+                _ => return false,
+            },
+            0x1C | 0x1D => 2,
+            0x1E => 3,
+            0x1F => 9,
+            0x21 | 0x41 | 0x61 => 3,
+            0x22 | 0x42 | 0x62 => 4,
+            0x24 | 0x44 | 0x64 => {
+                f(i, 0x24);
+                7
+            }
+            0x25 | 0x45 | 0x65 => {
+                f(i, 0x25);
+                13
+            }
+            _ => return false,
+        };
+        i += n;
+        if i > rgce.len() {
+            return false;
+        }
+    }
+    true
+}
+
+fn movable(e: &Rgce) -> bool {
+    e.rgcb.is_empty() && ref_walk(&e.rgce, |_, _| {})
+}
+
+fn moved(e0: &Rgce, t0: &str, dr: i64, text: &str) -> Option<Rgce> {
+    if crate::ftext::shift_formula(t0, dr, 0) != text {
+        return None;
+    }
+    let mut rgce = e0.rgce.clone();
+    let mut ok = true;
+    let mut row = |rgce: &mut [u8], at: usize, word_at: usize| {
+        if u16::from_le_bytes([rgce[word_at], rgce[word_at + 1]]) & 0x8000 == 0 {
+            return;
+        }
+        let r = u32::from_le_bytes([rgce[at], rgce[at + 1], rgce[at + 2], rgce[at + 3]]);
+        match u32::try_from(i64::from(r) + dr) {
+            Ok(r) if r <= MAX_ROW => rgce[at..at + 4].copy_from_slice(&r.to_le_bytes()),
+            _ => ok = false,
+        }
+    };
+    let mut refs = Vec::new();
+    ref_walk(&e0.rgce, |i, k| refs.push((i, k)));
+    for (i, k) in refs {
+        if k == 0x24 {
+            row(&mut rgce, i + 1, i + 5);
+        } else {
+            row(&mut rgce, i + 1, i + 9);
+            row(&mut rgce, i + 5, i + 11);
+        }
+    }
+    ok.then_some(Rgce {
+        rgce,
+        rgcb: Vec::new(),
+    })
 }
 
 fn word(rel_col: bool, rel_row: bool, col: u32) -> u16 {
@@ -447,7 +592,7 @@ impl Enc<'_> {
                 }
             }
             Expr::Text(t) => {
-                let units: Vec<u16> = xlcalc::wide::units(t).collect();
+                let units: Vec<u16> = xlcalc_core::text::wide::units(t).collect();
                 if units.len() > 255 {
                     return Err("text longer than 255 characters".into());
                 }
@@ -581,7 +726,7 @@ impl Enc<'_> {
                     self.ex.extend(n.to_le_bytes());
                 }
                 ArrayItem::Text(t) => {
-                    let units: Vec<u16> = xlcalc::wide::units(t).collect();
+                    let units: Vec<u16> = xlcalc_core::text::wide::units(t).collect();
                     if units.len() > 255 {
                         return Err("array text longer than 255 characters".into());
                     }
@@ -958,7 +1103,7 @@ impl Enc<'_> {
         if upper == "LAMBDA" {
             return self.lambda_call(args, cls);
         }
-        let info = xlcalc::function_info(&upper);
+        let info = xlcalc_formula::meta::function_info(&upper);
         if info.is_some_and(|f| f.volatile) {
             self.volatile = true;
         }
@@ -976,15 +1121,16 @@ impl Enc<'_> {
             return Ok(());
         }
 
-        if self.st.legacy
-            && !func_ids().contains_key(upper.as_str())
-            && self
+        if self.st.legacy && !func_ids().contains_key(upper.as_str()) {
+            if self
                 .st
                 .names
                 .iter()
                 .any(|n| n.name.eq_ignore_ascii_case(name))
-        {
-            return Err(format!("LAMBDA is not encoded (call of the name {name})"));
+            {
+                return Err(format!("LAMBDA is not encoded (call of the name {name})"));
+            }
+            self.st.missed = true;
         }
         let Some(&id) = func_ids().get(upper.as_str()) else {
             if info.is_some() {
@@ -1248,6 +1394,150 @@ mod tests {
         )
         .unwrap();
         hex(&r.rgce)
+    }
+
+    #[test]
+    fn moved_encodings_match_the_encoder() {
+        let sheets = vec!["Sheet1".to_string(), "Sheet2".to_string()];
+        let shapes = [
+            "A{r}*2",
+            "B{r}+C{r}",
+            "SUM(A{r}:C{r})*$B$1",
+            "IF(A{r}>1,\"x{r}\",B{r})",
+            "A$1+$A{r}-A{q}",
+            "COUNT(B:B)+A{r}",
+            "ROW({r}:{r})+A{r}",
+            "SUM(A{r}:A{q})",
+            "-A{r}%^2&\"a\"",
+            "RAND()+A{r}",
+            "A1+1",
+            "Sheet2!A{r}",
+            "SUM(A{r},B{r}:C{q})",
+        ];
+        let mut moves = 0;
+        for shape in shapes {
+            let at = |r: u32| {
+                shape
+                    .replace("{r}", &(r + 1).to_string())
+                    .replace("{q}", &(r + 4).to_string())
+            };
+            let mut st = State::default();
+            let rows = [0u32, 1, 2, 5, 6, 1_048_570, 1_048_571];
+            let mut last: Option<(u32, String, Rgce)> = None;
+            for &r in &rows {
+                let text = at(r);
+                let full =
+                    encode(&sheets, &[], &mut st, Some(0), &text, FormulaContext::Cell).unwrap();
+                if let Some((r0, t0, e0)) = &last {
+                    if let Some(m) = moved(e0, t0, i64::from(r) - i64::from(*r0), &text) {
+                        assert_eq!((&m.rgce, &m.rgcb), (&full.rgce, &full.rgcb), "{text}");
+                        moves += 1;
+                    }
+                }
+                if movable(&full) {
+                    last = Some((r, text, full));
+                }
+            }
+        }
+
+        assert!(moves >= 30, "{moves}");
+    }
+
+    #[test]
+    fn encoding_ahead_matches_encoding_in_order() {
+        let sheets = vec!["Sheet1".to_string(), "Sheet2".to_string()];
+        let tables = [TableEnt {
+            id: 1,
+            names: ["Tbl".into(), "Tbl".into()],
+            columns: vec!["col".into(), "col2".into()],
+            sheet: 0,
+            area: None,
+        }];
+        let shapes = [
+            "A{r}*2",
+            "B{r}+C{r}",
+            "SUM(Sheet2!A{r}:B{r})",
+            "XLOOKUP(A{r},B:B,C:C)",
+            "LET(x,A{r},x+1)",
+            "EDATE(A{r},1)",
+            "Total+A{r}",
+            "Missing{r}",
+            "Sheet2!A{r}+Sheet1!B{r}",
+            "SEQUENCE({r})",
+            "Tbl[col]",
+            "1+",
+        ];
+        for legacy in [false, true] {
+            let base = || {
+                let mut st = State {
+                    legacy,
+                    ..State::default()
+                };
+                st.names.push(NameEnt {
+                    name: "Total".into(),
+                    scope: None,
+                    flags: 0,
+                    rgce: vec![0x1C, 0x1D],
+                    rgcb: Vec::new(),
+                });
+                st
+            };
+            let texts: Vec<(u32, u32, String)> = (0..3000u32)
+                .map(|i| {
+                    let k = ((i * 7919) % 97) as usize % shapes.len();
+                    let s = if i % 5 == 0 {
+                        shapes[k]
+                    } else {
+                        shapes[i as usize % 2]
+                    };
+                    (i, i % 3, s.replace("{r}", &(i % 900 + 1).to_string()))
+                })
+                .collect();
+            let items: Vec<(usize, u32, u32, &str)> = texts
+                .iter()
+                .enumerate()
+                .map(|(k, (r, c, t))| (k, *r, *c, t.as_str()))
+                .collect();
+            let mut seq = base();
+            let mut mixed = base();
+            let ahead = encode_ahead(&sheets, &tables, &mixed, Some(0), &items);
+            assert!(ahead.len() > 2000, "{} of 3000 ahead", ahead.len());
+            let mut ahead = ahead;
+            for &(k, row, col, text) in &items {
+                (seq.row, seq.col) = (row, col);
+                let want = encode(
+                    &sheets,
+                    &tables,
+                    &mut seq,
+                    Some(0),
+                    text,
+                    FormulaContext::Cell,
+                );
+                let got = match ahead.remove(&k) {
+                    Some(r) => r,
+                    None => {
+                        (mixed.row, mixed.col) = (row, col);
+                        encode(
+                            &sheets,
+                            &tables,
+                            &mut mixed,
+                            Some(0),
+                            text,
+                            FormulaContext::Cell,
+                        )
+                    }
+                };
+                let key = |r: &Result<Rgce, String>| match r {
+                    Ok(x) => (hex(&x.rgce), hex(&x.rgcb)),
+                    Err(e) => (e.clone(), String::new()),
+                };
+                assert_eq!(key(&got), key(&want), "{text} legacy {legacy}");
+            }
+            assert_eq!(seq.xti, mixed.xti);
+            assert_eq!(seq.addins, mixed.addins);
+            let names = |s: &State| s.names.iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+            assert_eq!(names(&seq), names(&mixed));
+        }
     }
 
     #[test]

@@ -193,7 +193,7 @@ fn flag(n: &Node, k: &str) -> bool {
 }
 
 fn font_rec(f: &Node, pal: &Palette) -> Rec {
-    let mut grbit = 0u16;
+    let mut flags = 0u16;
     let mut bold = false;
     let (mut uls, mut sss) = (0u8, 0u16);
     let mut height = 200u16;
@@ -205,18 +205,18 @@ fn font_rec(f: &Node, pal: &Palette) -> Rec {
             "b" => bold = k.attr("val") != Some("0"),
             "i" => {
                 if k.attr("val") != Some("0") {
-                    grbit |= 2;
+                    flags |= 2;
                 }
             }
             "strike" => {
                 if k.attr("val") != Some("0") {
-                    grbit |= 8;
+                    flags |= 8;
                 }
             }
-            "outline" => grbit |= 0x10,
-            "shadow" => grbit |= 0x20,
-            "condense" => grbit |= 0x40,
-            "extend" => grbit |= 0x80,
+            "outline" => flags |= 0x10,
+            "shadow" => flags |= 0x20,
+            "condense" => flags |= 0x40,
+            "extend" => flags |= 0x80,
             "u" => {
                 uls = match k.attr("val") {
                     Some("double") => 2,
@@ -249,12 +249,12 @@ fn font_rec(f: &Node, pal: &Palette) -> Rec {
     }
     let mut d = Vec::new();
     d.extend(height.to_le_bytes());
-    d.extend(grbit.to_le_bytes());
+    d.extend(flags.to_le_bytes());
     d.extend(icv.to_le_bytes());
     d.extend((if bold { 700u16 } else { 400 }).to_le_bytes());
     d.extend(sss.to_le_bytes());
     d.extend([uls, family, charset, 0]);
-    d.push(xlcalc::wide::units(&name).count().min(255) as u8);
+    d.push(xlcalc_core::text::wide::units(&name).count().min(255) as u8);
     put_chars(&mut d, &name);
     (0x31, d)
 }
@@ -456,9 +456,12 @@ fn xf_ext_rec(ixfe: u16, props: &[(u16, Vec<u8>)]) -> Vec<u8> {
 
 const CURRENCY_IDS: [u16; 8] = [5, 6, 7, 8, 42, 41, 44, 43];
 
-pub(super) fn format_table(locale: &xlcalc::Locale, slots: &[String]) -> Vec<(u16, String)> {
+pub(super) fn format_table(
+    locale: &xlcalc_core::locale::Locale,
+    slots: &[String],
+) -> Vec<(u16, String)> {
     let currency = CURRENCY_IDS.iter().filter_map(|&id| {
-        let code = xlcalc::builtin_code_of_file_id(locale, id.into())?;
+        let code = xlcalc_model::ifmt_slots::builtin_code_of_file_id(locale, id.into())?;
         Some((id, crate::styles::file_code(&code)))
     });
     let custom = slots
@@ -489,7 +492,7 @@ fn format_records(styles: &Node, table: &[(u16, String)]) -> Vec<Rec> {
         .map(|((_, id), code)| {
             let mut d = Vec::new();
             d.extend(id.to_le_bytes());
-            d.extend((xlcalc::wide::units(code).count() as u16).to_le_bytes());
+            d.extend((xlcalc_core::text::wide::units(code).count() as u16).to_le_bytes());
             put_chars(&mut d, code);
             (0x41E, d)
         })
@@ -664,7 +667,7 @@ pub(crate) fn convert(styles: &Node, theme: Option<&Node>, table: &[(u16, String
                 _ => {
                     let name = s.attr("name").unwrap_or("");
                     d.extend(ixfe.to_le_bytes());
-                    d.extend((xlcalc::wide::units(name).count() as u16).to_le_bytes());
+                    d.extend((xlcalc_core::text::wide::units(name).count() as u16).to_le_bytes());
                     put_chars(&mut d, name);
                 }
             }
@@ -716,7 +719,7 @@ mod tests {
                 continue;
             }
             let cfb = xlcalc_vbaproject::cfb::Cfb::new(std::fs::read(&p).unwrap()).unwrap();
-            let wb = cfb.read_stream("Workbook").unwrap();
+            let wb = cfb.read_stream(crate::xls::BOOK_STREAM).unwrap();
             let (mut xfs, mut want): (Vec<Rec>, Option<u32>) = (Vec::new(), None);
             let mut i = 0;
             while i + 4 <= wb.len() {

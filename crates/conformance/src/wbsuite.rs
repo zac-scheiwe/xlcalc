@@ -5,7 +5,7 @@ use xlcalc::parse_cell_ref;
 
 pub fn run_workbook(golden: &J, xlsx: &Path, check_text: bool) -> Tally {
     let mut tally = Tally::new();
-    let mut imp = match xlcalc_xlsx::import_file(xlsx) {
+    let mut imp = match xlcalc_om::load::import_file(xlsx) {
         Ok(i) => i,
         Err(e) => {
             tally.add(Outcome::Wrong, || format!("import failed: {e}"));
@@ -16,6 +16,7 @@ pub fn run_workbook(golden: &J, xlsx: &Path, check_text: bool) -> Tally {
         tally.add(Outcome::Wrong, || format!("import: {w}"));
     }
 
+    crate::env_options(&mut imp.workbook);
     compare_opened(golden, &imp.workbook, &mut tally);
     if imp.opened_uncalculated {
         imp.workbook.full_recalc();
@@ -23,16 +24,17 @@ pub fn run_workbook(golden: &J, xlsx: &Path, check_text: bool) -> Tally {
     widen_columns(golden, &mut imp.workbook);
     compare_book(golden, xlsx, &imp.workbook, check_text, "", &mut tally);
 
-    if !imp.workbook.settings().iteration {
+    if !imp.workbook.model().settings().iteration {
         let saved = xlcalc_xlsx::save(
-            &imp.workbook,
+            imp.workbook.model(),
+            &imp.workbook.book().save_data(),
             Some(&imp.package),
             &xlcalc_xlsx::SaveOptions::default(),
         )
         .and_then(|s| {
             let problems = xlcalc_xlsx::check_package(&s.bytes);
             if problems.is_empty() {
-                xlcalc_xlsx::import_bytes(s.bytes)
+                xlcalc_om::load::import_bytes(s.bytes)
             } else {
                 Err(format!("package check: {problems:?}"))
             }
@@ -60,7 +62,10 @@ pub fn run_workbook(golden: &J, xlsx: &Path, check_text: bool) -> Tally {
 
 fn widen_columns(golden: &J, wb: &mut xlcalc::Workbook) {
     for it in golden["items"].as_array().into_iter().flatten() {
-        let Some(sh) = it["sheet"].as_str().and_then(|n| wb.sheet_by_name(n)) else {
+        let Some(sh) = it["sheet"]
+            .as_str()
+            .and_then(|n| wb.model().sheet_by_name(n))
+        else {
             continue;
         };
         let id = sh.id;
@@ -85,7 +90,7 @@ fn compare_opened(golden: &J, wb: &xlcalc::Workbook, tally: &mut Tally) {
     let mut same = 0;
     for it in items {
         let sheet = it["sheet"].as_str().unwrap_or("");
-        let Some(sh) = wb.sheet_by_name(sheet) else {
+        let Some(sh) = wb.model().sheet_by_name(sheet) else {
             differ.push(format!("{sheet}: sheet missing"));
             continue;
         };
@@ -94,7 +99,7 @@ fn compare_opened(golden: &J, wb: &xlcalc::Workbook, tally: &mut Tally) {
             let Some(addr) = parse_cell_ref(wb, name, sh.id) else {
                 continue;
             };
-            let got = wb.value(addr);
+            let got = wb.book().value(addr);
             if compare_value(&c["value"], &got) == Outcome::Exact {
                 same += 1;
             } else {
@@ -130,7 +135,7 @@ fn compare_book(
 ) {
     for it in golden["items"].as_array().unwrap() {
         let sheet = it["sheet"].as_str().unwrap();
-        let Some(sh) = wb.sheet_by_name(sheet) else {
+        let Some(sh) = wb.model().sheet_by_name(sheet) else {
             tally.add(Outcome::Wrong, || format!("{tag}{sheet}: sheet missing"));
             continue;
         };
@@ -138,7 +143,7 @@ fn compare_book(
         for c in it["cells"].as_array().unwrap() {
             let name = c["cell"].as_str().unwrap();
             let addr = parse_cell_ref(wb, name, id).unwrap();
-            let got = wb.value(addr);
+            let got = wb.book().value(addr);
             let want = &c["value"];
             let o = compare_value(want, &got);
             let formula = c["formula"].as_str().unwrap_or("");
@@ -150,7 +155,7 @@ fn compare_book(
                 )
             });
             if let Some(text) = c["text"].as_str() {
-                let t = wb.shown_text(addr);
+                let t = wb.book().shown_text(addr);
                 let o = if t == text {
                     Outcome::Exact
                 } else {
@@ -167,6 +172,7 @@ fn compare_book(
             if check_text && !formula.is_empty() {
                 let book = xlsx.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 let got = wb
+                    .book()
                     .formula_text(addr)
                     .map(|t| xlcalc_xlsx::display_formula(&t, book));
                 let o = if got.as_deref() == Some(formula) {
@@ -183,27 +189,30 @@ fn compare_book(
 }
 
 fn style_snapshot(wb: &xlcalc::Workbook) -> Vec<String> {
-    let mut out = vec![format!("base style {:?}", wb.base_style())];
-    let t = wb.style_table();
+    let mut out = vec![format!("base style {:?}", wb.model().base_style())];
+    let t = wb.doc().style_table();
     out.push(format!("theme {:?}", t.theme));
     out.extend(t.named.iter().map(|n| format!("named style {n:?}")));
     out.extend(t.dxfs.iter().map(|d| format!("dxf {d}")));
-    for sh in wb.sheets() {
+    for sh in wb.model().sheets() {
         out.push(format!("sheet {}", sh.name));
-        let Some(u) = wb.used_range(sh.id) else {
+        let Some(u) = wb.model().used_range(sh.id) else {
             continue;
         };
         for r in u.r0..=u.r1 {
             for c in u.c0..=u.c1 {
-                let a = xlcalc::CellAddr::new(sh.id, r, c);
-                let v = wb.value(a);
-                let f = wb.formula_text(a);
-                let st = wb.cell_style(a);
-                if matches!(v, xlcalc::Value::Blank) && f.is_none() && st == wb.base_style() {
+                let a = xlcalc_core::address::CellAddr::new(sh.id, r, c);
+                let v = wb.book().value(a);
+                let f = wb.book().formula_text(a);
+                let st = wb.model().cell_style(a);
+                if matches!(v, xlcalc_core::Value::Blank)
+                    && f.is_none()
+                    && st == wb.model().base_style()
+                {
                     continue;
                 }
                 out.push(format!("{} {} {f:?}", a.a1(), show_value(&v)));
-                if st != wb.base_style() {
+                if st != wb.model().base_style() {
                     out.push(format!("{} style {st:?}", a.a1()));
                 }
             }
@@ -213,10 +222,16 @@ fn style_snapshot(wb: &xlcalc::Workbook) -> Vec<String> {
 }
 
 pub fn saved_round_trip(wb: &xlcalc::Workbook, tally: &mut Tally) {
-    let saved = xlcalc_xlsx::save(wb, None, &xlcalc_xlsx::SaveOptions::default()).and_then(|s| {
+    let saved = xlcalc_xlsx::save(
+        wb.model(),
+        &wb.book().save_data(),
+        None,
+        &xlcalc_xlsx::SaveOptions::default(),
+    )
+    .and_then(|s| {
         let problems = xlcalc_xlsx::check_package(&s.bytes);
         if problems.is_empty() {
-            xlcalc_xlsx::import_bytes(s.bytes)
+            xlcalc_om::load::import_bytes(s.bytes)
         } else {
             Err(format!("package check: {problems:?}"))
         }

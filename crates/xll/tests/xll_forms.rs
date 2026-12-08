@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use xlcalc::{CellAddr, Rect, SheetId, Value, Workbook};
+use xlcalc::Workbook;
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_core::Value;
 use xlcalc_xll::XllHost;
 
 fn testxll() -> Option<String> {
@@ -62,7 +64,7 @@ fn formula_forms_follow_excel() {
         }
         let mut wb = Workbook::new();
         wb.set_function_host(Some(Arc::new(host.clone())));
-        let sheet = wb.active_sheet();
+        let sheet = wb.model().active_sheet();
         seed(&mut wb, sheet);
         let (a, b) = at.split_once(':').unwrap_or((at, at));
         let ((r0, c0), (r1, c1)) = (cell(a), cell(b));
@@ -85,9 +87,10 @@ fn formula_forms_follow_excel() {
             for col in 0..30 {
                 let x = CellAddr { sheet, row, col };
                 let inside = mode == "FA" && (r0..=r1).contains(&row) && (c0..=c1).contains(&col);
-                let spilled = mode == "F2" && (x == anchor || wb.spill_anchor(x) == Some(anchor));
+                let spilled =
+                    mode == "F2" && (x == anchor || wb.model().spill_anchor(x) == Some(anchor));
                 if inside || spilled || (mode == "F" && x == anchor) {
-                    shown.push(wb.display_text(x));
+                    shown.push(wb.book().display_text(x));
                 }
             }
         }

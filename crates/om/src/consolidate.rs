@@ -1,7 +1,9 @@
-use xlcalc::{CellAddr, ColWidth, Rect, SheetId, Value, Workbook, XlError};
+use xlcalc::Workbook;
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_core::{Value, XlError};
+use xlcalc_model::view::ColWidth;
 use xlcalc_variant::Variant;
 
-use crate::addr::{max_cols, max_rows};
 use crate::app::{Application, BookId};
 use crate::conv::Args;
 use crate::error::OmError;
@@ -245,7 +247,7 @@ const LABEL_PX: u32 = 20;
 
 const MAX_LEVEL: u8 = 7;
 
-fn fn_name(f: Agg, counta: bool) -> &'static str {
+fn func_name(f: Agg, counta: bool) -> &'static str {
     match f {
         Agg::Sum => "SUM",
         Agg::Count if counta => "COUNTA",
@@ -273,15 +275,15 @@ fn quote_sheet(n: &str) -> String {
 }
 
 fn copy_format(wb: &mut Workbook, addr: CellAddr, fmt: &str) {
-    if wb.number_format(addr) != fmt {
+    if wb.model().number_format(addr) != fmt {
         let cell = Rect::cell(addr.row, addr.col);
         wb.set_number_format_copy(addr.sheet, cell, fmt);
     }
 }
 
-fn has_contents(wb: &Workbook, addr: CellAddr) -> bool {
+fn has_contents(wb: xlcalc_calc::host::BookRef<'_>, addr: CellAddr) -> bool {
     wb.formula_text(addr).is_some()
-        || (!matches!(wb.value(addr), Value::Blank) && wb.spill_anchor(addr).is_none())
+        || (!matches!(wb.value(addr), Value::Blank) && wb.model.spill_anchor(addr).is_none())
 }
 
 fn blank_area(
@@ -298,10 +300,12 @@ fn blank_area(
                 continue;
             }
             let addr = CellAddr::new(sheet, r, c);
-            if !has_contents(wb, addr) || (!formulas && wb.formula_text(addr).is_some()) {
+            if !has_contents(wb.book(), addr)
+                || (!formulas && wb.book().formula_text(addr).is_some())
+            {
                 continue;
             }
-            match wb.array_at(addr) {
+            match wb.model().array_at(addr) {
                 Some((_, block)) if !block.is_cell() => {
                     wb.clear_range(sheet, block)
                         .map_err(crate::objects::edit_error)?;
@@ -316,17 +320,18 @@ fn blank_area(
 }
 
 fn insertion_refused(
-    wb: &Workbook,
+    grid: crate::addr::Grid,
+    wb: xlcalc_calc::host::BookRef<'_>,
     sheet: SheetId,
     area: Rect,
     plan: &Plan,
     groups: &[Group],
 ) -> bool {
-    let Some(used) = wb.used_range(sheet) else {
+    let Some(used) = wb.model.used_range(sheet) else {
         return false;
     };
     let added: u32 = groups.iter().map(Group::len).sum();
-    if used.r1.saturating_add(added) >= max_rows() || (plan.left && used.c1 + 1 >= max_cols()) {
+    if used.r1.saturating_add(added) >= grid.rows() || (plan.left && used.c1 + 1 >= grid.cols()) {
         return true;
     }
     let at_rows: Vec<u32> = groups
@@ -342,7 +347,8 @@ fn insertion_refused(
     };
 
     let array_cut = |r: u32, c: u32| {
-        wb.array_at(CellAddr::new(sheet, r, c))
+        wb.model
+            .array_at(CellAddr::new(sheet, r, c))
             .is_some_and(|(_, b)| !b.is_cell() && cuts(b))
     };
     let mut edge_rows = at_rows.iter().copied().chain([area.r0, area.r1]);
@@ -350,11 +356,12 @@ fn insertion_refused(
     edge_rows.any(|r| (used.c0..=used.c1).any(|c| array_cut(r, c)))
         || edge_cols.any(|c| (used.r0..=used.r1).any(|r| array_cut(r, c)))
         || wb
-            .pivots()
-            .tables
+            .model
+            .pivot_layouts
             .iter()
             .any(|t| t.sheet == sheet && t.written.is_some_and(cuts))
         || wb
+            .model
             .tables()
             .iter()
             .any(|t| t.sheet == sheet && at_rows.first().is_some_and(|&r| t.rect.r1 >= r))
@@ -370,37 +377,39 @@ impl Application<'_> {
         plan: &Plan,
         sources: usize,
     ) -> Result<(), OmError> {
+        let grid = self.grid;
         let (h, w) = (u32::from(plan.top), u32::from(plan.left));
         let groups = link_groups(plan, sources);
         let name = self.book(book)?.name.clone();
         let wb = &mut self.book_mut(book)?.wb;
         if let Some(area) = plan.area(rect, 0) {
-            if insertion_refused(wb, sheet, area, plan, &groups) {
+            if insertion_refused(grid, wb.read(), sheet, area, plan, &groups) {
                 return Ok(());
             }
         }
 
-        wb.note_number_format(None);
+        wb.own_mut()?.note_number_format(None);
 
         let extra = w;
         if plan.left {
-            wb.insert_cols(sheet, rect.c0 + 1, 1)
+            wb.own_mut()?
+                .insert_cols(sheet, rect.c0 + 1, 1)
                 .map_err(crate::objects::edit_error)?;
         }
         if let Some(area) = plan.area(rect, extra) {
-            blank_area(wb, sheet, area, plan, true)?;
+            blank_area(wb.own_mut()?, sheet, area, plan, true)?;
         }
         for (r, c, v) in plan.labels(rect, extra) {
-            wb.set_value(CellAddr::new(sheet, r, c), v);
+            wb.own_mut()?.set_value(CellAddr::new(sheet, r, c), v);
         }
 
         let level = groups
             .iter()
-            .map(|g| wb.row_outline_level(sheet, rect.r0 + h + g.row))
+            .map(|g| wb.model().row_outline_level(sheet, rect.r0 + h + g.row))
             .max()
             .map_or(1, |l| u8::try_from(l).unwrap_or(MAX_LEVEL))
             .clamp(1, MAX_LEVEL);
-        let above = wb.outline_settings(sheet).0;
+        let above = wb.doc().outline_settings(sheet).0;
 
         let mut placed: Vec<(u32, u32)> = Vec::new();
         let mut added = 0;
@@ -408,18 +417,22 @@ impl Application<'_> {
             let row = rect.r0 + h + g.row + added;
             let n = g.len();
             let first = row + u32::from(above);
-            wb.insert_rows(sheet, first, n)
+            wb.own_mut()?
+                .insert_rows(sheet, first, n)
                 .map_err(crate::objects::edit_error)?;
             placed.push((first, if above { row } else { row + n }));
             added += n;
         }
         let data_col = rect.c0 + w + extra;
-        let f = fn_name(o.func, o.counta);
+        let f = func_name(o.func, o.counta);
         for (g, &(first, total)) in groups.iter().zip(&placed) {
             let cols = &plan.cells[g.row as usize];
             let formats: Vec<Option<String>> = cols
                 .iter()
-                .map(|c| c.first().map(|x| wb.number_format(x.at).to_string()))
+                .map(|c| {
+                    c.first()
+                        .map(|x| wb.model().number_format(x.at).to_string())
+                })
                 .collect();
             let mut row = first;
             for &(k, n) in &g.blocks {
@@ -427,54 +440,76 @@ impl Application<'_> {
                     let Some(fmt) = fmt else { continue };
                     for (i, x) in (0..).zip(items.iter().filter(|x| x.src == k)) {
                         let source = wb
+                            .model()
                             .sheet(x.at.sheet)
                             .map_or(String::new(), |s| s.name.to_string());
                         let text = format!(
                             "={}!${}${}",
                             quote_sheet(&source),
-                            xlcalc::col_to_letters(x.at.col),
+                            xlcalc_core::address::col_to_letters(x.at.col),
                             x.at.row + 1
                         );
                         let addr = CellAddr::new(sheet, row + i, col);
-                        wb.set_formula(addr, &text)
+                        wb.own_mut()?
+                            .set_formula(addr, &text)
                             .map_err(crate::objects::edit_error)?;
-                        copy_format(wb, addr, fmt);
+                        copy_format(wb.own_mut()?, addr, fmt);
                     }
                 }
                 if plan.left {
                     let addr = CellAddr::new(sheet, row, rect.c0 + 1);
-                    wb.set_value(addr, Value::Text(name.as_str().into()));
+                    wb.own_mut()?
+                        .set_value(addr, Value::Text(name.as_str().into()));
                 }
                 row += n;
             }
             let end = first + g.len() - 1;
-            wb.set_subtotal_levels(sheet, first, end, Some(level));
-            wb.set_rows_hidden(sheet, first, g.len(), true)
+            wb.own_mut()?
+                .doc_mut()
+                .set_subtotal_levels(sheet, first, end, Some(level));
+            wb.own_mut()?
+                .set_rows_hidden(sheet, first, g.len(), true)
                 .map_err(crate::objects::edit_error)?;
             for (col, fmt) in (data_col..).zip(&formats) {
                 let Some(fmt) = fmt else { continue };
-                let letters = xlcalc::col_to_letters(col);
+                let letters = xlcalc_core::address::col_to_letters(col);
                 let range = if first == end {
                     format!("{letters}{}", first + 1)
                 } else {
                     format!("{letters}{}:{letters}{}", first + 1, end + 1)
                 };
                 let addr = CellAddr::new(sheet, total, col);
-                wb.set_formula(addr, &format!("={f}({range})"))
+                wb.own_mut()?
+                    .set_formula(addr, &format!("={f}({range})"))
                     .map_err(crate::objects::edit_error)?;
-                copy_format(wb, addr, fmt);
+                copy_format(wb.own_mut()?, addr, fmt);
             }
         }
-        if plan.left && !wb.col_hidden(sheet, rect.c0) {
-            let px = wb.col_px(sheet, rect.c0);
+        if plan.left && !wb.model().col_hidden(sheet, rect.c0) {
+            let px = wb.model().col_px(sheet, rect.c0);
             if px > NAME_SPLIT_PX {
                 let set = |px| ColWidth {
                     px,
                     user: true,
                     best: false,
                 };
-                wb.set_column_record(sheet, rect.c0, rect.c0, set(LABEL_PX), false);
-                wb.set_column_record(sheet, rect.c0 + 1, rect.c0 + 1, set(px - LABEL_PX), false);
+                let d = wb.model().digit_px();
+                wb.own_mut()?.doc_mut().set_column_record(
+                    sheet,
+                    rect.c0,
+                    rect.c0,
+                    set(LABEL_PX),
+                    false,
+                    d,
+                );
+                wb.own_mut()?.doc_mut().set_column_record(
+                    sheet,
+                    rect.c0 + 1,
+                    rect.c0 + 1,
+                    set(px - LABEL_PX),
+                    false,
+                    d,
+                );
             }
         }
         Ok(())
@@ -492,22 +527,23 @@ impl Application<'_> {
         let (h, w) = (u32::from(plan.top), u32::from(plan.left));
         let wb = &mut self.book_mut(book)?.wb;
         if let Some(area) = plan.area(rect, 0) {
-            blank_area(wb, sheet, area, plan, false)?;
+            blank_area(wb.own_mut()?, sheet, area, plan, false)?;
         }
         for (r, c, v) in plan.labels(rect, 0) {
-            wb.set_value(CellAddr::new(sheet, r, c), v);
+            wb.own_mut()?.set_value(CellAddr::new(sheet, r, c), v);
         }
         for (i, row) in (0..).zip(&plan.cells) {
             for (j, items) in (0..).zip(row) {
                 let Some(first) = items.first() else { continue };
                 let addr = CellAddr::new(sheet, rect.r0 + h + i, rect.c0 + w + j);
-                if has_contents(wb, addr) {
+                if has_contents(wb.read(), addr) {
                     continue;
                 }
-                let fmt = wb.number_format(first.at).to_string();
+                let fmt = wb.model().number_format(first.at).to_string();
                 let values: Vec<Value> = items.iter().map(|x| x.value.clone()).collect();
-                wb.set_value(addr, result_of(func, counta, &values));
-                copy_format(wb, addr, &fmt);
+                wb.own_mut()?
+                    .set_value(addr, result_of(func, counta, &values));
+                copy_format(wb.own_mut()?, addr, &fmt);
             }
         }
         Ok(())
@@ -536,7 +572,7 @@ impl Application<'_> {
         let wb = &self.book(book)?.wb;
         let mut out: Vec<(SheetId, Rect)> = Vec::new();
         for t in &texts {
-            match crate::pivot::parse_r1c1(wb, sheet, t) {
+            match crate::pivot::parse_r1c1(wb.read(), sheet, t) {
                 Some(src) => {
                     if out.contains(&src) {
                         return Err(OmError::app_defined_with(
@@ -548,7 +584,7 @@ impl Application<'_> {
 
                 None if t.split_once('!').is_some_and(|(n, _)| {
                     let n = n.trim_matches('\'');
-                    !n.is_empty() && wb.sheet_by_name(n).is_none()
+                    !n.is_empty() && wb.model().sheet_by_name(n).is_none()
                 }) => {}
                 None => return Err(OmError::app_defined_with("Reference isn't valid.")),
             }
@@ -602,14 +638,14 @@ impl Application<'_> {
         let mut rows = Keys::default();
         let mut srcs = Vec::new();
 
-        let here = wb.value(CellAddr::new(sheet, rect.r0, rect.c0));
+        let here = wb.read().value(CellAddr::new(sheet, rect.r0, rect.c0));
         let own_label = rect.is_cell() && top != left && !matches!(here, Value::Blank);
         if own_label {
             let keys = if top { &mut cols } else { &mut rows };
             keys.labels.push(label_of(&here));
         }
         for &(s, r) in &sources {
-            let val = |i: u32, j: u32| wb.value(CellAddr::new(s, r.r0 + i, r.c0 + j));
+            let val = |i: u32, j: u32| wb.read().value(CellAddr::new(s, r.r0 + i, r.c0 + j));
             let col_labels: Vec<(String, Value)> = if top {
                 (w..r.cols()).map(|j| label_of(&val(0, j))).collect()
             } else {
@@ -668,7 +704,7 @@ impl Application<'_> {
                         continue;
                     };
                     let at = CellAddr::new(src.sheet, r.r0 + i, r.c0 + j);
-                    let value = wb.value(at);
+                    let value = wb.read().value(at);
                     if !takes_part(&value, counta) {
                         continue;
                     }
@@ -690,7 +726,13 @@ impl Application<'_> {
         };
         if plan.is_empty() {
             if let Some(area) = plan.area(rect, 0) {
-                blank_area(&mut self.book_mut(book)?.wb, sheet, area, &plan, false)?;
+                blank_area(
+                    self.book_mut(book)?.wb.own_mut()?,
+                    sheet,
+                    area,
+                    &plan,
+                    false,
+                )?;
             }
         } else if create_links {
             let links = Links { func, counta };

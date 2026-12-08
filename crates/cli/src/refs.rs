@@ -1,4 +1,5 @@
-use xlcalc::{CellAddr, Rect, SheetId, Workbook};
+use xlcalc::Workbook;
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
 
 fn split_sheet<'a>(wb: &Workbook, text: &'a str, default: SheetId) -> Option<(SheetId, &'a str)> {
     match text.rfind('!') {
@@ -9,7 +10,7 @@ fn split_sheet<'a>(wb: &Workbook, text: &'a str, default: SheetId) -> Option<(Sh
                 Some(q) => q.strip_suffix('\'')?.replace("''", "'"),
                 None => name.to_string(),
             };
-            Some((wb.sheet_by_name(&name)?.id, &text[i + 1..]))
+            Some((wb.model().sheet_by_name(&name)?.id, &text[i + 1..]))
         }
     }
 }
@@ -86,7 +87,7 @@ mod tests {
     #[test]
     fn r1c1_and_a1() {
         let mut wb = Workbook::new();
-        let s = wb.sheet_at(0).id;
+        let s = wb.model().sheet_at(0).id;
         let s2 = wb.add_sheet("My Sheet").unwrap();
         assert_eq!(cell(&wb, "B3", s), Some(CellAddr::new(s, 2, 1)));
         assert_eq!(cell(&wb, "R3C2", s), Some(CellAddr::new(s, 2, 1)));

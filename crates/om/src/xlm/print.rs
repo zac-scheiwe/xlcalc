@@ -1,23 +1,25 @@
-use xlcalc::xlm::{Operand, XlmError};
-use xlcalc::Rect;
-use xlcalc::{Value, XlError};
+use xlcalc_calc::xlm::XlmError;
+use xlcalc_core::address::Rect;
+use xlcalc_core::{Value, XlError};
+use xlcalc_fnlib::types::Operand;
 
 use super::fmt::A;
 use super::AppEnv;
-use crate::addr::{max_cols, max_rows, range_text, AddressStyle};
+use crate::addr::{range_text, AddressStyle};
 use crate::pagesetup::{first_page_value, PageSetup};
 
 const VALUE: Result<Value, XlmError> = Ok(Value::Error(XlError::VALUE));
 const TRUE: Result<Value, XlmError> = Ok(Value::Bool(true));
 
-fn is_whole(r: &Rect) -> bool {
-    r.r0 == 0 && r.c0 == 0 && r.r1 + 1 >= max_rows() && r.c1 + 1 >= max_cols()
+fn is_whole(grid: crate::addr::Grid, r: &Rect) -> bool {
+    r.r0 == 0 && r.c0 == 0 && r.r1 + 1 >= grid.rows() && r.c1 + 1 >= grid.cols()
 }
 
-fn abs_text(r: Rect) -> String {
+fn abs_text(grid: crate::addr::Grid, r: Rect) -> String {
     range_text(
         r,
         &AddressStyle {
+            grid,
             row_abs: true,
             col_abs: true,
             r1c1: false,
@@ -41,7 +43,7 @@ impl AppEnv<'_, '_> {
     }
 
     fn page_setup_cmd(&mut self, args: &[Operand]) -> Result<Value, XlmError> {
-        let sheet = self.wbr().active_sheet();
+        let sheet = self.wbr().model.active_sheet();
         let mut p = self.app.page_setup(self.book, sheet);
         let a: Vec<A> = (0..21).map(|i| self.a(args, i)).collect();
         let mut ok = true;
@@ -157,12 +159,12 @@ impl AppEnv<'_, '_> {
         let (sheet, rects) = match args.first() {
             None | Some(Operand::Missing) => {
                 let wb = self.wbr();
-                let s = wb.active_sheet();
-                (s, wb.selection_of(s).areas)
+                let s = wb.model.active_sheet();
+                (s, wb.model.selection_of(s).areas)
             }
 
             Some(Operand::Ref(r)) if !r.areas().is_empty() => (
-                self.wbr().active_sheet(),
+                self.wbr().model.active_sheet(),
                 r.areas().iter().map(|a| a.rect).collect(),
             ),
 
@@ -170,19 +172,19 @@ impl AppEnv<'_, '_> {
                 let A::Text(t) = self.a(args, 0) else {
                     return VALUE;
                 };
-                let sheet = self.wbr().active_sheet();
+                let sheet = self.wbr().model.active_sheet();
                 return match self.app.put_print_area(self.book, sheet, &t) {
                     Ok(()) => TRUE,
                     Err(_) => VALUE,
                 };
             }
         };
-        let text = if rects.iter().any(is_whole) {
+        let text = if rects.iter().any(|r| is_whole(self.app.grid, r)) {
             String::new()
         } else {
             rects
                 .iter()
-                .map(|r| abs_text(*r))
+                .map(|r| abs_text(self.app.grid, *r))
                 .collect::<Vec<_>>()
                 .join(",")
         };
@@ -193,15 +195,15 @@ impl AppEnv<'_, '_> {
     }
 
     fn set_print_titles(&mut self, args: &[Operand]) -> Result<Value, XlmError> {
-        let sheet = self.wbr().active_sheet();
+        let sheet = self.wbr().model.active_sheet();
         let mut todo: Vec<(bool, String)> = Vec::new();
         for (i, rows) in [(0, true), (1, false)] {
             match args.get(i) {
                 None | Some(Operand::Missing) => {}
 
                 Some(Operand::Ref(r)) => match r.areas() {
-                    [a] if a.sheet == sheet && !is_whole(&a.rect) => {
-                        todo.push((rows, abs_text(a.rect)));
+                    [a] if a.sheet == sheet && !is_whole(self.app.grid, &a.rect) => {
+                        todo.push((rows, abs_text(self.app.grid, a.rect)));
                     }
                     _ => return VALUE,
                 },
@@ -231,8 +233,8 @@ impl AppEnv<'_, '_> {
     fn page_break_cmd(&mut self, set: bool) -> Result<Value, XlmError> {
         let (sheet, areas) = {
             let wb = self.wbr();
-            let s = wb.active_sheet();
-            (s, wb.selection_of(s).areas)
+            let s = wb.model.active_sheet();
+            (s, wb.model.selection_of(s).areas)
         };
 
         let [r] = areas.as_slice() else {
@@ -251,10 +253,16 @@ impl AppEnv<'_, '_> {
                 continue;
             }
             if set {
-                b.wb.add_page_break(sheet, rows, at);
+                b.wb.own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .doc_mut()
+                    .add_page_break(sheet, rows, at);
                 found = true;
-            } else if b.wb.all_page_breaks(sheet, rows).contains(&at) {
-                b.wb.delete_page_break(sheet, rows, at);
+            } else if b.wb.doc().all_page_breaks(sheet, rows).contains(&at) {
+                b.wb.own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .doc_mut()
+                    .delete_page_break(sheet, rows, at);
                 found = true;
             }
         }

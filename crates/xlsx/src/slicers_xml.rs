@@ -1,8 +1,11 @@
 use crate::rawxml::escape_attr;
 use crate::xml::Node;
 use std::collections::BTreeMap;
-use xlcalc::slicer::{Slicer, SlicerCache, DEFAULT_ROW_HEIGHT};
-use xlcalc::{SheetId, Workbook};
+use xlcalc_core::address::SheetId;
+use xlcalc_model::workbook::slicer_data::{
+    Slicer, SlicerCache, SlicerFile, TimelineView, DEFAULT_ROW_HEIGHT,
+};
+use xlcalc_model::workbook::Model;
 
 pub(crate) const NS: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
 pub(crate) const NS15: &str = "http://schemas.microsoft.com/office/spreadsheetml/2010/11/main";
@@ -32,9 +35,9 @@ pub(crate) fn iso(serial: f64) -> String {
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let arith = (5 * doy + 2) / 153;
+    let d = doy - (153 * arith + 2) / 5 + 1;
+    let m = if arith < 10 { arith + 3 } else { arith - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
     format!("{y:04}-{m:02}-{d:02}T00:00:00")
 }
@@ -65,29 +68,31 @@ pub(crate) fn serial(s: &str) -> Option<f64> {
     Some((era * 146_097 + doe - 719_468 + 25569) as f64)
 }
 
-pub(crate) fn cache_ok(wb: &Workbook, c: &SlicerCache) -> bool {
+pub(crate) fn cache_ok(md: &Model, c: &SlicerCache) -> bool {
     if c.pivot {
-        wb.pivots()
+        md.doc()
+            .pivots
             .tables
             .iter()
             .any(|t| t.name.eq_ignore_ascii_case(&c.table))
     } else {
-        wb.tables()
+        md.tables()
             .iter()
             .any(|t| t.name.eq_ignore_ascii_case(&c.table))
     }
 }
 
-pub(crate) fn live(wb: &Workbook) -> Vec<(usize, &SlicerCache)> {
-    wb.slicer_caches()
+pub(crate) fn live(md: &Model) -> Vec<(usize, &SlicerCache)> {
+    md.doc()
+        .slicer_caches()
         .iter()
         .enumerate()
-        .filter(|(_, c)| cache_ok(wb, c))
+        .filter(|(_, c)| cache_ok(md, c))
         .collect()
 }
 
-fn on_sheet(wb: &Workbook, sheet: SheetId, timeline: bool) -> Vec<(&SlicerCache, &Slicer)> {
-    live(wb)
+fn on_sheet(md: &Model, sheet: SheetId, timeline: bool) -> Vec<(&SlicerCache, &Slicer)> {
+    live(md)
         .into_iter()
         .filter(|(_, c)| c.timeline.is_some() == timeline)
         .flat_map(|(_, c)| c.slicers.iter().map(move |s| (c, s)))
@@ -95,8 +100,8 @@ fn on_sheet(wb: &Workbook, sheet: SheetId, timeline: bool) -> Vec<(&SlicerCache,
         .collect()
 }
 
-pub(crate) fn sheet_part(wb: &Workbook, sheet: SheetId) -> Option<String> {
-    let list = on_sheet(wb, sheet, false);
+pub(crate) fn sheet_part(md: &Model, sheet: SheetId) -> Option<String> {
+    let list = on_sheet(md, sheet, false);
     if list.is_empty() {
         return None;
     }
@@ -126,8 +131,8 @@ pub(crate) fn sheet_part(wb: &Workbook, sheet: SheetId) -> Option<String> {
     Some(s)
 }
 
-pub(crate) fn timeline_part(wb: &Workbook, sheet: SheetId) -> Option<String> {
-    let list = on_sheet(wb, sheet, true);
+pub(crate) fn timeline_part(md: &Model, sheet: SheetId) -> Option<String> {
+    let list = on_sheet(md, sheet, true);
     if list.is_empty() {
         return None;
     }
@@ -180,10 +185,10 @@ pub(crate) struct Ids<'a> {
     pub sheets: &'a BTreeMap<SheetId, u32>,
 }
 
-pub(crate) fn cache_part(wb: &Workbook, i: usize, ids: &Ids) -> String {
-    let c = &wb.slicer_caches()[i];
+pub(crate) fn cache_part(md: &Model, i: usize, ids: &Ids) -> String {
+    let c = &md.doc().slicer_caches()[i];
     if c.timeline.is_some() {
-        return timeline_cache_part(wb, c, ids);
+        return timeline_cache_part(md, c, ids);
     }
     let mut s = format!(
         "<slicerCacheDefinition xmlns=\"{NS}\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"x\" xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" sourceName=\"{}\">",
@@ -203,21 +208,27 @@ pub(crate) fn cache_part(wb: &Workbook, i: usize, ids: &Ids) -> String {
         _ => {}
     }
     if c.pivot {
-        let pv = wb.pivots();
+        let pv = &md.doc().pivots;
         let t = pv
             .tables
             .iter()
             .find(|t| t.name.eq_ignore_ascii_case(&c.table));
         if let Some(t) = t {
-            let tab = ids.sheets.get(&t.sheet).copied().unwrap_or(0);
-            let _ = tab;
             s.push_str("<pivotTables>");
             for p in &c.pivots {
-                if let Some(pt) = pv.tables.iter().find(|x| x.name.eq_ignore_ascii_case(p)) {
-                    let tab = ids.sheets.get(&pt.sheet).copied().unwrap_or(0);
+                if let Some(pi) = pv
+                    .tables
+                    .iter()
+                    .position(|x| x.name.eq_ignore_ascii_case(p))
+                {
+                    let tab = ids
+                        .sheets
+                        .get(&md.pivot_layouts[pi].sheet)
+                        .copied()
+                        .unwrap_or(0);
                     s.push_str(&format!(
                         "<pivotTable tabId=\"{tab}\" name=\"{}\"/>",
-                        escape_attr(&pt.name)
+                        escape_attr(&pv.tables[pi].name)
                     ));
                 }
             }
@@ -234,7 +245,7 @@ pub(crate) fn cache_part(wb: &Workbook, i: usize, ids: &Ids) -> String {
             let items = fi.map_or(&[][..], |f| &cache.fields[f].items[..]);
             s.push_str(&format!("<items count=\"{}\">", items.len()));
             for k in 0..items.len() {
-                let name = fi.map(|f| wb.slicer_item_label(c, &cache.fields[f], k));
+                let name = fi.map(|f| md.slicer_item_label(c, &cache.fields[f], k));
                 if name.is_some_and(|n| c.off.iter().any(|o| o.eq_ignore_ascii_case(&n))) {
                     s.push_str(&format!("<i x=\"{k}\"/>"));
                 } else {
@@ -249,7 +260,7 @@ pub(crate) fn cache_part(wb: &Workbook, i: usize, ids: &Ids) -> String {
             .get(&c.table.to_lowercase())
             .copied()
             .unwrap_or(1);
-        let col = wb
+        let col = md
             .tables()
             .iter()
             .find(|t| t.name.eq_ignore_ascii_case(&c.table))
@@ -267,13 +278,13 @@ pub(crate) fn cache_part(wb: &Workbook, i: usize, ids: &Ids) -> String {
     s
 }
 
-fn timeline_cache_part(wb: &Workbook, c: &SlicerCache, ids: &Ids) -> String {
+fn timeline_cache_part(md: &Model, c: &SlicerCache, ids: &Ids) -> String {
     let mut s = format!(
         "<timelineCacheDefinition xmlns=\"{NS15}\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"x\" xmlns:x=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"{}\" sourceName=\"{}\">",
         escape_attr(&c.name),
         escape_attr(&c.field)
     );
-    let pv = wb.pivots();
+    let pv = &md.doc().pivots;
     let Some(t) = pv
         .tables
         .iter()
@@ -284,11 +295,19 @@ fn timeline_cache_part(wb: &Workbook, c: &SlicerCache, ids: &Ids) -> String {
     };
     s.push_str("<pivotTables>");
     for p in &c.pivots {
-        if let Some(pt) = pv.tables.iter().find(|x| x.name.eq_ignore_ascii_case(p)) {
-            let tab = ids.sheets.get(&pt.sheet).copied().unwrap_or(0);
+        if let Some(pi) = pv
+            .tables
+            .iter()
+            .position(|x| x.name.eq_ignore_ascii_case(p))
+        {
+            let tab = ids
+                .sheets
+                .get(&md.pivot_layouts[pi].sheet)
+                .copied()
+                .unwrap_or(0);
             s.push_str(&format!(
                 "<pivotTable tabId=\"{tab}\" name=\"{}\"/>",
-                escape_attr(&pt.name)
+                escape_attr(&pv.tables[pi].name)
             ));
         }
     }
@@ -301,7 +320,7 @@ fn timeline_cache_part(wb: &Workbook, c: &SlicerCache, ids: &Ids) -> String {
             f.items
                 .iter()
                 .filter_map(|i| match i.value {
-                    xlcalc::Value::Number(n) => Some(n),
+                    xlcalc_core::Value::Number(n) => Some(n),
                     _ => None,
                 })
                 .collect()
@@ -332,16 +351,16 @@ fn timeline_cache_part(wb: &Workbook, c: &SlicerCache, ids: &Ids) -> String {
 }
 
 pub(crate) fn book_exts(
-    wb: &Workbook,
+    md: &Model,
     rids: &[(usize, String)],
     rp: &str,
 ) -> (Option<String>, Option<String>, Option<String>) {
     let (mut p, mut t, mut tl) = (String::new(), String::new(), String::new());
     for (i, rid) in rids {
         let tag = format!("<x14:slicerCache {rp}:id=\"{rid}\"/>");
-        if wb.slicer_caches()[*i].timeline.is_some() {
+        if md.doc().slicer_caches()[*i].timeline.is_some() {
             tl.push_str(&format!("<x15:timelineCacheRef {rp}:id=\"{rid}\"/>"));
-        } else if wb.slicer_caches()[*i].pivot {
+        } else if md.doc().slicer_caches()[*i].pivot {
             p.push_str(&tag);
         } else {
             t.push_str(&tag);
@@ -366,7 +385,7 @@ pub(crate) fn book_exts(
     )
 }
 
-pub(crate) fn names(wb: &Workbook, old: Option<String>) -> Option<String> {
+pub(crate) fn names(md: &Model, old: Option<String>) -> Option<String> {
     let mut inner = String::new();
     if let Some(o) = &old {
         if let (Some(a), Some(b)) = (o.find('>'), o.rfind("</")) {
@@ -385,7 +404,7 @@ pub(crate) fn names(wb: &Workbook, old: Option<String>) -> Option<String> {
             inner.replace_range(at..end, "");
         }
     }
-    for (_, c) in live(wb) {
+    for (_, c) in live(md) {
         inner.push_str(&format!(
             "<definedName name=\"{}\">#N/A</definedName>",
             escape_attr(&c.name)
@@ -574,7 +593,7 @@ pub(crate) fn read_timelines(root: &Node, sheet: SheetId) -> Vec<(String, Slicer
                     header: true,
                     position_locked: false,
                     row_h: DEFAULT_ROW_HEIGHT,
-                    tv: xlcalc::slicer::TimelineView {
+                    tv: TimelineView {
                         level: n.attr("level").and_then(|x| x.parse().ok()).unwrap_or(2),
                         header: flag("showHeader"),
                         hscroll: flag("showHorizontalScrollbar"),
@@ -619,28 +638,29 @@ pub(crate) fn read_slicers(root: &Node, sheet: SheetId) -> Vec<(String, Slicer)>
         .collect()
 }
 
-pub(crate) fn adopt(
-    wb: &mut Workbook,
+pub(crate) fn files(
     ids: &[SheetId],
     defs: &[CacheDef],
     slicers: &[(usize, Node)],
     table_ids: &[(u32, String)],
     pivots: &[crate::pivot::PivotDef],
-) {
-    let mut made: Vec<(String, usize)> = Vec::new();
+) -> Vec<SlicerFile> {
+    let mut out: Vec<SlicerFile> = Vec::new();
     for d in defs {
         if let (Some(range), Some(table)) = (d.timeline, &d.pivot) {
-            let Ok(i) = wb.timeline_cache_add(table, &d.field) else {
-                continue;
-            };
-            let _ = wb.slicer_cache_rename(i, &d.name);
-            for p in &d.pivots {
-                let _ = wb.slicer_pivot_add(i, p);
-            }
-            if let Some((a, b)) = range {
-                wb.timeline_set(i, Some(a), Some(b));
-            }
-            made.push((d.name.clone(), i));
+            out.push(SlicerFile {
+                name: d.name.clone(),
+                field: d.field.clone(),
+                table: table.clone(),
+                pivot: true,
+                pivots: d.pivots.clone(),
+                sort: d.sort,
+                cross: d.cross,
+                custom_lists: d.custom_lists,
+                timeline: Some(range),
+                off: Vec::new(),
+                slicers: Vec::new(),
+            });
             continue;
         }
         let (table, pivot) = match (&d.pivot, d.table_id) {
@@ -651,19 +671,8 @@ pub(crate) fn adopt(
             },
             _ => continue,
         };
-        let Some(i) = wb.slicer_cache_import(&d.name, &table, &d.field, pivot) else {
-            continue;
-        };
-        for p in &d.pivots {
-            let _ = wb.slicer_pivot_add(i, p);
-        }
-        if let Some(c) = wb.slicer_cache_mut(i) {
-            c.sort = d.sort;
-            c.cross = d.cross;
-            c.custom_lists = d.custom_lists;
-        }
-        if pivot {
-            let labels = pivots
+        let off = if pivot {
+            pivots
                 .iter()
                 .find(|p| {
                     p.table
@@ -688,31 +697,23 @@ pub(crate) fn adopt(
                             .collect::<Vec<_>>(),
                     )
                 })
-                .unwrap_or_default();
-
-            let shown = wb.slicer_items(i);
-            let off: Vec<String> = labels
-                .into_iter()
-                .map(|l| {
-                    let num = l.parse::<f64>().ok();
-                    shown
-                        .iter()
-                        .find(|s| {
-                            s.eq_ignore_ascii_case(&l)
-                                || num.is_some_and(|n| s.parse::<f64>().ok() == Some(n))
-                        })
-                        .cloned()
-                        .unwrap_or(l)
-                })
-                .collect();
-            if let Some(c) = wb.slicer_cache_mut(i) {
-                c.off = off;
-            }
-            let _ = wb.slicer_apply(i);
+                .unwrap_or_default()
         } else {
-            wb.slicer_sync_off(i);
-        }
-        made.push((d.name.clone(), i));
+            Vec::new()
+        };
+        out.push(SlicerFile {
+            name: d.name.clone(),
+            field: d.field.clone(),
+            table,
+            pivot,
+            pivots: d.pivots.clone(),
+            sort: d.sort,
+            cross: d.cross,
+            custom_lists: d.custom_lists,
+            timeline: None,
+            off,
+            slicers: Vec::new(),
+        });
     }
     for (idx, root) in slicers {
         let Some(&sheet) = ids.get(*idx) else {
@@ -724,9 +725,10 @@ pub(crate) fn adopt(
             read_slicers(root, sheet)
         };
         for (cache, s) in list {
-            if let Some((_, i)) = made.iter().find(|(n, _)| n.eq_ignore_ascii_case(&cache)) {
-                wb.slicer_attach(*i, s, [100.0, 100.0, 144.0, 206.25]);
+            if let Some(f) = out.iter_mut().find(|f| f.name.eq_ignore_ascii_case(&cache)) {
+                f.slicers.push(s);
             }
         }
     }
+    out
 }

@@ -1,17 +1,18 @@
 use crate::sheetprot::ProtObject;
-use xlcalc::{CellAddr, FilterSpec, Rect, SheetId, Table};
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_model::view::FilterSpec;
+use xlcalc_model::workbook::tables::Table;
 use xlcalc_variant::Variant;
 
-use crate::addr::{max_cols, max_rows};
 use crate::app::{unsupported, Application, BookId, Mode, Object, RangeRef, SortOwner};
 use crate::conv::Args;
 use crate::error::OmError;
 use crate::objects::edit_error;
 use crate::typelib::{InvokeKind, Member};
 
-fn axis(rect: Rect, mode: Mode) -> Option<bool> {
-    let rows = rect.c0 == 0 && rect.c1 == max_cols() - 1;
-    let cols = rect.r0 == 0 && rect.r1 == max_rows() - 1;
+fn axis(grid: crate::addr::Grid, rect: Rect, mode: Mode) -> Option<bool> {
+    let rows = rect.c0 == 0 && rect.c1 == grid.cols() - 1;
+    let cols = rect.r0 == 0 && rect.r1 == grid.rows() - 1;
     match (mode, rows, cols) {
         (Mode::Cells, _, _) => None,
         (Mode::Columns, _, true) => Some(false),
@@ -46,25 +47,27 @@ impl Application<'_> {
         let book = r.book;
         match (m.name, m.kind) {
             ("Hidden", Get) => {
-                let rows = axis(rect, r.eff_mode()).ok_or_else(OmError::app_defined)?;
+                let rows = axis(self.grid, rect, r.eff_mode()).ok_or_else(OmError::app_defined)?;
                 let wb = &self.book(book)?.wb;
                 let (list, lo, hi) = if rows {
-                    (wb.hidden_rows(sheet), rect.r0, rect.r1)
+                    (wb.model().hidden_rows(sheet), rect.r0, rect.r1)
                 } else {
-                    (wb.hidden_cols(sheet), rect.c0, rect.c1)
+                    (wb.model().hidden_cols(sheet), rect.c0, rect.c1)
                 };
                 let yes = list.iter().filter(|&&i| (lo..=hi).contains(&i)).count();
                 Ok(tri(u64::from(hi - lo + 1), yes as u64))
             }
             ("Hidden", Put) => {
                 let hide = self.put_bool(a)?;
-                let rows = axis(rect, r.eff_mode()).ok_or_else(OmError::app_defined)?;
+                let rows = axis(self.grid, rect, r.eff_mode()).ok_or_else(OmError::app_defined)?;
                 let wb = &mut self.book_mut(book)?.wb;
                 if rows {
-                    wb.set_rows_hidden(sheet, rect.r0, rect.rows(), hide)
+                    wb.own_mut()?
+                        .set_rows_hidden(sheet, rect.r0, rect.rows(), hide)
                         .map_err(edit_error)?;
                 } else {
-                    wb.set_cols_hidden(sheet, rect.c0, rect.cols(), hide);
+                    wb.own_mut()?
+                        .set_cols_hidden(sheet, rect.c0, rect.cols(), hide);
                 }
                 Ok(Variant::Empty)
             }
@@ -72,6 +75,7 @@ impl Application<'_> {
                 let across = self.merge_across(a)?;
                 self.book_mut(book)?
                     .wb
+                    .own_mut()?
                     .merge_cells(sheet, rect, across)
                     .map_err(edit_error)?;
                 Ok(Variant::Empty)
@@ -85,25 +89,30 @@ impl Application<'_> {
                 };
                 let wb = &mut self.book_mut(book)?.wb;
                 if on {
-                    wb.merge_cells(sheet, rect, false).map_err(edit_error)?;
+                    wb.own_mut()?
+                        .merge_cells(sheet, rect, false)
+                        .map_err(edit_error)?;
                 } else {
-                    wb.unmerge_cells(sheet, rect);
+                    wb.own_mut()?.unmerge_cells(sheet, rect);
                 }
                 Ok(Variant::Empty)
             }
             ("UnMerge", Func) => {
-                self.book_mut(book)?.wb.unmerge_cells(sheet, rect);
+                self.book_mut(book)?
+                    .wb
+                    .own_mut()?
+                    .unmerge_cells(sheet, rect);
                 Ok(Variant::Empty)
             }
             ("AutoFilter", Func) => self.range_autofilter(book, sheet, rect, a),
 
             ("ColumnWidth", Get) => {
                 let wb = &self.book(book)?.wb;
-                let w = wb.column_width(sheet, rect.c0);
+                let w = wb.model().column_width(sheet, rect.c0);
 
                 Ok(
-                    if crate::range::used_area_differs(wb, sheet, rect, |c| {
-                        wb.column_width(sheet, c)
+                    if crate::range::used_area_differs(wb.read(), sheet, rect, |c| {
+                        wb.model().column_width(sheet, c)
                     }) {
                         Variant::Null
                     } else {
@@ -115,22 +124,22 @@ impl Application<'_> {
                 let wb = &self.book(book)?.wb;
                 Ok(Variant::R8(
                     (rect.c0..=rect.c1)
-                        .map(|c| wb.column_points(sheet, c))
+                        .map(|c| wb.model().column_points(sheet, c))
                         .sum(),
                 ))
             }
 
             ("RowHeight", Get) => {
                 let wb = &self.book(book)?.wb;
-                let h = wb.row_height(sheet, rect.r0);
-                let pop = wb.populated_lines(sheet, true);
+                let h = wb.model().row_height(sheet, rect.r0);
+                let pop = wb.model().populated_lines(sheet, true);
                 let mut hs = pop
                     .range(rect.r0..=rect.r1)
-                    .map(|r| wb.row_height(sheet, *r));
+                    .map(|r| wb.model().row_height(sheet, *r));
 
                 let differs = hs.next().is_some_and(|f| hs.any(|x| x != f))
-                    || wb.row_custom_heights(sheet).iter().any(|(r, _)| {
-                        (rect.r0..=rect.r1).contains(r) && wb.row_height(sheet, *r) != h
+                    || wb.model().row_custom_heights(sheet).iter().any(|(r, _)| {
+                        (rect.r0..=rect.r1).contains(r) && wb.model().row_height(sheet, *r) != h
                     });
                 Ok(if differs {
                     Variant::Null
@@ -141,14 +150,16 @@ impl Application<'_> {
             ("Height", Get) => {
                 let wb = &self.book(book)?.wb;
                 Ok(Variant::R8(
-                    (rect.r0..=rect.r1).map(|r| wb.row_height(sheet, r)).sum(),
+                    (rect.r0..=rect.r1)
+                        .map(|r| wb.model().row_height(sheet, r))
+                        .sum(),
                 ))
             }
             ("Left", Get) => {
                 let wb = &self.book(book)?.wb;
                 Ok(Variant::R8(
                     (0..rect.c0)
-                        .map(|c| wb.column_points(sheet, c))
+                        .map(|c| wb.model().column_points(sheet, c))
                         .fold(0.0, |x, y| x + y),
                 ))
             }
@@ -156,7 +167,7 @@ impl Application<'_> {
                 let wb = &self.book(book)?.wb;
                 Ok(Variant::R8(
                     (0..rect.r0)
-                        .map(|r| wb.row_height(sheet, r))
+                        .map(|r| wb.model().row_height(sheet, r))
                         .fold(0.0, |x, y| x + y),
                 ))
             }
@@ -164,6 +175,7 @@ impl Application<'_> {
                 let h = self.put_f64_or_flag(a)?;
                 self.book_mut(book)?
                     .wb
+                    .own_mut()?
                     .set_row_height(sheet, rect.r0, rect.r1, h)
                     .ok_or_else(|| OmError::unable_to_set("RowHeight", "Range"))?;
                 Ok(Variant::Empty)
@@ -174,10 +186,14 @@ impl Application<'_> {
                     (r.mode, r.axis),
                     (Mode::Columns, _) | (_, Some(Mode::Columns))
                 ) {
-                    self.book_mut(book)?.wb.autofit_columns(sheet, rect);
+                    self.book_mut(book)?
+                        .wb
+                        .own_mut()?
+                        .autofit_columns(sheet, rect);
                 } else if matches!((r.mode, r.axis), (Mode::Rows, _) | (_, Some(Mode::Rows))) {
                     self.book_mut(book)?
                         .wb
+                        .own_mut()?
                         .autofit_rows(sheet, rect.r0, rect.r1);
                 } else {
                     return Err(OmError::app_defined_with(
@@ -194,10 +210,13 @@ impl Application<'_> {
                 let wb = &mut self.book_mut(book)?.wb;
 
                 if cw > 0.0 && rect.is_full_rows() {
-                    wb.set_sheet_standard_width(sheet, cw);
-                    wb.use_standard_width(sheet, rect.c0, rect.c1);
+                    let d = wb.model().digit_px();
+                    wb.own_mut()?
+                        .doc_mut()
+                        .set_sheet_standard_width(sheet, cw, d);
+                    wb.own_mut()?.use_standard_width(sheet, rect.c0, rect.c1);
                 } else {
-                    wb.set_column_width(sheet, rect.c0, rect.c1, cw);
+                    wb.own_mut()?.set_column_width(sheet, rect.c0, rect.c1, cw);
                 }
                 Ok(Variant::Empty)
             }
@@ -223,9 +242,9 @@ impl Application<'_> {
         let wb = &self.book(book)?.wb;
         let standard = |i: u32| {
             if rows {
-                !wb.row_hidden(sheet, i) && wb.row_custom_h8(sheet, i).is_none()
+                !wb.model().row_hidden(sheet, i) && wb.model().row_custom_h8(sheet, i).is_none()
             } else {
-                wb.col_standard(sheet, i)
+                wb.model().doc().col_standard(sheet, i)
             }
         };
         let span = |r: &Rect| if rows { (r.r0, r.r1) } else { (r.c0, r.c1) };
@@ -258,17 +277,19 @@ impl Application<'_> {
             let (lo, hi) = span(r);
             if rows {
                 if on {
-                    wb.autofit_rows(sheet, lo, hi);
+                    wb.own_mut()?.autofit_rows(sheet, lo, hi);
                 } else {
                     for i in lo..=hi {
-                        if !wb.row_hidden(sheet, i) && wb.row_custom_h8(sheet, i).is_none() {
-                            let h8 = wb.row_h8(sheet, i);
-                            wb.set_row_h8(sheet, i, h8);
+                        if !wb.model().row_hidden(sheet, i)
+                            && wb.model().row_custom_h8(sheet, i).is_none()
+                        {
+                            let h8 = wb.model().row_h8(sheet, i);
+                            wb.own_mut()?.doc_mut().set_row_h8(sheet, i, h8);
                         }
                     }
                 }
             } else if on {
-                wb.use_standard_width(sheet, lo, hi);
+                wb.own_mut()?.use_standard_width(sheet, lo, hi);
             }
         }
         Ok(Variant::Empty)
@@ -283,12 +304,13 @@ impl Application<'_> {
             let value = self
                 .book(r.book)?
                 .wb
+                .read()
                 .value(CellAddr::new(sheet, rect.r0, rect.c0));
             return match value {
                 _ if !rect.is_cell() => Err(OmError::app_defined()),
-                xlcalc::Value::Blank => Ok(false),
-                xlcalc::Value::Bool(b) => Ok(b),
-                xlcalc::Value::Number(n) => Ok(n != 0.0),
+                xlcalc_core::Value::Blank => Ok(false),
+                xlcalc_core::Value::Bool(b) => Ok(b),
+                xlcalc_core::Value::Number(n) => Ok(n != 0.0),
                 _ => Err(OmError::app_defined()),
             };
         }
@@ -307,6 +329,7 @@ impl Application<'_> {
         let table = self
             .book(book)?
             .wb
+            .model()
             .tables()
             .iter()
             .find(|t| t.sheet == sheet && t.rect == rect)
@@ -319,22 +342,26 @@ impl Application<'_> {
                 let on = self
                     .book(book)?
                     .wb
+                    .model()
                     .tables()
                     .iter()
                     .any(|t| t.name == name && t.show_filter);
                 let wb = &mut self.book_mut(book)?.wb;
                 if on {
-                    wb.autofilter_off(sheet, Some(&name)).map_err(edit_error)?;
+                    wb.own_mut()?
+                        .autofilter_off(sheet, Some(&name))
+                        .map_err(edit_error)?;
                 } else {
-                    wb.table_filter_on(id);
+                    wb.own_mut()?.tables_edit(|e| e.filter_on(id));
                 }
                 return Ok(Variant::Bool(true));
             }
             self.book_mut(book)?
                 .wb
+                .own_mut()?
                 .autofilter_toggle(sheet, rect)
                 .map_err(edit_error)?;
-            if !self.book(book)?.wb.autofilter_mode(sheet) {
+            if !self.book(book)?.wb.model().autofilter_mode(sheet) {
                 self.drop_filter_sort(book, sheet);
             }
             return Ok(Variant::Bool(true));
@@ -345,8 +372,8 @@ impl Application<'_> {
             Err(f) => {
                 if f.arrows && table.is_none() {
                     let wb = &mut self.book_mut(book)?.wb;
-                    if !wb.autofilter_mode(sheet) {
-                        wb.autofilter_toggle(sheet, rect).ok();
+                    if !wb.model().autofilter_mode(sheet) {
+                        wb.own_mut()?.autofilter_toggle(sheet, rect).ok();
                     }
                 }
                 return Err(f.err);
@@ -361,13 +388,13 @@ impl Application<'_> {
         let joined = args
             .values
             .as_ref()
-            .map(|v| v.join(&xlcalc::testing::VALUES_SEP.to_string()));
+            .map(|v| v.join(&xlcalc_model::view::VALUES_SEP.to_string()));
         let first_field = args.calls.first().map_or(0, |c| c.field);
 
         let none = matches!(&args.values, Some(v) if v.is_empty());
 
         let wb = &mut self.book_mut(book)?.wb;
-        let locale = crate::conv::input_locale(a.lcid, wb.locale());
+        let locale = crate::conv::input_locale(a.lcid, wb.model().locale());
         for call in &args.calls {
             let op_code = match (values_op, &args.values) {
                 (true, Some(_)) => 7,
@@ -378,7 +405,7 @@ impl Application<'_> {
             let spec = FilterSpec {
                 field: u32::try_from(call.field).unwrap_or(0),
                 criteria1: none
-                    .then_some(xlcalc::testing::VALUES_NONE)
+                    .then_some(xlcalc_model::view::VALUES_NONE)
                     .or(joined.as_deref())
                     .or(call.c1.as_deref())
                     .or((operator == "icon").then_some(""))
@@ -388,10 +415,11 @@ impl Application<'_> {
                 op_code,
                 rich: args.rich,
             };
-            wb.with_input_locale(&locale, |wb| {
-                wb.autofilter(sheet, rect, table.as_ref().map(|(_, n)| n.as_str()), spec)
-            })
-            .map_err(edit_error)?;
+            wb.own_mut()?
+                .with_input_locale(&locale, |wb| {
+                    wb.autofilter(sheet, rect, table.as_ref().map(|(_, n)| n.as_str()), spec)
+                })
+                .map_err(edit_error)?;
         }
 
         if values_op || operator == "icon" {
@@ -418,39 +446,52 @@ impl Application<'_> {
         use InvokeKind::*;
         match (m.name, m.kind) {
             ("AutoFilter" | "_AutoFilter", Get) => {
-                if self.book(b)?.wb.sheet_autofilter_missing(s) {
+                if self.book(b)?.wb.read().sheet_autofilter_missing(s) {
                     Ok(Variant::Dispatch(None))
                 } else {
                     Ok(self.alloc(Object::AutoFilter(b, s, None)))
                 }
             }
-            ("AutoFilterMode", Get) => Ok(Variant::Bool(self.book(b)?.wb.autofilter_mode(s))),
+            ("AutoFilterMode", Get) => {
+                Ok(Variant::Bool(self.book(b)?.wb.model().autofilter_mode(s)))
+            }
             ("AutoFilterMode", Put) => {
                 let on = self.put_bool(a).map_err(|_| OmError::app_defined())?;
                 let wb = &mut self.book_mut(b)?.wb;
                 if on {
-                    if wb.autofilter_mode(s) {
+                    if wb.model().autofilter_mode(s) {
                         return Ok(Variant::Empty);
                     }
                     return Err(OmError::app_defined());
                 }
-                wb.autofilter_off(s, None).map_err(edit_error)?;
+                wb.own_mut()?.autofilter_off(s, None).map_err(edit_error)?;
                 self.drop_filter_sort(b, s);
                 Ok(Variant::Empty)
             }
-            ("FilterMode", Get) => Ok(Variant::Bool(self.book(b)?.wb.filter_mode(s))),
-            ("StandardWidth", Get) => Ok(Variant::R8(self.book(b)?.wb.sheet_standard_width(s))),
+            ("FilterMode", Get) => Ok(Variant::Bool(self.book(b)?.wb.model().filter_mode(s))),
+            ("StandardWidth", Get) => Ok(Variant::R8(
+                self.book(b)?.wb.model().sheet_standard_width(s),
+            )),
             ("StandardWidth", Put) => {
                 let w = self.put_f64(a).map_err(|_| OmError::app_defined())?;
                 if !(0.0..=255.0).contains(&w) {
                     return Err(OmError::unable_to_set("StandardWidth", "Worksheet"));
                 }
-                self.book_mut(b)?.wb.set_sheet_standard_width(s, w);
+                let d = self.book(b)?.wb.model().digit_px();
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .doc_mut()
+                    .set_sheet_standard_width(s, w, d);
                 Ok(Variant::Empty)
             }
-            ("StandardHeight", Get) => Ok(Variant::R8(self.book(b)?.wb.standard_height(s))),
+            ("StandardHeight", Get) => Ok(Variant::R8(self.book(b)?.wb.model().standard_height(s))),
             ("ShowAllData", Func) => {
-                self.book_mut(b)?.wb.show_all_data(s).map_err(edit_error)?;
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .show_all_data(s)
+                    .map_err(edit_error)?;
                 Ok(Variant::Bool(true))
             }
             _ => Err(unsupported("Worksheet", m)),
@@ -478,10 +519,14 @@ impl Application<'_> {
                     self.object_guard(b, t.sheet, ProtObject::TableFilter, None)?;
                 }
                 if on {
-                    self.book_mut(b)?.wb.table_filter_on(t.id);
+                    self.book_mut(b)?
+                        .wb
+                        .own_mut()?
+                        .tables_edit(|e| e.filter_on(t.id));
                 } else {
                     self.book_mut(b)?
                         .wb
+                        .own_mut()?
                         .autofilter_off(t.sheet, Some(&t.name))
                         .map_err(edit_error)?;
                 }
@@ -501,21 +546,26 @@ impl Application<'_> {
         use InvokeKind::*;
         match (m.name, m.kind) {
             ("ApplyFilter", Func) => {
-                self.book_mut(b)?.wb.reapply_filter(s).map_err(edit_error)?;
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .reapply_filter(s)
+                    .map_err(edit_error)?;
                 Ok(Variant::Empty)
             }
             ("FilterMode", Get) => Ok(Variant::Bool(
-                self.book(b)?.wb.autofilter_object_mode(s, table),
+                self.book(b)?.wb.read().autofilter_object_mode(s, table),
             )),
 
             ("ShowAllData", Func) => {
-                self.book_mut(b)?.wb.show_all_data(s).ok();
+                self.book_mut(b)?.wb.own_mut()?.show_all_data(s).ok();
                 Ok(Variant::Empty)
             }
             ("Range", Get) => {
                 let v = self
                     .book(b)?
                     .wb
+                    .read()
                     .autofilter_view(s, table)
                     .ok_or_else(OmError::app_defined)?;
                 self.new_range(b, s, v.rect, Mode::Cells)
@@ -528,6 +578,7 @@ impl Application<'_> {
                         let id = self
                             .book(b)?
                             .wb
+                            .model()
                             .table_by_name(name)
                             .map(|t| t.id)
                             .ok_or_else(OmError::app_defined)?;
@@ -554,6 +605,7 @@ impl Application<'_> {
         let n = self
             .book(b)?
             .wb
+            .read()
             .autofilter_view(s, table)
             .map_or(0, |v| v.fields.len());
         match m.name {
@@ -584,6 +636,7 @@ impl Application<'_> {
         let col = self
             .book(b)?
             .wb
+            .read()
             .autofilter_view(s, table)
             .and_then(|v| v.fields.get(i).cloned().flatten())
             .ok_or_else(OmError::app_defined)?;
@@ -607,6 +660,7 @@ impl Application<'_> {
         let view = self
             .book(b)?
             .wb
+            .read()
             .autofilter_view(s, table)
             .ok_or_else(OmError::app_defined)?;
         let col = view.fields.get(i).ok_or_else(OmError::app_defined)?;

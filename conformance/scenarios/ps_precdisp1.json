@@ -1,0 +1,104 @@
+{
+ "sheets": [
+  "Sheet1",
+  "Sheet2",
+  "Sheet3"
+ ],
+ "steps": [
+  {
+   "op": "set",
+   "cell": "Sheet1!A1",
+   "input": "1.23456789"
+  },
+  {
+   "op": "set",
+   "cell": "Sheet1!A2",
+   "input": "2.5"
+  },
+  {
+   "op": "set",
+   "cell": "Sheet1!A3",
+   "input": "=1.23456789"
+  },
+  {
+   "op": "format",
+   "range": "Sheet1!C1:K3",
+   "fmt": "0.0"
+  },
+  {
+   "op": "precision",
+   "value": true
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!A1:A3"
+  },
+  {
+   "op": "paste_special",
+   "from": "Sheet1!A1:A3",
+   "to": "Sheet1!C1",
+   "paste": "values",
+   "transpose": false
+  },
+  {
+   "op": "paste_special",
+   "from": "Sheet1!A1:A3",
+   "to": "Sheet1!D1",
+   "paste": "formulas",
+   "transpose": false
+  },
+  {
+   "op": "paste_special",
+   "from": "Sheet1!A1:A3",
+   "to": "Sheet1!E1",
+   "paste": "all",
+   "transpose": false
+  },
+  {
+   "op": "paste_special",
+   "from": "Sheet1!A1:A3",
+   "to": "Sheet1!F1",
+   "paste": "values",
+   "transpose": false,
+   "skip_blanks": true
+  },
+  {
+   "op": "set",
+   "cell": "Sheet1!H1",
+   "input": "0"
+  },
+  {
+   "op": "set",
+   "cell": "Sheet1!H2",
+   "input": "1"
+  },
+  {
+   "op": "paste_special",
+   "from": "Sheet1!A1:A3",
+   "to": "Sheet1!H1",
+   "paste": "values",
+   "transpose": false,
+   "operation": "add"
+  },
+  {
+   "op": "paste_special",
+   "from": "Sheet1!A1:A3",
+   "to": "Sheet1!I1",
+   "paste": "values",
+   "transpose": true
+  },
+  {
+   "op": "copy",
+   "from": "Sheet1!A1:A3",
+   "to": "Sheet1!G1"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!C1:H3"
+  },
+  {
+   "op": "read",
+   "range": "Sheet1!I1:K1"
+  }
+ ]
+}

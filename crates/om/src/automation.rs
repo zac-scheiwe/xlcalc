@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
-use xlcalc::{Arg, CallContext, FunctionHost, ParamKind, RuntimeError, Signature, Value, XlError};
+use xlcalc_calc::host::{Arg, CallContext, FunctionHost, ParamKind, RuntimeError, Signature};
+use xlcalc_core::{Value, XlError};
 use xlcalc_variant::{HResult, ObjectId, Variant};
 
 use crate::app::{Application, Call};
@@ -96,7 +97,7 @@ fn argument(app: &mut Application<'_>, a: &Arg) -> Variant {
 struct ViewCallback<'a, 'v> {
     app: &'a mut Application<'v>,
 
-    caller: xlcalc::CellAddr,
+    caller: xlcalc_core::address::CellAddr,
 
     names: std::collections::HashMap<i32, String>,
     read_own: bool,
@@ -159,6 +160,7 @@ impl ObjectCallback for ViewCallback<'_, '_> {
 
 pub(crate) struct AutomationHost(pub(crate) Arc<Automation>);
 
+impl xlcalc_model::workbook::HostNames for AutomationHost {}
 impl FunctionHost for AutomationHost {
     fn macro_callable(&self, _name: &str) -> bool {
         false
@@ -181,7 +183,7 @@ impl FunctionHost for AutomationHost {
     ) -> Result<Value, RuntimeError> {
         let (bridge, handle, member) = self.0.find(name).ok_or(RuntimeError)?;
         let view = cx.view();
-        let mut app = Application::view(view.workbook(), "Book", view.caller());
+        let mut app = Application::view(view.book(), "Book", view.caller());
         let values: Vec<Variant> = args.iter().map(|a| argument(&mut app, a)).collect();
         let mut callback = ViewCallback {
             app: &mut app,
@@ -209,7 +211,7 @@ impl FunctionHost for AutomationHost {
                     cx.set_result_ref(
                         rects
                             .into_iter()
-                            .map(|rect| xlcalc::Area { sheet, rect })
+                            .map(|rect| xlcalc_fnlib::types::Area { sheet, rect })
                             .collect(),
                     );
                     Ok(Value::Blank)

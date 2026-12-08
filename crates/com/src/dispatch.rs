@@ -18,6 +18,7 @@ use windows::Win32::System::Variant::VARIANT;
 use xlcalc_om::{typelib, Application, Call, EventSource, OmError};
 use xlcalc_variant::{ObjectId, Variant};
 
+use crate::abi_state::{options, APP, LENT, PENDING, TYPELIB, VBIDE};
 use crate::events;
 use crate::marshal::{bstr, clear, from_raw, to_raw, RawVariant};
 use crate::server;
@@ -27,28 +28,6 @@ const DISPID_PROPERTYPUT: i32 = -3;
 const EXCEL_TYPELIB: GUID = GUID::from_u128(0x00020813_0000_0000_c000_000000000046);
 
 const VBIDE_TYPELIB: GUID = GUID::from_u128(0x0002e157_0000_0000_c000_000000000046);
-
-thread_local! {
-    static APP: RefCell<Option<Application>> = const { RefCell::new(None) };
-
-    static PENDING: RefCell<Vec<ObjectId>> = const { RefCell::new(Vec::new()) };
-    static TYPELIB: RefCell<Option<ITypeLib>> = const { RefCell::new(None) };
-    static VBIDE: RefCell<Option<ITypeLib>> = const { RefCell::new(None) };
-
-    static LENT: Cell<*mut Application<'static>> = const { Cell::new(std::ptr::null_mut()) };
-}
-
-static OPEN_MACROS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn set_open_macros(on: bool) {
-    OPEN_MACROS.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-static EXCEL_BOOKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn set_excel_books(on: bool) {
-    EXCEL_BOOKS.store(on, std::sync::atomic::Ordering::Relaxed);
-}
 
 struct ServerHost {
     open_macros: bool,
@@ -63,9 +42,9 @@ impl xlcalc_om::Host for ServerHost {
 fn new_app() -> Application<'static> {
     let mut app = Application::new();
     app.set_host(Box::new(ServerHost {
-        open_macros: OPEN_MACROS.load(std::sync::atomic::Ordering::Relaxed),
+        open_macros: options().open_macros,
     }));
-    if EXCEL_BOOKS.load(std::sync::atomic::Ordering::Relaxed) {
+    if options().excel_books {
         app.reserve_book_numbers(&Application::AUTOMATION_BOOK_NUMBERS);
     }
     app

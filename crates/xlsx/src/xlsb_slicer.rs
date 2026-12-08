@@ -138,7 +138,7 @@ pub(crate) fn slicers_bin(list: &[&Node]) -> Vec<u8> {
 }
 
 fn related(p: &mut P, rid: &str) {
-    let units: Vec<u16> = xlcalc::wide::units(rid).collect();
+    let units: Vec<u16> = xlcalc_core::text::wide::units(rid).collect();
     p.u32(8).u16(units.len() as u16);
     for u in units {
         p.u16(u);

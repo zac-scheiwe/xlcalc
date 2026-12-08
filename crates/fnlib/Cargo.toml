@@ -1,0 +1,12 @@
+[package]
+name = "xlcalc-fnlib"
+description = "Worksheet function library of the xlcalc engine: argument coercion and the functions that need only a small host interface"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+xlcalc-core.workspace = true
+xlcalc-parser.workspace = true
+smallvec.workspace = true

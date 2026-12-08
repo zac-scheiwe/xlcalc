@@ -1,7 +1,6 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
 
-use xlcalc::{Array, Value, XlError};
+use xlcalc_core::{Array, Value, XlError};
 
 pub const NUM: u32 = 0x0001;
 pub const STR: u32 = 0x0002;
@@ -134,7 +133,7 @@ unsafe impl Send for Alloc {}
 
 impl Alloc {
     fn string(&mut self, s: &str) -> *mut u16 {
-        let units: Vec<u16> = xlcalc::wide::units(s).take(32767).collect();
+        let units: Vec<u16> = xlcalc_core::text::wide::units(s).take(32767).collect();
         let mut buf = Vec::with_capacity(units.len() + 1);
         buf.push(units.len() as u16);
         buf.extend(units);
@@ -212,8 +211,6 @@ impl Alloc {
     }
 }
 
-static LIVE: Mutex<Option<HashMap<usize, Alloc>>> = Mutex::new(None);
-
 pub fn keep(x: &Xloper12, alloc: Alloc) {
     let key = unsafe {
         match x.kind() {
@@ -222,7 +219,8 @@ pub fn keep(x: &Xloper12, alloc: Alloc) {
             _ => return,
         }
     };
-    LIVE.lock()
+    crate::abi_state::LIVE
+        .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
         .insert(key, alloc);
@@ -236,7 +234,11 @@ pub fn free(x: &Xloper12) {
             _ => return,
         }
     };
-    if let Some(map) = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    if let Some(map) = crate::abi_state::LIVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
         map.remove(&key);
     }
 }
@@ -273,7 +275,7 @@ pub unsafe fn counted(p: *const u16) -> String {
         return String::new();
     }
     let n = usize::from(*p);
-    xlcalc::wide::from_units(std::slice::from_raw_parts(p.add(1), n))
+    xlcalc_core::text::wide::from_units(std::slice::from_raw_parts(p.add(1), n))
 }
 
 pub unsafe fn to_value(x: &Xloper12) -> Option<Value> {

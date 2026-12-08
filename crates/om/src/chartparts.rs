@@ -1,4 +1,6 @@
-use xlcalc::drawing::{BagVal, Chart, ChartAxis, Part, TITLE_AUTO, TITLE_DELETED, TITLE_TYPED};
+use xlcalc_model::drawing::{
+    BagVal, Chart, ChartAxis, Part, TITLE_AUTO, TITLE_DELETED, TITLE_TYPED,
+};
 use xlcalc_variant::Variant;
 
 use crate::app::{unsupported, Application};
@@ -8,7 +10,7 @@ use crate::conv::Args;
 use crate::error::OmError;
 use crate::shapes::{DrawKind, DrawRef};
 use crate::typelib::{InvokeKind, Member};
-use xlcalc::chart_src::series_from_used;
+use xlcalc_model::chart_src::series_from_used;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Sub {
@@ -158,9 +160,9 @@ pub(crate) fn auto_title(wb: &xlcalc::Workbook, ch: &Chart) -> String {
     ch.lone_series()
         .and_then(|s| match &s.name {
             Part::Text(t) if !t.starts_with('{') => Some(t.clone()).filter(|t| !t.is_empty()),
-            name => match crate::charts::part_values(wb, name).first() {
+            name => match crate::charts::part_values(wb.book(), name).first() {
                 Some(Variant::Bstr(t)) if !t.is_empty() => Some(t.clone()),
-                Some(Variant::R8(n)) => Some(xlcalc::format_general(*n)),
+                Some(Variant::R8(n)) => Some(xlcalc_core::number::format_general(*n)),
                 _ => None,
             },
         })
@@ -498,10 +500,10 @@ pub(crate) fn arial_glyph_units(ch: char, size: f64) -> Option<i64> {
 pub(crate) fn series_name_text(
     wb: &xlcalc::Workbook,
     k: usize,
-    s: &xlcalc::drawing::Series,
+    s: &xlcalc_model::drawing::Series,
 ) -> String {
     let name = match &s.name {
-        Part::Name(_) => match wb.resolve_part(&s.name) {
+        Part::Name(_) => match wb.book().resolve_part(&s.name) {
             p @ std::borrow::Cow::Owned(Part::Refs(_)) => p,
             _ => std::borrow::Cow::Owned(Part::None),
         },
@@ -515,10 +517,10 @@ pub(crate) fn series_name_text(
             for (sh, r) in v {
                 for row in r.r0..=r.r1 {
                     for col in r.c0..=r.c1 {
-                        let addr = xlcalc::CellAddr::new(*sh, row, col);
-                        parts.push(match crate::charts::cell_variant(&wb.value(addr)) {
+                        let addr = xlcalc_core::address::CellAddr::new(*sh, row, col);
+                        parts.push(match crate::charts::cell_variant(&wb.book().value(addr)) {
                             Variant::Bstr(t) => t,
-                            Variant::R8(n) => crate::charts::number_cell_text(wb, addr, n),
+                            Variant::R8(n) => crate::charts::number_cell_text(wb.book(), addr, n),
                             _ => String::new(),
                         });
                     }
@@ -526,29 +528,34 @@ pub(crate) fn series_name_text(
             }
             parts.join(" ")
         }
-        p => part_values(wb, p)
+        p => part_values(wb.book(), p)
             .first()
             .map_or(String::new(), |v| match v {
                 Variant::Bstr(s) => s.clone(),
-                Variant::R8(n) => xlcalc::format_general(*n),
+                Variant::R8(n) => xlcalc_core::number::format_general(*n),
                 _ => String::new(),
             }),
     }
 }
 
-pub(crate) fn series_name_emu(wb: &xlcalc::Workbook, k: usize, s: &xlcalc::drawing::Series) -> i64 {
-    legend_font_emu(&series_name_text(wb, k, s))
+pub(crate) fn series_name_emu(
+    fonts: crate::chartfont::Fonts,
+    wb: &xlcalc::Workbook,
+    k: usize,
+    s: &xlcalc_model::drawing::Series,
+) -> i64 {
+    legend_font_emu(fonts, &series_name_text(wb, k, s))
 }
 
-pub(crate) fn wrap_legend_text(s: &str, avail: i64) -> (i64, i64) {
-    let whole = legend_font_emu(s);
+pub(crate) fn wrap_legend_text(fonts: crate::chartfont::Fonts, s: &str, avail: i64) -> (i64, i64) {
+    let whole = legend_font_emu(fonts, s);
     if whole <= avail {
         return (whole, 1);
     }
-    let space = legend_font_emu(" ");
+    let space = legend_font_emu(fonts, " ");
     let (mut widest, mut lines, mut cur) = (0, 1, -1);
     for word in s.split(' ') {
-        let w = legend_font_emu(word);
+        let w = legend_font_emu(fonts, word);
         if cur >= 0 && cur + space + w > avail {
             widest = widest.max(cur);
             lines += 1;
@@ -560,24 +567,24 @@ pub(crate) fn wrap_legend_text(s: &str, avail: i64) -> (i64, i64) {
     (widest.max(cur), lines)
 }
 
-pub(crate) fn legend_text_emu(s: &str) -> i64 {
-    crate::chartfont::text_emu(crate::chartfont::fonts().cat, s)
+pub(crate) fn legend_text_emu(fonts: crate::chartfont::Fonts, s: &str) -> i64 {
+    crate::chartfont::text_emu(fonts.cat, s)
 }
 
-pub(crate) fn legend_font_emu(s: &str) -> i64 {
-    crate::chartfont::text_emu(crate::chartfont::fonts().legend, s)
+pub(crate) fn legend_font_emu(fonts: crate::chartfont::Fonts, s: &str) -> i64 {
+    crate::chartfont::text_emu(fonts.legend, s)
 }
 
-pub(crate) fn val_text_emu(s: &str) -> i64 {
-    crate::chartfont::text_emu(crate::chartfont::fonts().val, s)
+pub(crate) fn val_text_emu(fonts: crate::chartfont::Fonts, s: &str) -> i64 {
+    crate::chartfont::text_emu(fonts.val, s)
 }
 
-pub(crate) fn digit_emu() -> i64 {
-    val_text_emu("0").max(val_text_emu("8"))
+pub(crate) fn digit_emu(fonts: crate::chartfont::Fonts) -> i64 {
+    val_text_emu(fonts, "0").max(val_text_emu(fonts, "8"))
 }
 
-fn val_line_emu() -> i64 {
-    crate::chartfont::line_emu(crate::chartfont::fonts().val)
+fn val_line_emu(fonts: crate::chartfont::Fonts) -> i64 {
+    crate::chartfont::line_emu(fonts.val)
 }
 
 struct AxisGeometry {
@@ -586,19 +593,21 @@ struct AxisGeometry {
     percent: bool,
 
     radar: Option<(i64, i64)>,
+
+    fonts: crate::chartfont::Fonts,
 }
 
 impl AxisGeometry {
     fn intervals(&self, top: f64) -> f64 {
         let n = if self.horizontal {
             let digits = ((top.abs().log10() + 1.0) as i64).max(6);
-            let dw = digit_emu();
+            let dw = digit_emu(self.fonts);
             self.len / ((dw + (dw + 3) / 4) * digits)
         } else if let Some((w, h)) = self.radar {
             let r = (w.min(h) / 2).max(1);
-            r * 9 / (val_line_emu() * 10)
+            r * 9 / (val_line_emu(self.fonts) * 10)
         } else {
-            self.len / val_line_emu() - 2
+            self.len / val_line_emu(self.fonts) - 2
         };
         let n = if self.percent { n.max(4) } else { n };
         n.clamp(1, 10) as f64
@@ -651,8 +660,13 @@ fn pow10(e: i32) -> f64 {
 }
 impl Application<'_> {
     fn axis_geometry(&self, r: &DrawRef, c: &Chart, i: usize) -> Result<AxisGeometry, OmError> {
+        let fonts = self.fonts();
         let sh = self.shape_clone(r)?;
-        let (_, _, w, h) = self.book(r.book)?.wb.shape_rect_emu(r.sheet, &sh.pos);
+        let (_, _, w, h) = self
+            .book(r.book)?
+            .wb
+            .model()
+            .shape_rect_emu(r.sheet, &sh.pos);
         let bar = matches!(c.chart_type, 57..=62);
         let horizontal = if is_xy(axis_type(c)) { i == 0 } else { bar };
         let wb = &self.book(r.book)?.wb;
@@ -664,7 +678,7 @@ impl Application<'_> {
                 let cats = c
                     .series
                     .iter()
-                    .map(|s| crate::charts::part_values(wb, &s.values).len())
+                    .map(|s| crate::charts::part_values(wb.read(), &s.values).len())
                     .max()
                     .unwrap_or(1);
                 let at_max =
@@ -684,11 +698,19 @@ impl Application<'_> {
                 .series
                 .iter()
                 .enumerate()
-                .map(|(k, s)| series_name_emu(wb, k, s))
+                .map(|(k, s)| {
+                    series_name_emu(
+                        fonts,
+                        wb.own()
+                            .expect("a read-only view book is never borrowed mutably"),
+                        k,
+                        s,
+                    )
+                })
                 .max()
                 .unwrap_or(0);
             let legend = if side {
-                152_400 + crate::chartfont::legend_key_emu(crate::chartfont::fonts().legend) + names
+                152_400 + crate::chartfont::legend_key_emu(fonts.legend) + names
             } else {
                 0
             };
@@ -704,7 +726,7 @@ impl Application<'_> {
             h - 279_400
                 - if c.has_title { 393_319 } else { 0 }
                 - if level {
-                    152_400 + crate::chartfont::legend_line_emu(crate::chartfont::fonts().legend)
+                    152_400 + crate::chartfont::legend_line_emu(fonts.legend)
                 } else {
                     0
                 }
@@ -720,6 +742,7 @@ impl Application<'_> {
             } else {
                 None
             },
+            fonts,
         })
     }
 
@@ -729,7 +752,7 @@ impl Application<'_> {
         c: &Chart,
         i: usize,
     ) -> Result<(f64, f64, f64, f64), OmError> {
-        let _fonts = crate::chartfont::font_scope(crate::chartparts::chart_fonts(c));
+        let _fonts = self.font_scope(crate::chartparts::chart_fonts(c));
         let ax = &c.axes[i];
         let geom = self.axis_geometry(r, c, i.min(1))?;
         let group = if i == 2 { 2 } else { 1 };
@@ -794,9 +817,9 @@ impl Application<'_> {
     ) -> Result<Vec<f64>, OmError> {
         let wb = &self.book(r.book)?.wb;
 
-        let hv = crate::charts::HideView::new(wb, c);
+        let hv = crate::charts::HideView::new(wb.read(), c);
         let pv = |p: &Part| crate::charts::part_values_vis(&hv, p, c.visible_only);
-        let mut series: Vec<&xlcalc::drawing::Series> =
+        let mut series: Vec<&xlcalc_model::drawing::Series> =
             c.series.iter().filter(|s| s.axis_group == group).collect();
         if series.is_empty() {
             series = c.series.iter().collect();
@@ -892,8 +915,9 @@ impl Application<'_> {
     pub(crate) fn titles_for_xls(&mut self, b: crate::app::BookId) -> Result<(), OmError> {
         let wb = &self.book(b)?.wb;
         let charts: Vec<DrawRef> = wb
+            .model()
             .sheets()
-            .filter_map(|s| Some((s.id, wb.drawing(s.id)?)))
+            .filter_map(|s| Some((s.id, wb.doc().drawing(s.id)?)))
             .flat_map(|(sheet, d)| {
                 d.shapes.iter().filter_map(move |s| {
                     let c = s.chart.as_ref()?;
@@ -915,7 +939,7 @@ impl Application<'_> {
     pub(crate) fn layout_title(&mut self, r: &DrawRef) -> Result<(), OmError> {
         let c = self.chart_of(r)?;
         let mut next = c.clone();
-        ensure_auto_title(&self.book(r.book)?.wb, &mut next);
+        ensure_auto_title(self.book(r.book)?.wb.own()?, &mut next);
         if next == c {
             return Ok(());
         }
@@ -1004,8 +1028,14 @@ impl Application<'_> {
                 self.chart_edit(r, |wb, ch| {
                     if ch.plot_by == by {
                     } else if let Some((s, rect)) = ch.source {
-                        let (by, series) =
-                            series_from_used(wb, s, rect, Some(by), ch.chart_type, &ch.series);
+                        let (by, series) = series_from_used(
+                            wb.model(),
+                            s,
+                            rect,
+                            Some(by),
+                            ch.chart_type,
+                            &ch.series,
+                        );
                         ch.series = series;
                         ch.plot_by = by;
                     } else if ch
@@ -1136,7 +1166,7 @@ impl Application<'_> {
             ("DataTable", false)
                 if !matches!(
                     c.bag.get("Chart.HasDataTable"),
-                    Some(xlcalc::drawing::BagVal::B(true))
+                    Some(xlcalc_model::drawing::BagVal::B(true))
                 ) =>
             {
                 Err(OmError::exception(
@@ -1149,7 +1179,7 @@ impl Application<'_> {
             (lv @ ("SeriesNameLevel" | "CategoryLabelLevel"), false) => {
                 let key = format!("Chart.{lv}");
                 Ok(Variant::I4(match c.bag.get(&key) {
-                    Some(xlcalc::drawing::BagVal::I(n)) => *n,
+                    Some(xlcalc_model::drawing::BagVal::I(n)) => *n,
                     _ if lv == "SeriesNameLevel" => series_name_level(c),
                     _ if c.chart_type == 15 || c.chart_type == 87 || c.chart_type == 88 => -3,
                     _ => 0,
@@ -1170,20 +1200,22 @@ impl Application<'_> {
                 };
                 let key = format!("Chart.{lv}");
                 self.chart_edit(r, |_, ch| {
-                    ch.bag.insert(key, xlcalc::drawing::BagVal::I(stored));
+                    ch.bag.insert(key, xlcalc_model::drawing::BagVal::I(stored));
                     Ok(Variant::Empty)
                 })
             }
             ("Name", false) => {
                 let wb = &self.book(r.book).ok()?.wb;
 
-                let owner = wb.sheet(r.sheet);
-                let shown = if owner.is_some_and(|s| s.kind == xlcalc::SheetKind::Chart) {
-                    r.sheet
-                } else {
-                    wb.active_sheet()
-                };
+                let owner = wb.model().sheet(r.sheet);
+                let shown =
+                    if owner.is_some_and(|s| s.kind == xlcalc_model::workbook::SheetKind::Chart) {
+                        r.sheet
+                    } else {
+                        wb.model().active_sheet()
+                    };
                 let sheet = wb
+                    .model()
                     .sheet(shown)
                     .map(|s| s.name.to_string())
                     .unwrap_or_default();
@@ -1226,7 +1258,7 @@ impl Application<'_> {
 
     fn title_text(&self, r: &DrawRef, c: &Chart) -> Result<String, OmError> {
         Ok(match &c.title_ref {
-            Some(p) => link_text(&self.book(r.book)?.wb, p),
+            Some(p) => link_text(self.book(r.book)?.wb.read(), p),
             None => c.title.clone(),
         })
     }
@@ -1237,7 +1269,7 @@ impl Application<'_> {
         }
         let book = self.book(r.book)?;
         Ok(t.strip_prefix('=')
-            .map(|f| parse_link(&book.wb, r.sheet, f).unwrap_or(Part::None)))
+            .map(|f| parse_link(self.grid, book.wb.read(), r.sheet, f).unwrap_or(Part::None)))
     }
 
     fn title_formula_put(
@@ -1256,7 +1288,8 @@ impl Application<'_> {
         let book = self.book(r.book)?;
         match f.strip_prefix('=') {
             Some(rest) => {
-                let link = parse_link(&book.wb, r.sheet, rest).ok_or_else(OmError::app_defined)?;
+                let link = parse_link(self.grid, book.wb.read(), r.sheet, rest)
+                    .ok_or_else(OmError::app_defined)?;
                 Ok((String::new(), Some(link)))
             }
             None => Ok((f, None)),
@@ -1271,8 +1304,13 @@ impl Application<'_> {
         link: Option<&Part>,
     ) -> Result<Variant, OmError> {
         Ok(Variant::Bstr(match link {
-            Some(p) => link_formula(&self.book(r.book)?.wb, p, member.contains("R1C1"))
-                .ok_or_else(e_fail)?,
+            Some(p) => link_formula(
+                self.grid,
+                self.book(r.book)?.wb.read(),
+                p,
+                member.contains("R1C1"),
+            )
+            .ok_or_else(e_fail)?,
             None => text.to_string(),
         }))
     }
@@ -1339,7 +1377,11 @@ impl Application<'_> {
                         self.chart_edit(r, |_, ch| {
                             ch.bag.insert(
                                 "ChartTitle.Position".into(),
-                                xlcalc::drawing::BagVal::I(if v == -4105 { -4105 } else { -4114 }),
+                                xlcalc_model::drawing::BagVal::I(if v == -4105 {
+                                    -4105
+                                } else {
+                                    -4114
+                                }),
                             );
                             Ok(Variant::Empty)
                         })
@@ -1382,9 +1424,14 @@ impl Application<'_> {
                 "Font" if !put => Ok(self.sub_obj(r, Sub::Font(FONT_AREA))),
                 "Width" | "Height" if !put => {
                     let sh = self.shape_clone(r)?;
-                    let (_, _, w, h) = self.book(r.book)?.wb.shape_rect_emu(r.sheet, &sh.pos);
+                    let (_, _, w, h) = self
+                        .book(r.book)?
+                        .wb
+                        .model()
+                        .shape_rect_emu(r.sheet, &sh.pos);
                     self.chart_edit(r, |_, ch| {
-                        ch.bag.insert("#laid".into(), xlcalc::drawing::BagVal::I(1));
+                        ch.bag
+                            .insert("#laid".into(), xlcalc_model::drawing::BagVal::I(1));
                         Ok(())
                     })?;
                     let v = if m.name == "Width" { w } else { h };
@@ -1394,7 +1441,11 @@ impl Application<'_> {
 
                 "Left" | "Top" if !put => {
                     let sh = self.shape_clone(r)?;
-                    let (x, y, _, _) = self.book(r.book)?.wb.shape_rect_emu(r.sheet, &sh.pos);
+                    let (x, y, _, _) = self
+                        .book(r.book)?
+                        .wb
+                        .model()
+                        .shape_rect_emu(r.sheet, &sh.pos);
                     let v = if m.name == "Left" { x } else { y };
                     Ok(Variant::R8(v as f64 / 12_700.0))
                 }
@@ -1445,7 +1496,7 @@ impl Application<'_> {
                         _,
                     ) if !ax.has_title => Err(OmError::object_required()),
                     ("Text" | "Caption", false) => Ok(Variant::Bstr(match &ax.title_ref {
-                        Some(p) => link_text(&self.book(r.book)?.wb, p),
+                        Some(p) => link_text(self.book(r.book)?.wb.read(), p),
                         None => ax.title.clone(),
                     })),
                     ("Text" | "Caption", true) => {
@@ -1510,14 +1561,16 @@ impl Application<'_> {
                     ("Name", true) => {
                         let t = put_text(a)?;
                         self.chart_edit(r, |_, ch| {
-                            ch.bag.insert(key("Name"), xlcalc::drawing::BagVal::S(t));
+                            ch.bag
+                                .insert(key("Name"), xlcalc_model::drawing::BagVal::S(t));
                             Ok(Variant::Empty)
                         })
                     }
                     ("Size", true) => {
                         let v = put_num(a)?;
                         self.chart_edit(r, |_, ch| {
-                            ch.bag.insert(key("Size"), xlcalc::drawing::BagVal::D(v));
+                            ch.bag
+                                .insert(key("Size"), xlcalc_model::drawing::BagVal::D(v));
                             Ok(Variant::Empty)
                         })
                     }
@@ -1533,14 +1586,15 @@ impl Application<'_> {
                         let v = put_num(a)? as i32;
                         self.chart_edit(r, |_, ch| {
                             ch.bag
-                                .insert(key("Underline"), xlcalc::drawing::BagVal::I(v));
+                                .insert(key("Underline"), xlcalc_model::drawing::BagVal::I(v));
                             Ok(Variant::Empty)
                         })
                     }
                     ("Strikethrough", true) => {
                         let v = put_bool(a)?;
                         self.chart_edit(r, |_, ch| {
-                            ch.bag.insert(key("Strike"), xlcalc::drawing::BagVal::B(v));
+                            ch.bag
+                                .insert(key("Strike"), xlcalc_model::drawing::BagVal::B(v));
                             Ok(Variant::Empty)
                         })
                     }
@@ -1746,7 +1800,7 @@ impl Application<'_> {
 
                 let flag = format!("Axis{}.#ht", i + 1);
                 self.chart_edit(r, |_, ch| {
-                    ch.bag.insert(flag, xlcalc::drawing::BagVal::I(1));
+                    ch.bag.insert(flag, xlcalc_model::drawing::BagVal::I(1));
                     Ok(())
                 })?;
                 self.axis_edit(r, i, |x| {
@@ -1761,20 +1815,21 @@ impl Application<'_> {
             ("AxisTitle", false) => Ok(self.sub_obj(r, Sub::AxisTitle(i as u8))),
             ("CategoryNames", false) if i == 0 && !is_xy(axis_type(c)) => {
                 let wb = &self.book(r.book)?.wb;
-                Ok(c.series
-                    .first()
-                    .map_or(Variant::Empty, |s| crate::charts::series_x_values(wb, c, s)))
+                Ok(c.series.first().map_or(Variant::Empty, |s| {
+                    crate::charts::series_x_values(wb.read(), c, s)
+                }))
             }
             ("CategoryNames", true) if i == 0 && !is_xy(axis_type(c)) => {
                 let part = match a.put.as_ref() {
                     Some(Variant::Bstr(t)) => {
                         let wb = &self.book(r.book)?.wb;
-                        parse_part(wb, r.sheet, t.trim_start_matches('='))
+                        parse_part(wb.read(), r.sheet, t.trim_start_matches('='))
                             .map_err(|_| OmError::exception(0x800A_03EC_u32 as i32, None))?
                     }
-                    Some(Variant::R8(_) | Variant::I4(_)) => {
-                        Part::Text(format!("{{{}}}", xlcalc::format_general(put_num(a)?)))
-                    }
+                    Some(Variant::R8(_) | Variant::I4(_)) => Part::Text(format!(
+                        "{{{}}}",
+                        xlcalc_core::number::format_general(put_num(a)?)
+                    )),
                     _ => return Err(OmError::exception(0x800A_03EC_u32 as i32, None)),
                 };
                 self.chart_edit(r, |_, ch| {
@@ -1971,7 +2026,7 @@ impl Application<'_> {
 
                 let key = format!("Axis{}.#last{which}", i + 1);
                 let last = match c.bag.get(&key) {
-                    Some(xlcalc::drawing::BagVal::D(x)) => Some(*x),
+                    Some(xlcalc_model::drawing::BagVal::D(x)) => Some(*x),
                     _ => None,
                 };
                 let held = match which {
@@ -1981,7 +2036,7 @@ impl Application<'_> {
                 };
                 self.chart_edit(r, |_, ch| {
                     if let (true, Some(x)) = (v, held) {
-                        ch.bag.insert(key, xlcalc::drawing::BagVal::D(x));
+                        ch.bag.insert(key, xlcalc_model::drawing::BagVal::D(x));
                     }
                     let x = &mut ch.axes[i];
                     let (slot, cur) = match which {
@@ -2013,7 +2068,7 @@ impl Application<'_> {
                 match c.bag.get("Axis1.Crosses") {
                     Some(BagVal::I(2)) => Ok(Variant::R8(category_count(self, r, c)? as f64)),
                     Some(BagVal::I(4)) => Ok(Variant::R8(1.0)),
-                    None if !c.bag.contains_key(crate::chart_geom::CAT_CROSS) => {
+                    None if !c.bag.contains_key(xlcalc_model::drawing::CAT_CROSS) => {
                         Ok(Variant::R8(0.0))
                     }
                     _ => self.chart_bag(r, "Axis1", "Axis1", m, a),
@@ -2029,7 +2084,7 @@ impl Application<'_> {
                 let lo = ax.min.unwrap_or(scale.0);
                 let hi = ax.max.unwrap_or(scale.1);
                 Ok(Variant::R8(
-                    if i == 2 && !c.bag.contains_key(xlcalc::drawing::SECONDARY_ZERO) {
+                    if i == 2 && !c.bag.contains_key(xlcalc_model::drawing::SECONDARY_ZERO) {
                         lo
                     } else {
                         0.0f64.min(hi).max(lo)
@@ -2058,7 +2113,7 @@ fn category_count(app: &Application<'_>, r: &DrawRef, c: &Chart) -> Result<usize
     let wb = &app.book(r.book)?.wb;
     Ok(c.series
         .iter()
-        .map(|s| crate::charts::part_values(wb, &s.values).len())
+        .map(|s| crate::charts::part_values(wb.read(), &s.values).len())
         .max()
         .unwrap_or(0))
 }
@@ -2122,6 +2177,7 @@ mod tests {
 
     #[test]
     fn single_glyphs_match_legend_probes() {
+        let fonts = crate::chartfont::Fonts::DEFAULT;
         for (s, emu) in [
             (" ", 23_749),
             ("0", 64_389),
@@ -2132,20 +2188,40 @@ mod tests {
             ("%", 96_584),
             ("'", 24_448),
         ] {
-            assert_eq!(legend_text_emu(s), emu, "{s:?}");
+            assert_eq!(legend_text_emu(fonts, s), emu, "{s:?}");
         }
-        assert_eq!(digit_emu(), 64_389);
+        assert_eq!(digit_emu(fonts,), 64_389);
+    }
+
+    #[test]
+    fn aptos_kern_probe_reads() {
+        let kern = |l: char, r: char| -> i64 {
+            let t = crate::aptos_kern::APTOS_KERN;
+            let i = t
+                .binary_search_by_key(&(l as u16, r as u16), |&(a, b, _)| (a, b))
+                .expect("kern pair in the table");
+            i64::from(t[i].2)
+        };
+        let delta_emu = |l: char, r: char| -> i64 {
+            let s = 200.0 * 10.0 / FONT_UNITS_PER_EM as f64;
+            let left = f64::from(u32::from(APTOS_NARROW_ADVANCE[l as usize - 32])) * s;
+            let d = (left + kern(l, r) as f64 * s + 0.5).floor() - (left + 0.5).floor();
+            (127 * d as i64 + 1).div_euclid(2)
+        };
+        assert_eq!(delta_emu('t', 'e'), -571, "te");
+        assert_eq!(delta_emu('P', '.'), -15_494, "P.");
     }
 
     #[test]
     fn glyphs_round_each() {
-        assert_eq!(legend_text_emu(""), 0);
-        assert_eq!(legend_text_emu("ee"), 123_318);
-        assert_eq!(legend_text_emu("eee"), 184_977);
-        assert_eq!(legend_text_emu("4500"), 257_556);
+        let fonts = crate::chartfont::Fonts::DEFAULT;
+        assert_eq!(legend_text_emu(fonts, ""), 0);
+        assert_eq!(legend_text_emu(fonts, "ee"), 123_318);
+        assert_eq!(legend_text_emu(fonts, "eee"), 184_977);
+        assert_eq!(legend_text_emu(fonts, "4500"), 257_556);
 
-        assert_eq!(legend_text_emu("\u{e9}"), 61_659);
+        assert_eq!(legend_text_emu(fonts, "\u{e9}"), 61_659);
 
-        assert_eq!(legend_text_emu("\u{4e2d}"), 127_000);
+        assert_eq!(legend_text_emu(fonts, "\u{4e2d}"), 127_000);
     }
 }

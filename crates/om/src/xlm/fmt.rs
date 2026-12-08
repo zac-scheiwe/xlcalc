@@ -1,7 +1,8 @@
-use xlcalc::style::{Border, BorderLine, CellColor, Fill, Pattern};
-use xlcalc::xlm::{Operand, XlmError};
-use xlcalc::{Rect, SheetId};
-use xlcalc::{Value, XlError};
+use xlcalc_calc::xlm::XlmError;
+use xlcalc_core::address::{Rect, SheetId};
+use xlcalc_core::style::{Border, BorderLine, CellColor, Fill, Pattern};
+use xlcalc_core::{Value, XlError};
+use xlcalc_fnlib::types::Operand;
 
 use super::{first_element, first_value, AppEnv};
 use crate::app::Call;
@@ -78,8 +79,8 @@ impl AppEnv<'_, '_> {
 
     fn sel_areas(&self) -> (SheetId, Vec<Rect>) {
         let wb = self.wbr();
-        let s = wb.active_sheet();
-        (s, wb.selection_of(s).areas)
+        let s = wb.model.active_sheet();
+        (s, wb.model.selection_of(s).areas)
     }
 
     fn font_obj(&mut self) -> Result<xlcalc_variant::ObjectId, XlmError> {
@@ -374,53 +375,56 @@ impl AppEnv<'_, '_> {
             return TRUE;
         };
         for rect in areas {
-            book.wb.set_style_with(sheet, rect, &|s| {
-                let mut s = s.clone();
-                let old = s.fill.clone();
-                let p = pat.map_or(
-                    if old.pattern == Pattern::None {
-                        Pattern::Solid
-                    } else {
-                        old.pattern
-                    },
-                    |n| Pattern::ALL[n],
-                );
-                if p == Pattern::None {
-                    s.fill = Fill {
-                        cleared: true,
-                        ..Fill::default()
-                    };
-                    return s;
-                }
+            book.wb
+                .own_mut()
+                .expect("a read-only view book is never borrowed mutably")
+                .set_style_with(sheet, rect, &|s| {
+                    let mut s = s.clone();
+                    let old = s.fill.clone();
+                    let p = pat.map_or(
+                        if old.pattern == Pattern::None {
+                            Pattern::Solid
+                        } else {
+                            old.pattern
+                        },
+                        |n| Pattern::ALL[n],
+                    );
+                    if p == Pattern::None {
+                        s.fill = Fill {
+                            cleared: true,
+                            ..Fill::default()
+                        };
+                        return s;
+                    }
 
-                let (fg, bg) = if old.pattern == Pattern::Solid {
-                    (old.color, old.pattern_color)
-                } else {
-                    (old.pattern_color, old.color)
-                };
-                let swap = p == Pattern::Solid
-                    && (newui || (pat.is_none() && old.pattern == Pattern::None));
-                let put = |old: CellColor, n: Option<i32>| match (n, old) {
-                    (None, _) => old,
-                    (Some(0), CellColor::Rgb(_)) => CellColor::Rgb(57 << 16),
-                    (Some(0), _) => CellColor::Auto,
-                    (Some(n), CellColor::Rgb(_)) => CellColor::Rgb((n as u32) << 16),
-                    (Some(n), _) => CellColor::Indexed(n as u8 + 7),
-                };
-                let (fg, bg) = if swap {
-                    (put(fg, cols[1]), put(bg, cols[0]))
-                } else {
-                    (put(fg, cols[0]), put(bg, cols[1]))
-                };
-                (s.fill.color, s.fill.pattern_color) = if p == Pattern::Solid {
-                    (fg, bg)
-                } else {
-                    (bg, fg)
-                };
-                s.fill.pattern = p;
-                s.fill.cleared = false;
-                s
-            });
+                    let (fg, bg) = if old.pattern == Pattern::Solid {
+                        (old.color, old.pattern_color)
+                    } else {
+                        (old.pattern_color, old.color)
+                    };
+                    let swap = p == Pattern::Solid
+                        && (newui || (pat.is_none() && old.pattern == Pattern::None));
+                    let put = |old: CellColor, n: Option<i32>| match (n, old) {
+                        (None, _) => old,
+                        (Some(0), CellColor::Rgb(_)) => CellColor::Rgb(57 << 16),
+                        (Some(0), _) => CellColor::Auto,
+                        (Some(n), CellColor::Rgb(_)) => CellColor::Rgb((n as u32) << 16),
+                        (Some(n), _) => CellColor::Indexed(n as u8 + 7),
+                    };
+                    let (fg, bg) = if swap {
+                        (put(fg, cols[1]), put(bg, cols[0]))
+                    } else {
+                        (put(fg, cols[0]), put(bg, cols[1]))
+                    };
+                    (s.fill.color, s.fill.pattern_color) = if p == Pattern::Solid {
+                        (fg, bg)
+                    } else {
+                        (bg, fg)
+                    };
+                    s.fill.pattern = p;
+                    s.fill.cleared = false;
+                    s
+                });
         }
         TRUE
     }
@@ -514,6 +518,8 @@ impl AppEnv<'_, '_> {
                     let t = if top { outer(3) } else { inner(3, 4) };
                     let b = if bottom { outer(4) } else { inner(3, 4) };
                     book.wb
+                        .own_mut()
+                        .expect("a read-only view book is never borrowed mutably")
                         .set_style_with(sheet, Rect::new(r0, c0, r1, c1), &|s| {
                             let mut s = s.clone();
                             s.borders.left = set(s.borders.left, l);

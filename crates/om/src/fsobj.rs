@@ -239,7 +239,9 @@ fn decode(bytes: &[u8], unicode: bool) -> Vec<char> {
             }
         })
         .collect();
-    xlcalc::wide::from_units(&units).chars().collect()
+    xlcalc_core::text::wide::from_units(&units)
+        .chars()
+        .collect()
 }
 
 fn looks_unicode(bytes: &[u8]) -> bool {
@@ -254,7 +256,9 @@ fn looks_unicode(bytes: &[u8]) -> bool {
 
 fn encode(s: &str, unicode: bool) -> Result<Vec<u8>, VbaError> {
     if unicode {
-        return Ok(xlcalc::wide::units(s).flat_map(u16::to_le_bytes).collect());
+        return Ok(xlcalc_core::text::wide::units(s)
+            .flat_map(u16::to_le_bytes)
+            .collect());
     }
     s.chars()
         .map(|c| ansi_byte(c).ok_or_else(|| VbaError::new(5)))

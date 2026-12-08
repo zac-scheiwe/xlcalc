@@ -1,6 +1,8 @@
 use crate::package::{write_rels, Rel};
 use crate::rawxml::{escape_attr, escape_text, DECL};
-use xlcalc::{col_to_letters, ExtLink, ExtName, ExtSheetData, Value};
+use xlcalc_core::address::col_to_letters;
+use xlcalc_core::Value;
+use xlcalc_model::workbook::ext::{ExtEntry, ExtLink, ExtName, ExtSheetData};
 
 pub struct LinkPart {
     pub xml: Vec<u8>,
@@ -84,7 +86,7 @@ fn refers_to(n: &ExtName) -> String {
 pub fn link_part(
     link: &ExtLink,
     sheets: &[ExtSheetData],
-    names: &[ExtName],
+    names: &[ExtEntry],
     dir: &str,
 ) -> LinkPart {
     let (main, abs, relative) = targets(link, dir);
@@ -109,15 +111,23 @@ pub fn link_part(
         x.push_str("<definedNames>");
         for n in names {
             let scope = n
-                .scope
+                .sheet_id
                 .as_deref()
                 .and_then(|s| sheets.iter().position(|h| h.name.eq_ignore_ascii_case(s)))
                 .map(|i| format!(" sheetId=\"{i}\""))
                 .unwrap_or_default();
+
+            let def = n
+                .def
+                .as_ref()
+                .map(|d| {
+                    let text = xlcalc_parser::print::stored_formula_text(&refers_to(d));
+                    format!(" refersTo=\"{}\"", escape_attr(&text))
+                })
+                .unwrap_or_default();
             x.push_str(&format!(
-                "<definedName name=\"{}\"{scope} refersTo=\"{}\"/>",
-                escape_attr(&n.name),
-                escape_attr(&xlcalc::stored_formula_text(&refers_to(n)))
+                "<definedName name=\"{}\"{scope}{def}/>",
+                escape_attr(&n.name)
             ));
         }
         x.push_str("</definedNames>");

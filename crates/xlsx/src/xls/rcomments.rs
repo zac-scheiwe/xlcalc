@@ -35,7 +35,7 @@ pub(super) fn note(d: &[u8]) -> Option<Note> {
             .take(cch)
             .map(|c| u16::from_le_bytes(*c))
             .collect();
-        xlcalc::wide::from_units(&u16s)
+        xlcalc_core::text::wide::from_units(&u16s)
     } else {
         body.iter().take(cch).map(|&b| char::from(b)).collect()
     };
@@ -78,7 +78,7 @@ pub(super) fn txo_text(r: &Rec<'_>) -> String {
                 .map(|c| u16::from_le_bytes(*c))
                 .collect();
             n += u16s.len();
-            s.push_str(&xlcalc::wide::from_units(&u16s));
+            s.push_str(&xlcalc_core::text::wide::from_units(&u16s));
         } else {
             let t: String = body.iter().take(cch - n).map(|&b| char::from(b)).collect();
             n += t.chars().count();

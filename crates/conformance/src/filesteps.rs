@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 
 use serde_json::{json, Value as J};
 use xlcalc_om::{flags, Application, Call, FileSystem, RealFs};
@@ -14,15 +14,13 @@ pub struct OutFs {
     root: PathBuf,
 }
 
-static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
-
-pub fn new_out_dir() -> PathBuf {
+pub fn new_out_dir(harness: &super::Harness) -> PathBuf {
     std::env::temp_dir()
         .join("xlcalc-conform-out")
         .join(format!(
             "{}-{}",
             std::process::id(),
-            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+            harness.next_out_dir.fetch_add(1, Ordering::Relaxed)
         ))
 }
 
@@ -568,7 +566,7 @@ fn to_json(v: &Variant) -> J {
         Variant::Ui1(n) => J::from(*n),
         Variant::R4(x) => J::from(f64::from(*x)),
         Variant::R8(x) | Variant::Date(x) => J::from(*x),
-        Variant::Bstr(s) => J::from(xlcalc::wide::well_formed(s).as_ref()),
+        Variant::Bstr(s) => J::from(xlcalc_core::text::wide::well_formed(s).as_ref()),
         _ => J::Null,
     }
 }
@@ -576,7 +574,7 @@ fn to_json(v: &Variant) -> J {
 fn scalar(v: &Variant) -> J {
     match v {
         Variant::R8(x) => json!({ "t": "n", "bits": format!("{:016X}", x.to_bits()) }),
-        Variant::Bstr(s) => json!({ "t": "s", "v": xlcalc::wide::well_formed(s) }),
+        Variant::Bstr(s) => json!({ "t": "s", "v": xlcalc_core::text::wide::well_formed(s) }),
         Variant::Bool(b) => json!({ "t": "b", "v": b }),
         Variant::Error(code) => {
             let name = xlcalc_om::scode_error(*code)

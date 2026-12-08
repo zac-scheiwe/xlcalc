@@ -1,5 +1,6 @@
-use xlcalc::style::CellColor;
-use xlcalc::{SheetId, SheetKind, Workbook};
+use xlcalc_core::address::SheetId;
+use xlcalc_core::style::CellColor;
+use xlcalc_model::workbook::SheetKind;
 use xlcalc_variant::Variant;
 use xlcalc_xlsx::{Package, PageUi, SheetUi, TabColor, ViewUi};
 
@@ -28,26 +29,36 @@ struct Shown {
     scroll_row: u32,
 }
 
-fn split_pixels(wb: &Workbook, sheet: SheetId, shown: Shown) -> SplitPixels<'_> {
+fn split_pixels(
+    wb: xlcalc_calc::host::BookRef<'_>,
+    sheet: SheetId,
+    shown: Shown,
+) -> SplitPixels<'_> {
     let zoom = shown.zoom.clamp(10, 400);
     let scaled = move |px: u32| (px * zoom * 2 + 100) / 200;
 
     let row = move |r: u32| {
-        if wb.row_hidden(sheet, r) {
+        if wb.model.row_hidden(sheet, r) {
             0
         } else {
-            (wb.row_h8(sheet, r) + 2) / 4
+            (wb.model.row_h8(sheet, r) + 2) / 4
         }
     };
 
     let first = Lines::rows(wb, sheet).first_shown(shown.scroll_row) - 1;
     let count = xlcalc::window_rows_with(f64::from(zoom), &|r| row(first + r));
-    let (header_x, header_y) = wb.window_headers_px(zoom, first + count - 1);
+    let (header_x, header_y) = wb.model.window_headers_px(zoom, first + count - 1);
 
-    let std_row = scaled((wb.standard_height(sheet) * 2.0).round() as u32);
+    let std_row = scaled((wb.model.standard_height(sheet) * 2.0).round() as u32);
     let button = std_row.min(header_y).saturating_sub(1).min(OUTLINE_BUTTON);
     let gutter = |rows: bool| {
-        let deepest = wb.outlined_lines(sheet, rows).iter().map(|l| l.1).max();
+        let deepest = wb
+            .model
+            .doc()
+            .outlined_lines(sheet, rows)
+            .iter()
+            .map(|l| l.1)
+            .max();
         match deepest {
             Some(level) if shown.outline && level > 1 => level * button + 5,
             _ => 0,
@@ -63,10 +74,10 @@ fn split_pixels(wb: &Workbook, sheet: SheetId, shown: Shown) -> SplitPixels<'_> 
         rows: Lines::sized(move |n| f64::from(scaled(row(n - 1))), 1_048_576),
         cols: Lines::sized(
             move |n| {
-                if wb.col_hidden(sheet, n - 1) {
+                if wb.model.col_hidden(sheet, n - 1) {
                     0.0
                 } else {
-                    f64::from(scaled(widen * wb.col_px(sheet, n - 1)))
+                    f64::from(scaled(widen * wb.model.col_px(sheet, n - 1)))
                 }
             },
             16_384,
@@ -88,7 +99,7 @@ fn split_to_px(split: f64, before: f64, scroll: u32, lines: &Lines, pixels: &Lin
     before + (pixels.position(first, lines.count_at(first, split)) - 1e-9).ceil()
 }
 
-fn view_in(v: &ViewUi, wb: &Workbook, sheet: SheetId) -> SheetView {
+fn view_in(v: &ViewUi, wb: xlcalc_calc::host::BookRef<'_>, sheet: SheetId) -> SheetView {
     let (mut split_row, mut split_col) = (v.split_row, v.split_col);
     if !v.frozen && (split_row > 0.0 || split_col > 0.0) {
         let shown = Shown {
@@ -129,7 +140,12 @@ fn view_in(v: &ViewUi, wb: &Workbook, sheet: SheetId) -> SheetView {
     out
 }
 
-fn view_out(v: &SheetView, wb: &Workbook, sheet: SheetId, outline: bool) -> ViewUi {
+fn view_out(
+    v: &SheetView,
+    wb: xlcalc_calc::host::BookRef<'_>,
+    sheet: SheetId,
+    outline: bool,
+) -> ViewUi {
     let (rows, cols) = (&Lines::rows(wb, sheet), &Lines::cols(wb, sheet));
 
     let axis = |split: f64, scroll: u32, pane: u32, lines: &Lines| {
@@ -270,10 +286,11 @@ impl Application<'_> {
         let Ok(book) = self.book(id) else {
             return;
         };
-        let theme = book.wb.style_table().theme.clone();
-        let active = book.wb.active_sheet();
+        let theme = book.wb.doc().style_table().theme.clone();
+        let active = book.wb.model().active_sheet();
         let sheets: Vec<(SheetId, bool)> = book
             .wb
+            .model()
             .sheets()
             .filter(|s| s.kind != SheetKind::Chart)
             .map(|s| (s.id, s.kind.is_macro()))
@@ -310,7 +327,7 @@ impl Application<'_> {
                 ..ViewUi::default()
             };
             if ui.view != plain {
-                let view = view_in(&ui.view, &book.wb, sheet);
+                let view = view_in(&ui.view, book.wb.read(), sheet);
                 book.window.views.insert(sheet, view);
             }
             if sheet == active {
@@ -339,10 +356,11 @@ impl Application<'_> {
         let Ok(book) = self.book(b) else {
             return Vec::new();
         };
-        let active = book.wb.active_sheet();
+        let active = book.wb.model().active_sheet();
         let window = &book.window;
         let on = |name: &str| window.flags.iter().any(|f| f.0 == name && f.1);
         book.wb
+            .model()
             .sheets()
             .filter(|s| s.kind != SheetKind::Chart)
             .map(|s| {
@@ -377,7 +395,7 @@ impl Application<'_> {
                         ..SheetView::default()
                     });
                 let outline = s.id != active || on("DisplayOutline");
-                let mut view = view_out(&shown, &book.wb, s.id, outline);
+                let mut view = view_out(&shown, book.wb.read(), s.id, outline);
                 if s.id == active {
                     let mode = window.view_mode.clamp(1, 3) as u8;
                     view.mode = Some(mode);
@@ -424,6 +442,7 @@ impl Application<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xlcalc::Workbook;
 
     fn shown(zoom: u32, scroll_row: u32) -> Shown {
         Shown {
@@ -437,50 +456,50 @@ mod tests {
 
     fn book() -> (Workbook, SheetId) {
         let wb = Workbook::new();
-        let sheet = wb.active_sheet();
+        let sheet = wb.model().active_sheet();
         (wb, sheet)
     }
 
     #[test]
     fn the_pixels_before_the_cells() {
         let (mut wb, s) = book();
-        let before = |wb: &Workbook, shown| split_pixels(wb, s, shown).before;
-        assert_eq!(before(&wb, shown(100, 1)), (29.0, 40.0));
+        let before = |wb: xlcalc_calc::host::BookRef<'_>, shown| split_pixels(wb, s, shown).before;
+        assert_eq!(before(wb.book(), shown(100, 1)), (29.0, 40.0));
 
-        assert_eq!(before(&wb, shown(10, 1)), (7.0, 13.0));
-        assert_eq!(before(&wb, shown(25, 1)), (9.0, 16.0));
-        assert_eq!(before(&wb, shown(50, 1)), (14.0, 27.0));
-        assert_eq!(before(&wb, shown(60, 1)), (18.0, 26.0));
-        assert_eq!(before(&wb, shown(400, 1)), (115.0, 160.0));
-        assert_eq!(before(&wb, shown(80, 1)), (24.0, 34.0));
-        assert_eq!(before(&wb, shown(200, 1)), (57.0, 79.0));
+        assert_eq!(before(wb.book(), shown(10, 1)), (7.0, 13.0));
+        assert_eq!(before(wb.book(), shown(25, 1)), (9.0, 16.0));
+        assert_eq!(before(wb.book(), shown(50, 1)), (14.0, 27.0));
+        assert_eq!(before(wb.book(), shown(60, 1)), (18.0, 26.0));
+        assert_eq!(before(wb.book(), shown(400, 1)), (115.0, 160.0));
+        assert_eq!(before(wb.book(), shown(80, 1)), (24.0, 34.0));
+        assert_eq!(before(wb.book(), shown(200, 1)), (57.0, 79.0));
 
-        assert_eq!(before(&wb, shown(100, 953)), (29.0, 40.0));
-        assert_eq!(before(&wb, shown(100, 954)), (29.0, 51.0));
+        assert_eq!(before(wb.book(), shown(100, 953)), (29.0, 40.0));
+        assert_eq!(before(wb.book(), shown(100, 954)), (29.0, 51.0));
         let bare = Shown {
             headings: false,
             ..shown(100, 1)
         };
-        assert_eq!(before(&wb, bare), (0.0, 0.0));
+        assert_eq!(before(wb.book(), bare), (0.0, 0.0));
 
-        wb.set_outline_levels(s, true, 1, 2, 2);
-        assert_eq!(before(&wb, shown(100, 1)), (29.0, 101.0));
-        assert_eq!(before(&wb, shown(80, 1)), (24.0, 83.0));
-        assert_eq!(before(&wb, shown(200, 1)), (57.0, 190.0));
-        wb.set_outline_levels(s, false, 1, 2, 2);
-        assert_eq!(before(&wb, shown(100, 1)), (90.0, 101.0));
+        wb.doc_mut().set_outline_levels(s, true, 1, 2, 2);
+        assert_eq!(before(wb.book(), shown(100, 1)), (29.0, 101.0));
+        assert_eq!(before(wb.book(), shown(80, 1)), (24.0, 83.0));
+        assert_eq!(before(wb.book(), shown(200, 1)), (57.0, 190.0));
+        wb.doc_mut().set_outline_levels(s, false, 1, 2, 2);
+        assert_eq!(before(wb.book(), shown(100, 1)), (90.0, 101.0));
         let hidden = Shown {
             outline: false,
             ..shown(100, 1)
         };
-        assert_eq!(before(&wb, hidden), (29.0, 40.0));
+        assert_eq!(before(wb.book(), hidden), (29.0, 40.0));
     }
 
     #[test]
     fn splits_to_pixels_and_back() {
         let (wb, s) = book();
-        let px = split_pixels(&wb, s, shown(100, 1));
-        let (rows, cols) = (Lines::rows(&wb, s), Lines::cols(&wb, s));
+        let px = split_pixels(wb.book(), s, shown(100, 1));
+        let (rows, cols) = (Lines::rows(wb.book(), s), Lines::cols(wb.book(), s));
         assert_eq!(split_to_px(3.0, px.before.1, 1, &cols, &px.cols), 328.0);
         assert_eq!(split_to_px(5.0, px.before.0, 1, &rows, &px.rows), 174.0);
         assert_eq!(split_from_px(328.0, px.before.1, 1, &cols, &px.cols), 3.0);

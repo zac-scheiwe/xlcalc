@@ -23,29 +23,16 @@ pub(crate) struct Prob<'a> {
     pub(crate) conv: f64,
 
     pub(crate) scaling: bool,
+
+    pub(crate) scale: &'a [f64],
 }
 
-thread_local! {
-
-    static SCALE: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
-    static LIMITS: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((1e-8, 1e-5)) };
-}
-
-pub(crate) fn canon(x: &mut [f64]) {
-    SCALE.with(|c| {
-        let c = c.borrow();
-        for (v, s) in x.iter_mut().zip(c.iter()) {
+impl Prob<'_> {
+    pub(crate) fn canon(&self, x: &mut [f64]) {
+        for (v, s) in x.iter_mut().zip(self.scale.iter()) {
             *v = (*v * s) / s;
         }
-    });
-}
-
-pub(crate) fn tol() -> f64 {
-    LIMITS.with(|l| l.get().0)
-}
-
-pub(crate) fn conv() -> f64 {
-    LIMITS.with(|l| l.get().1)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -643,6 +630,7 @@ pub(crate) fn grg(
         tol: p.tol,
         conv: p.conv,
         scaling: false,
+        scale: &c,
     };
     let e0 = ev(&x0)?;
     let f0 = e0.obj;
@@ -672,9 +660,7 @@ pub(crate) fn grg(
         }
         Ok(e)
     };
-    SCALE.with(|s| *s.borrow_mut() = c.clone());
     let r = grg_run(&scaled, xs0, pre, &mut ev2);
-    SCALE.with(|s| s.borrow_mut().clear());
     let (xs, mut e, st) = r?;
     e.obj *= sf;
     for (i, r) in rs.iter().enumerate() {
@@ -694,7 +680,6 @@ fn grg_run(
     pre: usize,
     ev: &mut Ev,
 ) -> Result<(Vec<f64>, Eval, Status), OmError> {
-    LIMITS.with(|l| l.set((p.tol, p.conv)));
     if crate::solver_grg_q::applies(p, x0.len()) {
         return crate::solver_grg_q::grg_q(p, x0, pre, ev);
     }

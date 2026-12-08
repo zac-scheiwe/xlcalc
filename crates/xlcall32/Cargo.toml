@@ -9,3 +9,6 @@ publish = false
 [lib]
 name = "xlcall32"
 crate-type = ["cdylib"]
+
+[package.metadata.xlcalc]
+role = "abi"

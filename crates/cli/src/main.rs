@@ -1,13 +1,21 @@
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod persist;
 mod refs;
 
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::time::Instant;
 
-use xlcalc::{
-    col_to_letters, format_general, CalcMode, CellAddr, DateUnit, FillType, RecalcReport,
-    SeriesSpec, SeriesType, SheetId, Value, Workbook,
-};
+use xlcalc::Workbook;
+use xlcalc_commands::{fillseries::DateUnit, fillseries::SeriesSpec, fillseries::SeriesType};
+use xlcalc_core::address::{col_to_letters, CellAddr, SheetId};
+use xlcalc_core::number::format_general;
+use xlcalc_core::Value;
+use xlcalc_model::fillbase::FillType;
+use xlcalc_model::workbook::CalcMode;
+use xlcalc_model::workbook::RecalcReport;
 
 const HELP: &str = "\
 Cells (A1 or absolute R1C1 references, optionally Sheet2!A1 or 'My Sheet'!A1)
@@ -83,6 +91,7 @@ fn show(v: &Value) -> String {
 impl Console {
     fn sheet_name(&self, id: SheetId) -> String {
         self.wb
+            .model()
             .sheet(id)
             .map(|s| s.name.clone())
             .unwrap_or_default()
@@ -102,9 +111,9 @@ impl Console {
             .iter()
             .take(12)
             .map(|a| {
-                let mut s = format!("{}={}", self.label(*a), show(&self.wb.value(*a)));
-                if let Some(fid) = self.wb.formula_at(*a) {
-                    if let Some(rect) = self.wb.formula(fid).spill {
+                let mut s = format!("{}={}", self.label(*a), show(&self.wb.book().value(*a)));
+                if let Some(fid) = self.wb.model().formula_at(*a) {
+                    if let Some(rect) = self.wb.model().formula(fid).spill {
                         s.push_str(&format!(" (spills {})", rect.a1()));
                     }
                 }
@@ -134,26 +143,29 @@ impl Console {
     }
 
     fn describe(&self, a: CellAddr) {
-        let v = self.wb.value(a);
+        let v = self.wb.book().value(a);
         let kind = v.type_name();
-        match self.wb.formula_text(a) {
+        match self.wb.book().formula_text(a) {
             Some(f) => println!("  {}: {} = {} ({kind})", self.label(a), f, show(&v)),
             None => println!("  {}: {} ({kind})", self.label(a), show(&v)),
         }
-        let fmt = self.wb.number_format(a);
+        let fmt = self.wb.model().number_format(a);
         if !fmt.eq_ignore_ascii_case("general") {
-            println!("  format {fmt}: shown as {}", self.wb.display_text(a));
+            println!(
+                "  format {fmt}: shown as {}",
+                self.wb.book().display_text(a)
+            );
         }
-        if let Some(fid) = self.wb.formula_at(a) {
-            let f = self.wb.formula(fid);
+        if let Some(fid) = self.wb.model().formula_at(a) {
+            let f = self.wb.model().formula(fid);
             if let (Some(rect), Value::Array(arr)) = (f.spill, &f.value) {
                 println!("  spills {} ({}×{})", rect.a1(), arr.rows, arr.cols);
             }
-            let p = self.wb.precedents(a);
+            let p = self.wb.model().precedents(a);
             if !p.is_empty() {
                 println!("  precedents: {}", p.join(", "));
             }
-        } else if let Some(anchor) = self.wb.spill_anchor(a) {
+        } else if let Some(anchor) = self.wb.model().spill_anchor(a) {
             println!("  spilled from {}", self.label(anchor));
         }
         let d: Vec<String> = self
@@ -168,7 +180,7 @@ impl Console {
     }
 
     fn grid(&self, arg: Option<&str>) {
-        let sh = self.wb.sheet(self.sheet).unwrap();
+        let sh = self.wb.model().sheet(self.sheet).unwrap();
         let rect = match arg {
             Some(r) => match refs::range(&self.wb, r, self.sheet) {
                 Some((_, rect)) => rect,
@@ -178,17 +190,17 @@ impl Console {
                 let Some(used) = sh.used_bounds() else {
                     return println!("  (empty sheet)");
                 };
-                xlcalc::Rect::new(0, 0, used.r1.min(39), used.c1.min(11))
+                xlcalc_core::address::Rect::new(0, 0, used.r1.min(39), used.c1.min(11))
             }
         };
-        let rect = xlcalc::Rect::new(
+        let rect = xlcalc_core::address::Rect::new(
             rect.r0,
             rect.c0,
             rect.r1.min(rect.r0 + 199),
             rect.c1.min(rect.c0 + 25),
         );
         let cell = |r: u32, c: u32| {
-            let s = show(&self.wb.value(CellAddr::new(self.sheet, r, c)));
+            let s = show(&self.wb.book().value(CellAddr::new(self.sheet, r, c)));
             if s.chars().count() > 12 {
                 format!("{}…", s.chars().take(11).collect::<String>())
             } else {
@@ -211,7 +223,7 @@ impl Console {
 
     fn bench(&mut self, n: u32) {
         let mut wb = Workbook::new();
-        let s = wb.sheet_at(0).id;
+        let s = wb.model().sheet_at(0).id;
         wb.set_mode(CalcMode::Manual);
         let t0 = Instant::now();
         wb.set_input(CellAddr::new(s, 0, 0), "1").unwrap();
@@ -235,7 +247,7 @@ impl Console {
             build,
             rep.evaluations,
             recalc,
-            show(&wb.value(CellAddr::new(s, n - 1, 0)))
+            show(&wb.book().value(CellAddr::new(s, n - 1, 0)))
         );
     }
 
@@ -252,7 +264,7 @@ impl Console {
             );
         };
         let mut wb = Workbook::new();
-        let s = wb.sheet_at(0).id;
+        let s = wb.model().sheet_at(0).id;
         let a = |r: u32, c: u32| CellAddr::new(s, r, c);
         wb.set_mode(CalcMode::Manual);
         for r in 0..n {
@@ -276,18 +288,18 @@ impl Console {
             nf * 6.0,
             &mut || wb.full_recalc(),
         );
-        wb.set_threads(1);
+        wb.settings_edit(|e| e.set_threads(1));
         time("  …the same on one thread", nf * 6.0, &mut || {
             wb.full_recalc()
         });
-        wb.set_threads(0);
+        wb.settings_edit(|e| e.set_threads(0));
         time(
             "change A1 (fan-out to B1 and the aggregates)",
             nf * 5.0,
             &mut || wb.set_input(a(0, 0), "7").unwrap(),
         );
         let mut wb2 = Workbook::new();
-        let s2 = wb2.sheet_at(0).id;
+        let s2 = wb2.model().sheet_at(0).id;
         wb2.set_mode(CalcMode::Manual);
         wb2.set_value(CellAddr::new(s2, 0, 0), Value::Number(1.0));
         for r in 1..n {
@@ -303,7 +315,7 @@ impl Console {
 
         let m = (n / 10).max(1);
         let mut wb4 = Workbook::new();
-        let s4 = wb4.sheet_at(0).id;
+        let s4 = wb4.model().sheet_at(0).id;
         wb4.set_mode(CalcMode::Manual);
         for r in 0..200 {
             wb4.set_value(CellAddr::new(s4, r, 0), Value::Number(r as f64));
@@ -321,13 +333,13 @@ impl Console {
             m as f64 * 200.0,
             &mut || wb4.full_recalc(),
         );
-        wb4.set_threads(1);
+        wb4.settings_edit(|e| e.set_threads(1));
         time("  …the same on one thread", m as f64 * 200.0, &mut || {
             wb4.full_recalc()
         });
         let t = Instant::now();
         let mut wb3 = Workbook::new();
-        let s3 = wb3.sheet_at(0).id;
+        let s3 = wb3.model().sheet_at(0).id;
         wb3.set_mode(CalcMode::Manual);
         for r in 0..n {
             wb3.set_formula(CellAddr::new(s3, r, 0), &format!("=ROW()*{}", r % 7))
@@ -364,10 +376,10 @@ impl Console {
                 };
                 println!(
                     "  calculation mode: {}",
-                    if self.wb.is_semiautomatic() {
+                    if self.wb.model().is_semiautomatic() {
                         "semiautomatic (automatic except data tables)".to_string()
                     } else {
-                        format!("{:?}", self.wb.settings().mode).to_lowercase()
+                        format!("{:?}", self.wb.model().settings().mode).to_lowercase()
                     }
                 );
                 if !rest.is_empty() {
@@ -379,7 +391,7 @@ impl Console {
                 let on = match parts.next().map(str::to_ascii_lowercase).as_deref() {
                     Some("on") => true,
                     Some("off") => false,
-                    None => self.wb.settings().iteration,
+                    None => self.wb.model().settings().iteration,
                     _ => return self.usage("iter [on|off] [max iterations] [max change]"),
                 };
                 let (n, x) = (parts.next(), parts.next());
@@ -391,7 +403,7 @@ impl Console {
                     return self.usage("iter [on|off] [max iterations] [max change]");
                 }
                 self.wb.set_iteration(on, n.flatten(), x.flatten());
-                let s = self.wb.settings();
+                let s = self.wb.model().settings();
                 println!(
                     "  iteration {} (max {} iterations, max change {})",
                     if s.iteration { "on" } else { "off" },
@@ -403,7 +415,7 @@ impl Console {
                 if rest.is_empty() {
                     return self.usage("sheet NAME   (switches to it, creating it if needed)");
                 }
-                let id = match self.wb.sheet_by_name(rest) {
+                let id = match self.wb.model().sheet_by_name(rest) {
                     Some(s) => s.id,
                     None => match self.wb.add_sheet(rest) {
                         Ok(id) => id,
@@ -432,14 +444,14 @@ impl Console {
                         None => (rest.trim(), ""),
                     }
                 };
-                let Some(id) = self.wb.sheet_by_name(name).map(|s| s.id) else {
+                let Some(id) = self.wb.model().sheet_by_name(name).map(|s| s.id) else {
                     println!("  no sheet {name}");
                     return true;
                 };
                 let before = if tail.is_empty() || lower == "rename" {
                     None
                 } else {
-                    match self.wb.sheet_by_name(tail) {
+                    match self.wb.model().sheet_by_name(tail) {
                         Some(s) => Some(s.id),
                         None => {
                             println!("  no sheet {tail}");
@@ -459,15 +471,15 @@ impl Console {
                 };
                 match r {
                     Ok(_) => {
-                        if self.wb.sheet(self.sheet).is_none() {
-                            self.sheet = self.wb.sheet_at(0).id;
+                        if self.wb.model().sheet(self.sheet).is_none() {
+                            self.sheet = self.wb.model().sheet_at(0).id;
                         }
                     }
                     Err(e) => println!("  {e}"),
                 }
             }
             "sheets" => {
-                for s in self.wb.sheets() {
+                for s in self.wb.model().sheets() {
                     println!(
                         "  {}{}",
                         s.name,
@@ -485,7 +497,7 @@ impl Console {
                     Err(e) => println!("  {e}"),
                 },
                 None if rest.is_empty() => {
-                    let mut names: Vec<_> = self.wb.names().iter().collect();
+                    let mut names: Vec<_> = self.wb.model().names().iter().collect();
                     names.sort_by_key(|d| d.name.to_uppercase());
                     if names.is_empty() {
                         println!("  (no names; define one with: name NAME =formula)");
@@ -551,7 +563,7 @@ impl Console {
                         _ => return self.usage("insert|delete rows N [count]"),
                     }
                 } else if kind.starts_with("col") {
-                    match xlcalc::letters_to_col(at) {
+                    match xlcalc_core::address::letters_to_col(at) {
                         Some(c) => {
                             if insert {
                                 self.wb.insert_cols(self.sheet, c, count)
@@ -647,7 +659,7 @@ impl Console {
                     }
                 }
                 let t = Instant::now();
-                match self.wb.data_series(s, rect, &spec) {
+                match xlcalc_commands::fillseries::data_series(&mut self.wb, s, rect, &spec) {
                     Ok(r) => self.report(&r, t.elapsed()),
                     Err(e) => println!("  {e}"),
                 }
@@ -655,7 +667,7 @@ impl Console {
             "sort" => {
                 let mut p = rest.split_whitespace();
                 let range = p.next().unwrap_or("");
-                let mut spec = xlcalc::SortSpec::default();
+                let mut spec = xlcalc::edit::sort::SortSpec::default();
                 for w in p {
                     match w.to_ascii_lowercase().as_str() {
                         "header" => spec.header = true,
@@ -667,7 +679,7 @@ impl Console {
                             }
                         }
                         n => match n.parse::<u32>() {
-                            Ok(i) if i >= 1 => spec.keys.push(xlcalc::SortKey {
+                            Ok(i) if i >= 1 => spec.keys.push(xlcalc::edit::sort::SortKey {
                                 index: i - 1,
                                 descending: false,
                                 color: None,
@@ -681,10 +693,12 @@ impl Console {
                 }
                 let t = Instant::now();
                 match refs::range(&self.wb, range, self.sheet) {
-                    Some((sh, rect)) => match self.wb.sort_range(sh, rect, &spec) {
-                        Ok(r) => self.report(&r, t.elapsed()),
-                        Err(e) => println!("  {e}"),
-                    },
+                    Some((sh, rect)) => {
+                        match xlcalc::edit::sort::sort_range(&mut self.wb, sh, rect, &spec) {
+                            Ok(r) => self.report(&r, t.elapsed()),
+                            Err(e) => println!("  {e}"),
+                        }
+                    }
                     None => return self.usage("sort A1:C10 2 desc 1 [header] [cols] [matchcase]"),
                 }
             }
@@ -694,7 +708,7 @@ impl Console {
                 if words.len() < 3 {
                     return self.usage(USAGE);
                 }
-                let mut spec = xlcalc::ReplaceSpec {
+                let mut spec = xlcalc_commands::replace::ReplaceSpec {
                     what: words[1].clone(),
                     with: words[2].clone(),
                     ..Default::default()
@@ -709,10 +723,13 @@ impl Console {
                 }
                 let t = Instant::now();
                 match refs::range(&self.wb, &words[0], self.sheet) {
-                    Some((sh, rect)) => match self.wb.replace_range(sh, rect, &spec) {
-                        Ok(r) => self.report(&r, t.elapsed()),
-                        Err(e) => println!("  {e}"),
-                    },
+                    Some((sh, rect)) => {
+                        match xlcalc_commands::replace::replace_range(&mut self.wb, sh, rect, &spec)
+                        {
+                            Ok(r) => self.report(&r, t.elapsed()),
+                            Err(e) => println!("  {e}"),
+                        }
+                    }
                     None => return self.usage(USAGE),
                 }
             }
@@ -722,7 +739,7 @@ impl Console {
                 let Some(range) = words.next() else {
                     return self.usage(USAGE);
                 };
-                let mut spec = xlcalc::DedupSpec::default();
+                let mut spec = xlcalc::edit::dedup::DedupSpec::default();
                 for w in words {
                     if w.eq_ignore_ascii_case("header") {
                         spec.header = true;
@@ -734,15 +751,18 @@ impl Console {
                 }
                 let t = Instant::now();
                 match refs::range(&self.wb, range, self.sheet) {
-                    Some((sh, rect)) => match self.wb.remove_duplicates(sh, rect, &spec) {
-                        Ok(r) => self.report(&r, t.elapsed()),
-                        Err(e) => println!("  {e}"),
-                    },
+                    Some((sh, rect)) => {
+                        match xlcalc::edit::dedup::remove_duplicates(&mut self.wb, sh, rect, &spec)
+                        {
+                            Ok(r) => self.report(&r, t.elapsed()),
+                            Err(e) => println!("  {e}"),
+                        }
+                    }
                     None => return self.usage(USAGE),
                 }
             }
             "paste" => {
-                use xlcalc::{PasteOp, PasteSpecial, PasteWhat};
+                use xlcalc_model::pastespecial::{PasteOp, PasteSpecial, PasteWhat};
                 let mut p = rest.split_whitespace();
                 let (from, to) = (p.next().unwrap_or(""), p.next().unwrap_or(""));
                 let mut spec = PasteSpecial::default();
@@ -795,7 +815,7 @@ impl Console {
                     }
                     "" => println!(
                         "  precision as displayed: {}",
-                        if self.wb.precision_as_displayed() {
+                        if self.wb.model().precision_as_displayed() {
                             "on"
                         } else {
                             "off"
@@ -810,7 +830,7 @@ impl Console {
                 match refs::range(&self.wb, range, self.sheet) {
                     Some((s, rect)) => match self.wb.add_table(name, s, rect) {
                         Ok(r) => {
-                            let t = self.wb.table_by_name(name).unwrap();
+                            let t = self.wb.model().table_by_name(name).unwrap();
                             println!(
                                 "  table {} on {} with columns: {}",
                                 t.name,
@@ -899,7 +919,7 @@ impl Console {
                 }
             }
             "tables" => {
-                for t in self.wb.tables() {
+                for t in self.wb.model().tables() {
                     println!(
                         "  {} {}!{} [{}]{}",
                         t.name,
@@ -931,17 +951,17 @@ impl Console {
                 }) {
                 Ok(wb) => {
                     self.wb = wb;
-                    self.sheet = self.wb.sheet_at(0).id;
+                    self.sheet = self.wb.model().sheet_at(0).id;
                     println!(
                         "  loaded {rest}: {} sheets, {} formulas",
-                        self.wb.sheet_count(),
+                        self.wb.model().sheet_count(),
                         self.wb.formula_count()
                     );
                 }
                 Err(e) => println!("  {e}"),
             },
             "functions" => {
-                let names = xlcalc::function_names();
+                let names = xlcalc_formula::meta::names();
                 println!("  {} functions:", names.len());
                 for chunk in names.chunks(8) {
                     println!("    {}", chunk.join("  "));
@@ -953,7 +973,7 @@ impl Console {
             "bench" => self.bench(rest.parse().unwrap_or(10_000).max(2)),
             "perf" => self.perf(rest.parse().unwrap_or(100_000).max(10)),
             "show" => self.grid((!rest.is_empty()).then_some(rest)),
-            "used" => match self.wb.used_range(self.sheet) {
+            "used" => match self.wb.model().used_range(self.sheet) {
                 Some(r) => println!("  {}", r.a1()),
                 None => println!("  (empty sheet)"),
             },
@@ -970,7 +990,7 @@ impl Console {
                 ) else {
                     return self.usage(usage);
                 };
-                match self.wb.goal_seek(target, goal, changing) {
+                match xlcalc::edit::goalseek::goal_seek(&mut self.wb, target, goal, changing) {
                     Ok(found) => {
                         println!(
                             "  goal seek {}: {} = {}, {} = {}",
@@ -980,9 +1000,9 @@ impl Console {
                                 "did not converge"
                             },
                             self.label(changing),
-                            self.wb.display_text(changing),
+                            self.wb.book().display_text(changing),
                             self.label(target),
-                            self.wb.display_text(target)
+                            self.wb.book().display_text(target)
                         );
                     }
                     Err(e) => println!("  {e}"),
@@ -1052,7 +1072,7 @@ impl Console {
                 match refs::cell(&self.wb, cell, self.sheet) {
                     Some(a) => match self.wb.set_legacy_input(a, input.trim()) {
                         Ok(r) => {
-                            println!("  {}", self.wb.formula_text(a).unwrap_or_default());
+                            println!("  {}", self.wb.book().formula_text(a).unwrap_or_default());
                             self.report(&r, t.elapsed());
                         }
                         Err(e) => println!("  {e}"),
@@ -1129,8 +1149,9 @@ fn main() {
 }
 
 fn run() {
-    let wb = Workbook::new();
-    let sheet = wb.sheet_at(0).id;
+    let mut wb = Workbook::new();
+    wb.set_options_from_env();
+    let sheet = wb.model().sheet_at(0).id;
     let mut console = Console { wb, sheet };
     let interactive = io::stdin().is_terminal();
     if interactive {

@@ -3,7 +3,7 @@ use xlcalc::Workbook;
 use xlcalc_om::{flags, OmError};
 use xlcalc_variant::{ObjectId, SafeArray, VarType, Variant};
 
-use super::omsteps::{self, OmSession};
+use super::omsteps::{self, OmSession, OmSlot};
 use super::tablesteps::find_table;
 use super::{Outcome, Tally};
 
@@ -177,8 +177,8 @@ fn rowstate(s: &mut OmSession, step: &J) -> Result<RowState, OmError> {
     Ok((hr, hc, filter, lv))
 }
 
-pub fn selinfo(om: &mut Option<OmSession>, wb: &mut Workbook) {
-    let session = om.get_or_insert_with(|| OmSession::new(wb));
+pub fn selinfo(om: &mut OmSlot<'_>, wb: &mut Workbook) {
+    let session = om.session(wb);
     session
         .with(wb, |s| {
             let wbk = s.workbook()?;
@@ -196,7 +196,7 @@ pub fn selinfo(om: &mut Option<OmSession>, wb: &mut Workbook) {
 }
 
 pub fn run(
-    om: &mut Option<OmSession>,
+    om: &mut OmSlot<'_>,
     wb: &mut Workbook,
     op: &str,
     step: &J,
@@ -204,7 +204,7 @@ pub fn run(
     n: usize,
     tally: &mut Tally,
 ) -> bool {
-    let session = om.get_or_insert_with(|| OmSession::new(wb));
+    let session = om.session(wb);
     let on = |v: bool| Variant::Bool(v);
     let err: Option<String> = match op {
         "hide_rows" | "unhide_rows" | "hide_cols" | "unhide_cols" => session

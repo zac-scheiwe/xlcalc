@@ -22,7 +22,7 @@ pub fn run(wb: &mut Workbook, op: &str, step: &J, rec: &J, n: usize, tally: &mut
         "group_rows" | "ungroup_rows" | "outline_show" => {
             let Some(sid) = step["sheet"]
                 .as_str()
-                .and_then(|n| wb.sheet_by_name(n.trim_matches('\'')))
+                .and_then(|n| wb.model().sheet_by_name(n.trim_matches('\'')))
                 .map(|s| s.id)
             else {
                 verdict(tally, Some("no such sheet".into()));

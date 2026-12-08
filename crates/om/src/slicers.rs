@@ -1,5 +1,5 @@
-use xlcalc::slicer::SlicerError;
-use xlcalc::SheetId;
+use xlcalc_core::address::SheetId;
+use xlcalc_model::workbook::slicer_data::SlicerError;
 use xlcalc_variant::Variant;
 
 use crate::app::{unsupported, Application, BookId, Object};
@@ -61,7 +61,7 @@ const DEFAULT_RECT: [f64; 4] = [642.5, 240.0, 144.0, 206.249_763_779_527_57];
 const TIMELINE_RECT: [f64; 4] = [583.5, 290.0, 262.5, 108.0];
 
 fn emu(points: f64) -> i64 {
-    (points * xlcalc::drawing::EMU_PT) as i64
+    (points * xlcalc_model::drawing::EMU_PT) as i64
 }
 
 fn not_impl() -> OmError {
@@ -117,9 +117,14 @@ impl Application<'_> {
         Ok(style)
     }
 
-    fn slc_of(&self, b: BookId, i: usize) -> Result<xlcalc::slicer::SlicerCache, OmError> {
+    fn slc_of(
+        &self,
+        b: BookId,
+        i: usize,
+    ) -> Result<xlcalc_model::workbook::slicer_data::SlicerCache, OmError> {
         self.book(b)?
             .wb
+            .doc()
             .slicer_caches()
             .get(i)
             .cloned()
@@ -129,15 +134,17 @@ impl Application<'_> {
     fn slicer_geometry(&self, b: BookId, i: usize, j: usize) -> Result<[f64; 4], OmError> {
         let wb = &self.book(b)?.wb;
         let s = wb
+            .doc()
             .slicer_caches()
             .get(i)
             .and_then(|c| c.slicers.get(j))
             .ok_or_else(OmError::object_required)?;
         let sh = wb
+            .doc()
             .drawing(s.sheet)
             .and_then(|d| d.get(s.shape))
             .ok_or_else(OmError::object_required)?;
-        let r = wb.shape_rect_emu(s.sheet, &sh.pos);
+        let r = wb.model().shape_rect_emu(s.sheet, &sh.pos);
         let pt = |v: i64| v as f64 / 12700.0;
         Ok([pt(r.0), pt(r.1), pt(r.2), pt(r.3)])
     }
@@ -152,11 +159,12 @@ impl Application<'_> {
     ) -> Result<(), OmError> {
         let mut g = self
             .slicer_geometry(b, i, j)?
-            .map(xlcalc::drawing::pt_to_emu);
+            .map(xlcalc_model::drawing::pt_to_emu);
         g[k] = emu(v);
         let wb = &mut self.book_mut(b)?.wb;
-        let s = wb.slicer_caches()[i].slicers[j].clone();
-        wb.set_shape_rect(s.sheet, s.shape, (g[0], g[1], g[2], g[3]));
+        let s = wb.doc().slicer_caches()[i].slicers[j].clone();
+        wb.own_mut()?
+            .set_shape_rect(s.sheet, s.shape, (g[0], g[1], g[2], g[3]));
         Ok(())
     }
 
@@ -184,8 +192,8 @@ impl Application<'_> {
             },
             SlicerPart::Items(i, visible) => {
                 self.slc_of(b, *i)?;
-                let off = self.book(b)?.wb.slicer_off(*i);
-                let mut names = self.book(b)?.wb.slicer_items(*i);
+                let off = self.book(b)?.wb.model().slicer_off(*i);
+                let mut names = xlcalc_pivot::slicer::slicer_items(self.book(b)?.wb.read(), *i);
                 if *visible {
                     names.retain(|n| !off.iter().any(|o| o.to_lowercase() == n.to_lowercase()));
                 }
@@ -208,7 +216,7 @@ impl Application<'_> {
             }
             SlicerPart::Item(i, name) => {
                 self.slc_of(b, *i)?;
-                let off = self.book(b)?.wb.slicer_off(*i);
+                let off = self.book(b)?.wb.model().slicer_off(*i);
                 let on = !off.iter().any(|o| o.to_lowercase() == name.to_lowercase());
                 match (m.name, put) {
                     ("Name" | "Caption" | "Value" | "SourceNameStandard", false) => {
@@ -222,19 +230,20 @@ impl Application<'_> {
                         Err(invalid())
                     }
                     ("HasData", false) => Ok(Variant::Bool(
-                        self.book(b)?
-                            .wb
-                            .slicer_items_data(*i)
+                        xlcalc_pivot::slicer::slicer_items_data(self.book(b)?.wb.read(), *i)
                             .iter()
                             .any(|(n, d)| *d && n == name),
                     )),
                     ("Selected", false) => Ok(Variant::Bool(on)),
                     ("Selected", true) => {
                         let v = crate::chartparts::put_bool(a)?;
-                        self.book_mut(b)?
-                            .wb
-                            .slicer_select(*i, name, v)
-                            .map_err(edit_error)?;
+                        xlcalc_commands::slicer::slicer_select(
+                            self.book_mut(b)?.wb.own_mut()?,
+                            *i,
+                            name,
+                            v,
+                        )
+                        .map_err(edit_error)?;
                         Ok(Variant::Empty)
                     }
                     ("Parent", false) => Ok(self.alloc(Object::Slicer(b, SlicerPart::Cache(*i)))),
@@ -277,6 +286,7 @@ impl Application<'_> {
         let names: Vec<String> = self
             .book(b)?
             .wb
+            .doc()
             .slicer_caches()
             .iter()
             .map(|c| c.name.clone())
@@ -316,14 +326,15 @@ impl Application<'_> {
                 };
                 let wb = &mut self.book_mut(b)?.wb;
                 let i = if timeline && pivot {
-                    wb.timeline_cache_add(&table, &field).map_err(|e| match e {
-                        SlicerError::AppDefined => {
-                            OmError::app_defined_with("This slicer cache already exists")
-                        }
-                        e => from_err(e),
-                    })?
+                    xlcalc_commands::slicer::timeline_cache_add(wb.own_mut()?, &table, &field)
+                        .map_err(|e| match e {
+                            SlicerError::AppDefined => {
+                                OmError::app_defined_with("This slicer cache already exists")
+                            }
+                            e => from_err(e),
+                        })?
                 } else {
-                    wb.slicer_cache_add(&table, &field, pivot)
+                    xlcalc_commands::slicer::slicer_cache_add(wb.own_mut()?, &table, &field, pivot)
                         .map_err(from_err)?
                 };
                 Ok(self.alloc(Object::Slicer(b, SlicerPart::Cache(i))))
@@ -357,6 +368,7 @@ impl Application<'_> {
                 let taken = self
                     .book(b)?
                     .wb
+                    .doc()
                     .slicer_caches()
                     .iter()
                     .enumerate()
@@ -364,7 +376,13 @@ impl Application<'_> {
                 if !ok || taken {
                     return Err(invalid());
                 }
-                if let Some(x) = self.book_mut(b)?.wb.slicer_cache_mut(i) {
+                if let Some(x) = self
+                    .book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .doc_mut()
+                    .slicer_cache_mut(i)
+                {
                     x.name = n;
                 }
                 Ok(Variant::Empty)
@@ -385,18 +403,18 @@ impl Application<'_> {
                     return Err(OmError::exception(0x8000_FFFF_u32 as i32, None));
                 }
                 let wb = &mut self.book_mut(b)?.wb;
-                if let Some(x) = wb.slicer_cache_mut(i) {
+                if let Some(x) = wb.own_mut()?.doc_mut().slicer_cache_mut(i) {
                     x.show_all = v;
                 }
-                wb.slicer_reload(i);
+                wb.own_mut()?.doc_mut().slicer_reload(i);
                 Ok(Variant::Empty)
             }
             ("FilterCleared", false) if c.timeline.is_some() => Ok(Variant::Bool(
                 c.timeline.as_ref().is_some_and(|t| t.range.is_none()),
             )),
-            ("FilterCleared", false) => {
-                Ok(Variant::Bool(self.book(b)?.wb.slicer_off(i).is_empty()))
-            }
+            ("FilterCleared", false) => Ok(Variant::Bool(
+                self.book(b)?.wb.model().slicer_off(i).is_empty(),
+            )),
             ("TimelineState", false) if c.timeline.is_some() => {
                 Ok(self.alloc(Object::Slicer(b, SlicerPart::Timeline(i))))
             }
@@ -405,22 +423,22 @@ impl Application<'_> {
                 Ok(self.alloc(Object::Slicer(b, SlicerPart::PivotTables(i))))
             }
             ("ClearDateFilter", _) if c.timeline.is_some() => {
-                self.book_mut(b)?.wb.timeline_clear(i);
+                xlcalc_commands::slicer::timeline_clear(self.book_mut(b)?.wb.own_mut()?, i);
                 Ok(Variant::Empty)
             }
             ("ClearManualFilter", _) if c.timeline.is_some() => Ok(Variant::Empty),
             ("ClearAllFilters", _) if c.timeline.is_some() => {
-                self.book_mut(b)?.wb.timeline_clear(i);
+                xlcalc_commands::slicer::timeline_clear(self.book_mut(b)?.wb.own_mut()?, i);
                 Ok(Variant::Empty)
             }
             ("SortUsingCustomLists", false) => Ok(Variant::Bool(c.custom_lists)),
             ("SortUsingCustomLists", true) => {
                 let v = crate::chartparts::put_bool(a)?;
                 let wb = &mut self.book_mut(b)?.wb;
-                if let Some(x) = wb.slicer_cache_mut(i) {
+                if let Some(x) = wb.own_mut()?.doc_mut().slicer_cache_mut(i) {
                     x.custom_lists = v;
                 }
-                wb.slicer_reload(i);
+                wb.own_mut()?.doc_mut().slicer_reload(i);
                 Ok(Variant::Empty)
             }
             ("SortItems", false) => Ok(Variant::I4(c.sort)),
@@ -430,10 +448,10 @@ impl Application<'_> {
                     return Err(invalid());
                 }
                 let wb = &mut self.book_mut(b)?.wb;
-                if let Some(x) = wb.slicer_cache_mut(i) {
+                if let Some(x) = wb.own_mut()?.doc_mut().slicer_cache_mut(i) {
                     x.sort = v;
                 }
-                wb.slicer_reload(i);
+                wb.own_mut()?.doc_mut().slicer_reload(i);
                 Ok(Variant::Empty)
             }
             ("CrossFilterType", false) => Ok(Variant::I4(c.cross)),
@@ -443,16 +461,22 @@ impl Application<'_> {
                     return Err(invalid());
                 }
                 let wb = &mut self.book_mut(b)?.wb;
-                if let Some(x) = wb.slicer_cache_mut(i) {
+                if let Some(x) = wb.own_mut()?.doc_mut().slicer_cache_mut(i) {
                     x.cross = v;
                 }
-                wb.slicer_reload(i);
+                wb.own_mut()?.doc_mut().slicer_reload(i);
                 Ok(Variant::Empty)
             }
             ("RequireManualUpdate", false) => Ok(Variant::Bool(c.manual)),
             ("RequireManualUpdate", true) => {
                 let v = crate::chartparts::put_bool(a)?;
-                if let Some(x) = self.book_mut(b)?.wb.slicer_cache_mut(i) {
+                if let Some(x) = self
+                    .book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .doc_mut()
+                    .slicer_cache_mut(i)
+                {
                     x.manual = v;
                 }
                 Ok(Variant::Empty)
@@ -461,6 +485,7 @@ impl Application<'_> {
             ("ListObject", false) => {
                 let wb = &self.book(b)?.wb;
                 let id = wb
+                    .model()
                     .table_by_name(&c.table)
                     .ok_or_else(OmError::object_required)?
                     .id;
@@ -474,7 +499,8 @@ impl Application<'_> {
             }
             ("Slicers", false) => Ok(self.alloc(Object::Slicer(b, SlicerPart::Slicers(i)))),
             ("ClearManualFilter" | "ClearAllFilters", _) => {
-                self.book_mut(b)?.wb.slicer_clear(i).map_err(edit_error)?;
+                xlcalc_commands::slicer::slicer_clear(self.book_mut(b)?.wb.own_mut()?, i)
+                    .map_err(edit_error)?;
                 Ok(Variant::Empty)
             }
             ("Delete", _) => {
@@ -484,7 +510,7 @@ impl Application<'_> {
                         return Err(OmError::app_defined());
                     }
                 }
-                self.book_mut(b)?.wb.slicer_cache_delete(i);
+                xlcalc_commands::slicer::slicer_cache_delete(self.book_mut(b)?.wb.own_mut()?, i);
                 Ok(Variant::Empty)
             }
             ("Parent", false) => Ok(self.alloc(Object::Workbook(b))),
@@ -521,17 +547,25 @@ impl Application<'_> {
                 rect[slot] = x;
             }
         }
-        let j = self
-            .book_mut(b)?
-            .wb
-            .slicer_add(i, sheet, name.as_deref(), caption.as_deref(), rect)
-            .map_err(from_err)?;
+        let j = xlcalc_commands::slicer::slicer_add(
+            self.book_mut(b)?.wb.own_mut()?,
+            i,
+            sheet,
+            name.as_deref(),
+            caption.as_deref(),
+            rect,
+        )
+        .map_err(from_err)?;
         Ok(self.alloc(Object::Slicer(b, SlicerPart::Slicer(i, j))))
     }
 
-    fn slicer_held(&self, b: BookId, s: &xlcalc::slicer::Slicer) -> Result<bool, OmError> {
+    fn slicer_held(
+        &self,
+        b: BookId,
+        s: &xlcalc_model::workbook::slicer_data::Slicer,
+    ) -> Result<bool, OmError> {
         let prot = self.sheet_prot(b, s.sheet);
-        Ok(prot.contents && prot.objects && self.book(b)?.wb.slicer_locked(s))
+        Ok(prot.contents && prot.objects && self.book(b)?.wb.doc().slicer_locked(s))
     }
 
     fn slicer_gate_refusal(name: &str, put: bool) -> Option<OmError> {
@@ -601,6 +635,8 @@ impl Application<'_> {
                 };
                 self.book_mut(b)?
                     .wb
+                    .own_mut()?
+                    .doc_mut()
                     .slicer_rename(i, j, &n)
                     .map_err(from_err)?;
                 Ok(Variant::Empty)
@@ -636,11 +672,16 @@ impl Application<'_> {
                 self.edit_slicer(b, i, j, |x| x.header = v);
                 Ok(Variant::Empty)
             }
-            ("Locked", false) => Ok(Variant::Bool(self.book(b)?.wb.slicer_locked(&s))),
+            ("Locked", false) => Ok(Variant::Bool(self.book(b)?.wb.doc().slicer_locked(&s))),
             ("Locked", true) => {
                 let v = crate::chartparts::put_bool(a)?;
                 let wb = &mut self.book_mut(b)?.wb;
-                if let Some(sh) = wb.drawing_mut(s.sheet).get_mut(s.shape) {
+                if let Some(sh) = wb
+                    .own_mut()?
+                    .doc_mut()
+                    .drawing_mut(s.sheet)
+                    .get_mut(s.shape)
+                {
                     sh.locked = v;
                 }
                 Ok(Variant::Empty)
@@ -653,19 +694,24 @@ impl Application<'_> {
             }
 
             ("ColumnWidth", false) => {
-                let w = self.book(b)?.wb.slicer_item_width(i, j);
+                let w = xlcalc_pivot::slicer::slicer_item_width(self.book(b)?.wb.read(), i, j);
                 let w = w.ok_or_else(OmError::object_required)?;
-                Ok(Variant::R8(w as f64 / xlcalc::drawing::EMU_PT))
+                Ok(Variant::R8(w as f64 / xlcalc_model::drawing::EMU_PT))
             }
             ("ColumnWidth", true) => {
                 let w = emu(crate::controls::put_num(a)?);
                 if w < 0 {
                     return Err(OmError::app_defined());
                 }
-                self.book_mut(b)?.wb.slicer_set_item_width(i, j, w);
+                xlcalc_commands::slicer::slicer_set_item_width(
+                    self.book_mut(b)?.wb.own_mut()?,
+                    i,
+                    j,
+                    w,
+                );
                 Ok(Variant::Empty)
             }
-            ("RowHeight", false) => Ok(Variant::R8(s.row_h as f64 / xlcalc::drawing::EMU_PT)),
+            ("RowHeight", false) => Ok(Variant::R8(s.row_h as f64 / xlcalc_model::drawing::EMU_PT)),
             ("RowHeight", true) => {
                 let h = emu(crate::controls::put_num(a)?);
                 if !(0..=i64::from(u32::MAX)).contains(&h) {
@@ -704,7 +750,7 @@ impl Application<'_> {
                 kind: DrawKind::Shape,
             }))),
             ("Delete", _) => {
-                self.book_mut(b)?.wb.slicer_delete(i, j);
+                xlcalc_commands::slicer::slicer_delete(self.book_mut(b)?.wb.own_mut()?, i, j);
                 Ok(Variant::Empty)
             }
             ("Parent", false) => Ok(self.sheet_object(b, s.sheet)),
@@ -739,7 +785,12 @@ impl Application<'_> {
                     Some(Variant::I4(x)) => Some(f64::from(*x)),
                     _ => None,
                 };
-                let r = self.book_mut(b)?.wb.timeline_set(i, num(0), num(1));
+                let r = xlcalc_commands::slicer::timeline_set(
+                    self.book_mut(b)?.wb.own_mut()?,
+                    i,
+                    num(0),
+                    num(1),
+                );
                 Ok(Variant::I4(r))
             }
             "Parent" => Ok(self.alloc(Object::Slicer(b, SlicerPart::Cache(i)))),
@@ -769,7 +820,7 @@ impl Application<'_> {
         }
         let flag = |this: &mut Self,
                     get: bool,
-                    set: fn(&mut xlcalc::slicer::TimelineView, bool)|
+                    set: fn(&mut xlcalc_model::workbook::slicer_data::TimelineView, bool)|
          -> Result<Variant, OmError> {
             if put {
                 let v = crate::chartparts::put_bool(a)?;
@@ -844,15 +895,21 @@ impl Application<'_> {
             }
             "AddPivotTable" => {
                 let name = pivot_arg(self)?;
-                self.book_mut(b)?
-                    .wb
-                    .slicer_pivot_add(i, &name)
-                    .map_err(from_err)?;
+                xlcalc_commands::slicer::slicer_pivot_add(
+                    self.book_mut(b)?.wb.own_mut()?,
+                    i,
+                    &name,
+                )
+                .map_err(from_err)?;
                 Ok(Variant::Empty)
             }
             "RemovePivotTable" => {
                 let name = pivot_arg(self)?;
-                self.book_mut(b)?.wb.slicer_pivot_remove(i, &name);
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .doc_mut()
+                    .slicer_pivot_remove(i, &name);
                 Ok(Variant::Empty)
             }
             "Parent" => Ok(self.alloc(Object::Slicer(b, SlicerPart::Cache(i)))),
@@ -865,12 +922,12 @@ impl Application<'_> {
         b: BookId,
         i: usize,
         j: usize,
-        f: impl FnOnce(&mut xlcalc::slicer::Slicer),
+        f: impl FnOnce(&mut xlcalc_model::workbook::slicer_data::Slicer),
     ) {
         if let Some(s) = self
             .book_mut(b)
             .ok()
-            .and_then(|x| x.wb.slicer_cache_mut(i))
+            .and_then(|x| x.wb.own_mut().ok()?.doc_mut().slicer_cache_mut(i))
             .and_then(|c| c.slicers.get_mut(j))
         {
             f(s);

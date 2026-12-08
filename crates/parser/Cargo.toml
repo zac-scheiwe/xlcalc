@@ -1,0 +1,11 @@
+[package]
+name = "xlcalc-parser"
+description = "Formula parser and printer of the xlcalc engine: text to syntax tree and back"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+xlcalc-core.workspace = true
+xlcalc-stack.workspace = true

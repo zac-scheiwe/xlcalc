@@ -1,4 +1,5 @@
-use xlcalc::{Rect, Workbook};
+use xlcalc::Workbook;
+use xlcalc_core::address::Rect;
 use xlcalc_variant::{HResult, ObjectId, Variant};
 
 use crate::app::{flags, Application, Call, DISPID_VALUE};
@@ -298,14 +299,15 @@ fn names_add_read_and_delete() {
 
 #[test]
 fn r1c1_formulas_convert_to_a1() {
+    let grid = crate::addr::Grid::default();
     use crate::range::r1c1_to_a1;
-    assert_eq!(r1c1_to_a1("=RC[-1]+1", 0, 13).unwrap(), "=M1+1");
+    assert_eq!(r1c1_to_a1(grid, "=RC[-1]+1", 0, 13).unwrap(), "=M1+1");
     assert_eq!(
-        r1c1_to_a1("=SUM(R[-1]C[-1],R2C2)", 5, 5).unwrap(),
+        r1c1_to_a1(grid, "=SUM(R[-1]C[-1],R2C2)", 5, 5).unwrap(),
         "=SUM(E5,$B$2)"
     );
     assert_eq!(
-        r1c1_to_a1("=ROUND(R1C1,0)&\"RC\"", 3, 3).unwrap(),
+        r1c1_to_a1(grid, "=ROUND(R1C1,0)&\"RC\"", 3, 3).unwrap(),
         "=ROUND($A$1,0)&\"RC\""
     );
 }
@@ -448,7 +450,7 @@ fn form_controls_follow_their_linked_cell() {
     assert_eq!(get(&mut a, cb, "Value", &[]), Variant::I4(-4146));
 
     let book = a.active_workbook().unwrap();
-    let sheet = a.engine(book).unwrap().sheet_at(0).id;
+    let sheet = a.engine(book).unwrap().model.sheet_at(0).id;
     assert_eq!(a.click_control(book, sheet, "Check Box 1").unwrap(), None);
     assert_eq!(get(&mut a, cb, "Value", &[]), Variant::R8(1.0));
     assert_eq!(get(&mut a, e1, "Value", &[]), Variant::Bool(true));
@@ -992,4 +994,49 @@ fn table_style_local_names() {
         "Timeline Style Dark 6"
     );
     assert_eq!(style_local_name("MyStyle1"), "MyStyle1");
+}
+
+#[test]
+#[ignore]
+fn timing_range_formula_over_many_cells() {
+    for (label, text) in [
+        ("=SUM(A1:B1)*2", "Formula"),
+        ("=SUM(A1:B1)*2", "Formula2"),
+        ("5", "Formula"),
+    ] {
+        let mut a = app();
+        let r = range(&mut a, "Sheet1!C1:C50000");
+        let t = std::time::Instant::now();
+        put(&mut a, r, text, Variant::Bstr(label.into()));
+        eprintln!("Range.{text} {label} over 50000 cells: {:?}", t.elapsed());
+    }
+}
+
+#[test]
+fn thread_mode_and_count_are_stored_and_turn_mtc_on() {
+    let mut a = app();
+    let root = a.handle();
+    let mtc = obj(get(&mut a, root, "MultiThreadedCalculation", &[]));
+    let auto = crate::objects::processor_count();
+    assert_eq!(get(&mut a, mtc, "ThreadMode", &[]), Variant::I4(0));
+    assert_eq!(get(&mut a, mtc, "ThreadCount", &[]), Variant::I4(auto));
+
+    put(&mut a, mtc, "Enabled", Variant::Bool(false));
+    assert_eq!(get(&mut a, mtc, "ThreadCount", &[]), Variant::I4(1));
+    put(&mut a, mtc, "ThreadMode", Variant::I4(1));
+    assert_eq!(get(&mut a, mtc, "Enabled", &[]), Variant::Bool(true));
+    assert_eq!(get(&mut a, mtc, "ThreadMode", &[]), Variant::I4(1));
+    assert_eq!(get(&mut a, mtc, "ThreadCount", &[]), Variant::I4(auto));
+
+    put(&mut a, mtc, "ThreadMode", Variant::I4(0));
+    put(&mut a, mtc, "ThreadCount", Variant::I4(3));
+    assert_eq!(get(&mut a, mtc, "ThreadMode", &[]), Variant::I4(1));
+    assert_eq!(get(&mut a, mtc, "ThreadCount", &[]), Variant::I4(3));
+    put(&mut a, mtc, "ThreadMode", Variant::I4(0));
+    assert_eq!(get(&mut a, mtc, "ThreadCount", &[]), Variant::I4(auto));
+
+    for (m, v) in [("ThreadMode", 2), ("ThreadCount", 0), ("ThreadCount", 1025)] {
+        assert!(a.invoke(mtc, m, Call::PUT, &[Variant::I4(v)], &[]).is_err());
+    }
+    assert_eq!(get(&mut a, mtc, "ThreadMode", &[]), Variant::I4(0));
 }

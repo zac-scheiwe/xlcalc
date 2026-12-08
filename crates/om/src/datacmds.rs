@@ -1,7 +1,6 @@
-use xlcalc::{
-    AdvancedFilterSpec, CellAddr, DedupSpec, Rect, SheetId, SubFunc, SubtotalSpec, TtcSpec,
-    Workbook,
-};
+use xlcalc::edit::{dedup::DedupSpec, subtotal::SubFunc, subtotal::SubtotalSpec, ttc::TtcSpec};
+use xlcalc_commands::advfilter::AdvancedFilterSpec;
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
 use xlcalc_variant::{change_type, SafeArray, VarType, Variant};
 
 use crate::app::{unsupported, Application, BookId, Object};
@@ -13,7 +12,11 @@ use crate::typelib::Member;
 
 const SEEK_FAILED: &str = "GoalSeek method of Range class failed";
 
-fn total_list(v: &Variant, lcid: u32, wb: &Workbook) -> Result<Vec<u32>, OmError> {
+fn total_list(
+    v: &Variant,
+    lcid: u32,
+    wb: xlcalc_calc::host::BookRef<'_>,
+) -> Result<Vec<u32>, OmError> {
     let items = match v {
         Variant::Array(sa) => match sa.data.as_slice() {
             [Variant::Array(row)] => row.data.iter().collect(),
@@ -35,7 +38,11 @@ fn total_list(v: &Variant, lcid: u32, wb: &Workbook) -> Result<Vec<u32>, OmError
         .collect()
 }
 
-fn field_info(sa: &SafeArray, lcid: u32, wb: &Workbook) -> Option<Vec<(u32, u32)>> {
+fn field_info(
+    sa: &SafeArray,
+    lcid: u32,
+    wb: xlcalc_calc::host::BookRef<'_>,
+) -> Option<Vec<(u32, u32)>> {
     let int = |e: &Variant| command_int(Some(e), lcid, wb).ok().flatten();
     let pair = |a: &Variant, b: &Variant| {
         let at = u32::try_from(int(a)?).ok().filter(|&n| n <= 0x7fff)?;
@@ -191,12 +198,15 @@ impl Application<'_> {
     ) -> Result<Variant, OmError> {
         let (sheet, rect) = at;
         let wb = &self.book(book)?.wb;
-        let r = Reader { wb, lcid: a.lcid };
+        let r = Reader {
+            wb: wb.read(),
+            lcid: a.lcid,
+        };
         let int = |i: usize| r.int(o.get(i)).map_err(|_| OmError::app_defined());
         let flag = |i: usize| r.flag(o.get(i)).map_err(|_| OmError::app_defined());
         let totals = match a.get(2) {
             Some(Variant::Null) => Vec::new(),
-            Some(v) => total_list(v, a.lcid, wb)?,
+            Some(v) => total_list(v, a.lcid, wb.read())?,
             None => return Err(OmError::app_defined()),
         };
         let spec = SubtotalSpec {
@@ -207,16 +217,14 @@ impl Application<'_> {
             page_breaks: flag(4)?.unwrap_or(false),
             below: flag(5)?.unwrap_or(true),
         };
-        self.book_mut(book)?
-            .wb
-            .subtotal(sheet, rect, &spec)
+        xlcalc::edit::subtotal::subtotal(self.book_mut(book)?.wb.own_mut()?, sheet, rect, &spec)
             .map_err(edit_error)?;
         Ok(Variant::Bool(true))
     }
 
     pub(crate) fn guess_header(&self, book: BookId, sheet: SheetId, rect: Rect) -> bool {
         self.book(book)
-            .is_ok_and(|b| b.wb.guess_list_header(sheet, rect, false) == Some(rect.r0))
+            .is_ok_and(|b| b.wb.read().guess_list_header(sheet, rect, false) == Some(rect.r0))
     }
 
     fn data_range_arg(&self, a: &Args, i: usize) -> Result<Option<(SheetId, Rect)>, OmError> {
@@ -298,16 +306,19 @@ impl Application<'_> {
                     && !header
                     && self
                         .book(book)
-                        .is_ok_and(|b| b.wb.guess_header_above(sheet, rect));
+                        .is_ok_and(|b| b.wb.read().guess_header_above(sheet, rect));
                 let spec = DedupSpec {
                     columns,
                     header,
                     header_above,
                 };
-                self.book_mut(book)?
-                    .wb
-                    .remove_duplicates(sheet, rect, &spec)
-                    .map_err(edit_error)?;
+                xlcalc::edit::dedup::remove_duplicates(
+                    self.book_mut(book)?.wb.own_mut()?,
+                    sheet,
+                    rect,
+                    &spec,
+                )
+                .map_err(edit_error)?;
                 Ok(Variant::Empty)
             }
             "TextToColumns" => {
@@ -319,7 +330,10 @@ impl Application<'_> {
                 let (shape, done) = self.each_call(a.lcid, operands, |app, mut o| {
                     let mut delims = app.text_delims;
                     let wb = &app.book(book)?.wb;
-                    let r = Reader { wb, lcid: a.lcid };
+                    let r = Reader {
+                        wb: wb.read(),
+                        lcid: a.lcid,
+                    };
                     o.coerce(r).map_err(|_| ttc_failed())?;
                     let spec = ttc_spec(&o, r, &mut delims).map_err(|()| ttc_failed())?;
                     app.text_delims = delims;
@@ -330,10 +344,13 @@ impl Application<'_> {
                             ..TtcSpec::default()
                         })
                     };
-                    app.book_mut(book)?
-                        .wb
-                        .text_to_columns(sheet, rect, &spec)
-                        .map_err(edit_error)?;
+                    xlcalc::edit::ttc::text_to_columns(
+                        app.book_mut(book)?.wb.own_mut()?,
+                        sheet,
+                        rect,
+                        &spec,
+                    )
+                    .map_err(edit_error)?;
                     Ok(Variant::Bool(true))
                 })?;
                 if let Some((rows, cols)) = shape {
@@ -378,20 +395,22 @@ impl Application<'_> {
                     copy_to: copy_to.filter(|_| copy),
                     unique: a.bool(3)?.unwrap_or(false),
                 };
-                let (_, copied) = self
-                    .book_mut(book)?
-                    .wb
-                    .advanced_filter(&spec)
-                    .map_err(edit_error)?;
+                let (_, copied) = xlcalc_commands::advfilter::advanced_filter(
+                    self.book_mut(book)?.wb.own_mut()?,
+                    &spec,
+                )
+                .map_err(edit_error)?;
                 self.carry_extract(book, &copied)?;
                 Ok(Variant::Bool(true))
             }
             "Consolidate" => self.consolidate(book, sheet, rect, a),
             "RemoveSubtotal" => {
-                self.book_mut(book)?
-                    .wb
-                    .remove_subtotal(sheet, rect)
-                    .map_err(edit_error)?;
+                xlcalc::edit::subtotal::remove_subtotal(
+                    self.book_mut(book)?.wb.own_mut()?,
+                    sheet,
+                    rect,
+                )
+                .map_err(edit_error)?;
                 Ok(Variant::Bool(true))
             }
             "Table" => {
@@ -407,6 +426,7 @@ impl Application<'_> {
                 }
                 self.book_mut(book)?
                     .wb
+                    .own_mut()?
                     .add_data_table(sheet, rect, cells[0], cells[1])
                     .map_err(edit_error)?;
 
@@ -430,11 +450,13 @@ impl Application<'_> {
                 }
                 let target = CellAddr::new(sheet, rect.r0, rect.c0);
                 let changing = CellAddr::new(cs, cr.r0, cr.c0);
-                let got = self
-                    .book_mut(book)?
-                    .wb
-                    .goal_seek(target, goal, changing)
-                    .map_err(edit_error)?;
+                let got = xlcalc::edit::goalseek::goal_seek(
+                    self.book_mut(book)?.wb.own_mut()?,
+                    target,
+                    goal,
+                    changing,
+                )
+                .map_err(edit_error)?;
                 Ok(Variant::Bool(got))
             }
             _ => Err(unsupported("Range", m)),

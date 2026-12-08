@@ -1,6 +1,8 @@
 #![cfg(windows)]
 
-use xlcalc::{Arg, CellAddr, FunctionHost, Value};
+use xlcalc_calc::host::{Arg, FunctionHost};
+use xlcalc_core::address::CellAddr;
+use xlcalc_core::Value;
 use xlcalc_variant::Variant;
 use xlcalc_vba::MacroLookup;
 use xlcalc_xll::XllHost;
@@ -57,15 +59,17 @@ impl Application<'_> {
             texts.pop();
         }
         let wb = &self.book(book)?.wb;
-        let at = CellAddr::new(wb.active_sheet(), 0, 0);
-        let r = wb.cfv_eval(&format!("{upper}({})", texts.join(",")), at, at);
+        let at = CellAddr::new(wb.model().active_sheet(), 0, 0);
+        let r = wb
+            .read()
+            .cfv_eval(&format!("{upper}({})", texts.join(",")), at, at);
         Ok(Some(crate::vba::value_variant(&r)))
     }
 
     fn formula_arg(&self, book: BookId, v: &Variant) -> Result<String, OmError> {
         Ok(match self.engine_arg(v)? {
             Arg::Missing => String::new(),
-            Arg::Value(Value::Number(n)) => xlcalc::format_general(n),
+            Arg::Value(Value::Number(n)) => xlcalc_core::number::format_general(n),
             Arg::Value(Value::Text(t)) => format!("\"{}\"", t.replace('"', "\"\"")),
             Arg::Value(Value::Bool(b)) => if b { "TRUE" } else { "FALSE" }.to_string(),
             Arg::Value(Value::Blank) => String::new(),
@@ -76,15 +80,16 @@ impl Application<'_> {
                     .map(|a| {
                         let r = a.rect;
                         let name = wb
+                            .model()
                             .sheets()
                             .find(|s| s.id == a.sheet)
                             .map_or("", |s| s.name.as_str());
                         format!(
                             "'{}'!{}{}:{}{}",
                             name.replace('\'', "''"),
-                            xlcalc::col_to_letters(r.c0),
+                            xlcalc_core::address::col_to_letters(r.c0),
                             r.r0 + 1,
-                            xlcalc::col_to_letters(r.c1),
+                            xlcalc_core::address::col_to_letters(r.c1),
                             r.r1 + 1
                         )
                     })
@@ -98,8 +103,9 @@ impl Application<'_> {
 
 pub(crate) struct Unloaded(pub(crate) XllHost);
 
+impl xlcalc_model::workbook::HostNames for Unloaded {}
 impl FunctionHost for Unloaded {
-    fn signature(&self, name: &str) -> Option<xlcalc::Signature> {
+    fn signature(&self, name: &str) -> Option<xlcalc_calc::host::Signature> {
         self.0.signature(name)
     }
 
@@ -107,8 +113,8 @@ impl FunctionHost for Unloaded {
         &self,
         _name: &str,
         _args: &[Arg],
-        _cx: &mut xlcalc::CallContext<'_>,
-    ) -> Result<Value, xlcalc::RuntimeError> {
-        Err(xlcalc::RuntimeError)
+        _cx: &mut xlcalc_calc::host::CallContext<'_>,
+    ) -> Result<Value, xlcalc_calc::host::RuntimeError> {
+        Err(xlcalc_calc::host::RuntimeError)
     }
 }

@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod abi_state;
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
@@ -15,19 +15,22 @@ type MdCallBack = unsafe extern "system" fn(i32, i32, *mut *mut Xloper, *mut Xlo
 const XLRET_FAILED: i32 = 32;
 
 fn callback() -> Option<MdCallBack> {
-    static CALLBACK: AtomicUsize = AtomicUsize::new(0);
-    let mut cb = CALLBACK.load(Ordering::SeqCst);
-    if cb == 0 {
-        cb = unsafe {
-            GetProcAddress(
-                GetModuleHandleW(std::ptr::null()),
-                c"MdCallBack".as_ptr().cast(),
-            )
-        };
-        CALLBACK.store(cb, Ordering::SeqCst);
+    if let Some(cb) = abi_state::CALLBACK.get() {
+        return Some(*cb);
     }
 
-    (cb != 0).then(|| unsafe { std::mem::transmute::<usize, MdCallBack>(cb) })
+    let cb = unsafe {
+        GetProcAddress(
+            GetModuleHandleW(std::ptr::null()),
+            c"MdCallBack".as_ptr().cast(),
+        )
+    };
+    if cb == 0 {
+        return None;
+    }
+
+    let cb = unsafe { std::mem::transmute::<usize, MdCallBack>(cb) };
+    Some(*abi_state::CALLBACK.get_or_init(|| cb))
 }
 
 #[allow(clippy::missing_safety_doc)]

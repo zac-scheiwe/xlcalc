@@ -1,0 +1,25 @@
+[package]
+name = "xlcalc-calc"
+description = "Calculation layer of the xlcalc engine: scheduler, evaluator, functions, dependency graph and the book views over the document model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+xlcalc-core.workspace = true
+xlcalc-stack.workspace = true
+xlcalc-parser.workspace = true
+xlcalc-numfmt.workspace = true
+xlcalc-legacy-tables.workspace = true
+xlcalc-formula.workspace = true
+xlcalc-model.workspace = true
+xlcalc-fnlib.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+rstar.workspace = true
+chrono.workspace = true
+rayon = "1.10"
+
+[features]
+shift-xcheck = []

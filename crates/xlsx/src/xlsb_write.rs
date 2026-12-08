@@ -5,7 +5,7 @@ use crate::xlsb_rec::{Recs, P};
 use crate::xml::{self, Node};
 use crate::{parse_cell, parse_rect, si_text};
 use std::io::Write as _;
-use xlcalc::FormulaContext;
+use xlcalc_model::token_classes::FormulaContext;
 
 mod ext;
 
@@ -51,6 +51,8 @@ struct SheetIn {
 
     notes: Vec<crate::notesxml::NoteDef>,
     vml: Option<Vec<u8>>,
+
+    rows: Option<Vec<RowOut>>,
 }
 
 struct TableIn {
@@ -113,7 +115,7 @@ fn rd_xml(pkg: &Package, name: &str) -> Result<Node, String> {
     let b = pkg
         .part(name)
         .ok_or_else(|| format!("missing part {name}"))?;
-    xml::parse(b).map_err(|e| format!("{name}: {e}"))
+    xml::parse_big(b).map_err(|e| format!("{name}: {e}"))
 }
 
 fn num(n: &Node, key: &str) -> Option<f64> {
@@ -128,13 +130,140 @@ fn xf_ixfe(c: &Node) -> u32 {
     c.attr("s").and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
-enum V {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum V {
     None,
     Num(f64),
     Bool(bool),
     Err(u8),
     Str(String),
     Sst(u32),
+
+    BadErr(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FormOut {
+    None,
+
+    Other,
+
+    Normal(String),
+
+    Array(String, Option<crate::Rect>),
+
+    DataTable {
+        rect: Option<crate::Rect>,
+        r1: Option<(u32, u32)>,
+        r2: (u32, u32),
+        fl: u8,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CellOut {
+    pub(crate) col: u32,
+    pub(crate) xf: u32,
+    pub(crate) val: V,
+    pub(crate) cm: Option<u32>,
+    pub(crate) f: FormOut,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct RowOut {
+    pub(crate) r: u32,
+    pub(crate) ht: Option<f64>,
+    pub(crate) s: Option<f64>,
+    pub(crate) custom_format: bool,
+    pub(crate) custom_height: bool,
+    pub(crate) hidden: bool,
+    pub(crate) level: Option<f64>,
+    pub(crate) collapsed: bool,
+    pub(crate) thick_top: bool,
+    pub(crate) thick_bot: bool,
+
+    pub(crate) plain_s: bool,
+    pub(crate) cells: Vec<CellOut>,
+}
+
+impl RowOut {
+    pub(crate) fn from_attrs(r: u32, attrs: &[(String, String)]) -> RowOut {
+        let get = |key: &str| {
+            attrs
+                .iter()
+                .find(|(k, _)| {
+                    let local = k.rsplit_once(':').map_or(k.as_str(), |x| x.1);
+                    local == key && local != "xmlns" && !k.starts_with("xmlns:")
+                })
+                .map(|(_, v)| v.as_str())
+        };
+        let num = |key: &str| get(key).and_then(|v| v.parse::<f64>().ok());
+        let flag = |key: &str| matches!(get(key), Some("1" | "true"));
+        RowOut {
+            r,
+            ht: num("ht"),
+            s: num("s"),
+            custom_format: flag("customFormat"),
+            custom_height: flag("customHeight"),
+            hidden: flag("hidden"),
+            level: num("outlineLevel"),
+            collapsed: flag("collapsed"),
+            thick_top: flag("thickTop"),
+            thick_bot: flag("thickBot"),
+            plain_s: attrs.iter().any(|(k, _)| k == "s"),
+            cells: Vec::new(),
+        }
+    }
+}
+
+fn row_of_node(row: &Node) -> RowOut {
+    RowOut {
+        r: num(row, "r").map_or(0, |v| v as u32 - 1),
+        ht: num(row, "ht"),
+        s: num(row, "s"),
+        custom_format: flag(row, "customFormat"),
+        custom_height: flag(row, "customHeight"),
+        hidden: flag(row, "hidden"),
+        level: num(row, "outlineLevel"),
+        collapsed: flag(row, "collapsed"),
+        thick_top: flag(row, "thickTop"),
+        thick_bot: flag(row, "thickBot"),
+        plain_s: false,
+        cells: Vec::new(),
+    }
+}
+
+fn form_of_node(f: &Node) -> FormOut {
+    let text = f.text.trim();
+    match f.attr("t").unwrap_or("normal") {
+        "array" if !text.is_empty() => {
+            FormOut::Array(text.to_string(), f.attr("ref").and_then(parse_rect))
+        }
+        "dataTable" => {
+            let mut fl = 0u8;
+            if flag(f, "dtr") {
+                fl |= 1;
+            }
+            if flag(f, "dt2D") {
+                fl |= 2;
+            }
+
+            if flag(f, "del1") {
+                fl |= 4;
+            }
+            if flag(f, "del2") {
+                fl |= 8;
+            }
+            FormOut::DataTable {
+                rect: f.attr("ref").and_then(parse_rect),
+                r1: f.attr("r1").and_then(parse_cell),
+                r2: f.attr("r2").and_then(parse_cell).unwrap_or((0, 0)),
+                fl,
+            }
+        }
+        "normal" if !text.is_empty() => FormOut::Normal(text.to_string()),
+        _ => FormOut::Other,
+    }
 }
 
 fn cell_value(c: &Node, warnings: &mut Vec<String>) -> V {
@@ -179,6 +308,8 @@ struct Cx<'a> {
     warnings: &'a mut Vec<String>,
 
     members: std::collections::HashMap<(u32, u32), (u8, u32, u32)>,
+
+    ahead: std::collections::HashMap<usize, Result<enc::Rgce, String>>,
 }
 
 impl Cx<'_> {
@@ -194,104 +325,110 @@ impl Cx<'_> {
 }
 
 fn write_cell(r: &mut Recs, cx: &mut Cx<'_>, c: &Node, row: u32, col: u32) {
-    let (ctx, sheet) = (cx.ctx, cx.sheet);
-    let xf = xf_ixfe(c);
     let val = cell_value(c, cx.warnings);
-    let f = c.child("f");
-    if let Some(cm) = c.attr("cm").and_then(|v| v.parse::<u32>().ok()) {
+    let cell = CellOut {
+        col,
+        xf: xf_ixfe(c),
+        val,
+        cm: c.attr("cm").and_then(|v| v.parse::<u32>().ok()),
+        f: c.child("f").map_or(FormOut::None, form_of_node),
+    };
+    write_cell_out(r, cx, &cell, c as *const Node as usize, row);
+}
+
+fn write_cell_out(r: &mut Recs, cx: &mut Cx<'_>, c: &CellOut, key: usize, row: u32) {
+    let (ctx, sheet) = (cx.ctx, cx.sheet);
+    let (col, xf) = (c.col, c.xf);
+    let val = match &c.val {
+        V::BadErr(t) => {
+            cx.warnings.push(format!(
+                "cell {}: error value {:?} not carried",
+                crate::xlsb::CellName(row, col),
+                Some(t.as_str())
+            ));
+            &V::None
+        }
+        v => v,
+    };
+    if let Some(cm) = c.cm {
         r.with(49, |p| {
             p.u32(cm);
         });
     }
     let mut formula: Option<enc::Rgce> = None;
     let mut after: Option<(u32, Vec<u8>)> = None;
-    if let Some(f) = f {
-        let kind = f.attr("t").unwrap_or("normal");
-        let text = f.text.trim();
-        let here = format!("{}{}", xlcalc::col_to_letters(col), row + 1);
-        match kind {
-            "array" if !text.is_empty() => {
-                match enc::encode(
-                    ctx.sheets,
-                    ctx.tables,
-                    cx.st,
-                    Some(sheet),
-                    text,
-                    FormulaContext::Array,
-                ) {
-                    Ok(body) => {
-                        let rect = f.attr("ref").and_then(parse_rect);
-                        if let Some(rc) = rect {
-                            let mut p = P::default();
-                            p.u32(rc.r0).u32(rc.r1).u32(rc.c0).u32(rc.c1).u8(0x08);
-                            p.raw(&body.parsed());
-                            after = Some((426, p.0));
-                            cx.cover(rc, 0x01, row, col);
-                            let mut rgce = vec![0x01];
-                            rgce.extend(row.to_le_bytes());
-                            formula = Some(enc::Rgce {
-                                rgce,
-                                rgcb: col.to_le_bytes().to_vec(),
-                            });
-                        }
+    let here = crate::xlsb::CellName(row, col);
+    match &c.f {
+        FormOut::Array(text, rect) => {
+            match enc::encode(
+                ctx.sheets,
+                ctx.tables,
+                cx.st,
+                Some(sheet),
+                text,
+                FormulaContext::Array,
+            ) {
+                Ok(body) => {
+                    if let Some(rc) = *rect {
+                        let mut p = P::default();
+                        p.u32(rc.r0).u32(rc.r1).u32(rc.c0).u32(rc.c1).u8(0x08);
+                        p.raw(&body.parsed());
+                        after = Some((426, p.0));
+                        cx.cover(rc, 0x01, row, col);
+                        let mut rgce = vec![0x01];
+                        rgce.extend(row.to_le_bytes());
+                        formula = Some(enc::Rgce {
+                            rgce,
+                            rgcb: col.to_le_bytes().to_vec(),
+                        });
                     }
-                    Err(e) => cx
-                        .warnings
-                        .push(format!("{here}: formula not carried: {e}")),
                 }
+                Err(e) => cx
+                    .warnings
+                    .push(format!("{here}: formula not carried: {e}")),
             }
-            "dataTable" => {
-                let rect = f.attr("ref").and_then(parse_rect);
-                let r1 = f.attr("r1").and_then(parse_cell);
-                if let (Some(rc), Some(r1)) = (rect, r1) {
-                    let r2 = f.attr("r2").and_then(parse_cell).unwrap_or((0, 0));
-                    let mut fl = 0u8;
-                    if flag(f, "dtr") {
-                        fl |= 1;
-                    }
-                    if flag(f, "dt2D") {
-                        fl |= 2;
-                    }
+        }
+        &FormOut::DataTable { rect, r1, r2, fl } => {
+            if let (Some(rc), Some(r1)) = (rect, r1) {
+                let mut p = P::default();
+                p.u32(rc.r0).u32(rc.r1).u32(rc.c0).u32(rc.c1);
+                p.u32(r1.0).u32(r1.1).u32(r2.0).u32(r2.1).u8(fl);
 
-                    if flag(f, "del1") {
-                        fl |= 4;
-                    }
-                    if flag(f, "del2") {
-                        fl |= 8;
-                    }
-                    let mut p = P::default();
-                    p.u32(rc.r0).u32(rc.r1).u32(rc.c0).u32(rc.c1);
-                    p.u32(r1.0).u32(r1.1).u32(r2.0).u32(r2.1).u8(fl);
-
-                    r.rec(428, &p.0);
-                }
+                r.rec(428, &p.0);
             }
-            "normal" if !text.is_empty() => {
-                match enc::encode(
+        }
+        FormOut::Normal(text) => {
+            let encoded = match cx.ahead.remove(&key) {
+                Some(r) => r,
+                None => enc::encode(
                     ctx.sheets,
                     ctx.tables,
                     cx.st,
                     Some(sheet),
                     text,
                     FormulaContext::Cell,
-                ) {
-                    Ok(x) => formula = Some(x),
-                    Err(e) => cx
-                        .warnings
-                        .push(format!("{here}: formula not carried: {e}")),
-                }
+                ),
+            };
+            match encoded {
+                Ok(x) => formula = Some(x),
+                Err(e) => cx
+                    .warnings
+                    .push(format!("{here}: formula not carried: {e}")),
             }
-            _ => {}
         }
-    } else if let Some(&(ptg, r0, c0)) = cx.members.get(&(row, col)) {
-        let mut rgce = vec![ptg];
-        rgce.extend(r0.to_le_bytes());
-        formula = Some(enc::Rgce {
-            rgce,
-            rgcb: c0.to_le_bytes().to_vec(),
-        });
+        FormOut::Other => {}
+        FormOut::None => {
+            if let Some(&(ptg, r0, c0)) = cx.members.get(&(row, col)) {
+                let mut rgce = vec![ptg];
+                rgce.extend(r0.to_le_bytes());
+                formula = Some(enc::Rgce {
+                    rgce,
+                    rgcb: c0.to_le_bytes().to_vec(),
+                });
+            }
+        }
     }
-    match (&val, formula) {
+    match (val, formula) {
         (v, Some(fm)) => {
             let id = match v {
                 V::Str(_) => 8,
@@ -314,14 +451,14 @@ fn write_cell(r: &mut Recs, cx: &mut Cx<'_>, c: &Node, row: u32, col: u32) {
                     V::Num(n) => {
                         p.f64(*n);
                     }
-                    V::Sst(_) | V::None => {
+                    V::Sst(_) | V::None | V::BadErr(_) => {
                         p.f64(0.0);
                     }
                 }
                 p.u16(0).raw(&fm.parsed());
             });
         }
-        (V::None, None) => r.with(1, |p| cell_head(p, col, xf)),
+        (V::None | V::BadErr(_), None) => r.with(1, |p| cell_head(p, col, xf)),
         (V::Num(n), None) => r.with(5, |p| {
             cell_head(p, col, xf);
             p.f64(*n);
@@ -346,6 +483,34 @@ fn write_cell(r: &mut Recs, cx: &mut Cx<'_>, c: &Node, row: u32, col: u32) {
     if let Some((id, data)) = after {
         r.rec(id, &data);
     }
+}
+
+fn row_record(r: &mut Recs, row: &RowOut, def_h: f64, span: Option<(u32, u32)>) {
+    let ht = row.ht.unwrap_or(def_h);
+
+    let formatted = row.custom_format;
+    let xf = row.s.filter(|_| formatted).unwrap_or(0.0) as u32;
+    r.with(0, |p| {
+        p.u32(row.r).u32(xf).u16((ht * 20.0).round() as u16);
+        let custom = if row.custom_height { 0x2000 } else { 0 };
+        let mut rf = custom | if row.hidden { 0x1000 } else { 0 };
+        rf |= ((row.level.unwrap_or(0.0) as u16) & 7) << 8;
+        if row.collapsed {
+            rf |= 0x800;
+        }
+        rf |= u16::from(row.thick_top) | u16::from(row.thick_bot) << 1;
+        rf |= u16::from(formatted) << 14;
+        p.u16(rf);
+        p.u8(0);
+        match span {
+            Some((a, b)) => {
+                p.u32(1).u32(a).u32(b);
+            }
+            None => {
+                p.u32(0);
+            }
+        }
+    });
 }
 
 struct SheetOut {
@@ -529,14 +694,14 @@ fn write_sheet(cx: &mut Cx<'_>, sh: &SheetIn, table_rids: &[String]) -> SheetOut
             .attr("activeCell")
             .and_then(parse_cell)
             .unwrap_or((0, 0));
-        let mut areas: Vec<xlcalc::Rect> = sel
+        let mut areas: Vec<xlcalc_core::address::Rect> = sel
             .attr("sqref")
             .into_iter()
             .flat_map(|q| q.split(' '))
             .filter_map(parse_rect)
             .collect();
         if areas.is_empty() {
-            areas.push(xlcalc::Rect::new(act.0, act.1, act.0, act.1));
+            areas.push(xlcalc_core::address::Rect::new(act.0, act.1, act.0, act.1));
         }
         let holder = num(sel, "activeCellId").map_or(0, |i| i as u32);
         r.with(152, |p| {
@@ -558,16 +723,23 @@ fn write_sheet(cx: &mut Cx<'_>, sh: &SheetIn, table_rids: &[String]) -> SheetOut
         .child("sheetFormatPr")
         .and_then(|f| num(f, "defaultColWidth"))
         .map_or(0xFFFF_FFFF, |w| {
-            xlcalc::px_to_coldx(xlcalc::file_width_to_px(w))
+            xlcalc_model::colwidth::px_to_coldx(xlcalc_model::colwidth::file_width_to_px(w))
         });
 
     let level = |n: &Node, k: &str| num(n, k).unwrap_or(0.0).clamp(0.0, 7.0) as u8;
-    let row_level = root.child("sheetData").map_or(0, |d| {
-        d.children("row")
-            .map(|r| level(r, "outlineLevel"))
+    let row_level = match &sh.rows {
+        Some(rows) => rows
+            .iter()
+            .map(|r| r.level.unwrap_or(0.0).clamp(0.0, 7.0) as u8)
             .max()
-            .unwrap_or(0)
-    });
+            .unwrap_or(0),
+        None => root.child("sheetData").map_or(0, |d| {
+            d.children("row")
+                .map(|r| level(r, "outlineLevel"))
+                .max()
+                .unwrap_or(0)
+        }),
+    };
     let col_level = root.child("cols").map_or(0, |d| {
         d.children("col")
             .map(|c| level(c, "outlineLevel"))
@@ -616,9 +788,45 @@ fn write_sheet(cx: &mut Cx<'_>, sh: &SheetIn, table_rids: &[String]) -> SheetOut
         }
     }
     r.empty(145);
-    if let Some(data) = root.child("sheetData") {
+    if let Some(rows) = &sh.rows {
+        let mut items: Vec<(usize, u32, u32, &str)> = Vec::new();
+        for (k, (row, c)) in rows
+            .iter()
+            .flat_map(|row| row.cells.iter().map(move |c| (row, c)))
+            .enumerate()
+        {
+            if let FormOut::Normal(text) = &c.f {
+                items.push((k, row.r, c.col, text));
+            }
+        }
+        cx.ahead = enc::encode_ahead(cx.ctx.sheets, cx.ctx.tables, cx.st, Some(cx.sheet), &items);
+        let mut k = 0usize;
+        for row in rows {
+            let span = row.cells.first().zip(row.cells.last());
+            row_record(&mut r, row, def_h, span.map(|(a, b)| (a.col, b.col)));
+            for c in &row.cells {
+                write_cell_out(&mut r, cx, c, k, row.r);
+                k += 1;
+            }
+        }
+    } else if let Some(data) = root.child("sheetData") {
+        let mut items: Vec<(usize, u32, u32, &str)> = Vec::new();
         for row in data.children("row") {
             let rw = num(row, "r").map_or(0, |v| v as u32 - 1);
+            for c in row.children("c") {
+                let Some(f) = c.child("f") else { continue };
+                let text = f.text.trim();
+                if f.attr("t").unwrap_or("normal") != "normal" || text.is_empty() {
+                    continue;
+                }
+                if let Some((_, col)) = c.attr("r").and_then(parse_cell) {
+                    items.push((c as *const Node as usize, rw, col, text));
+                }
+            }
+        }
+        cx.ahead = enc::encode_ahead(cx.ctx.sheets, cx.ctx.tables, cx.st, Some(cx.sheet), &items);
+        for row in data.children("row") {
+            let head = row_of_node(row);
             let cells: Vec<(u32, &Node)> = row
                 .children("c")
                 .filter_map(|c| {
@@ -626,33 +834,10 @@ fn write_sheet(cx: &mut Cx<'_>, sh: &SheetIn, table_rids: &[String]) -> SheetOut
                     Some((col, c))
                 })
                 .collect();
-            let ht = num(row, "ht").unwrap_or(def_h);
-
-            let formatted = flag(row, "customFormat");
-            let xf = num(row, "s").filter(|_| formatted).unwrap_or(0.0) as u32;
-            r.with(0, |p| {
-                p.u32(rw).u32(xf).u16((ht * 20.0).round() as u16);
-                let custom = if flag(row, "customHeight") { 0x2000 } else { 0 };
-                let mut rf = custom | if flag(row, "hidden") { 0x1000 } else { 0 };
-                rf |= ((num(row, "outlineLevel").unwrap_or(0.0) as u16) & 7) << 8;
-                if flag(row, "collapsed") {
-                    rf |= 0x800;
-                }
-                rf |= u16::from(flag(row, "thickTop")) | u16::from(flag(row, "thickBot")) << 1;
-                rf |= u16::from(formatted) << 14;
-                p.u16(rf);
-                p.u8(0);
-                match (cells.first(), cells.last()) {
-                    (Some(a), Some(b)) => {
-                        p.u32(1).u32(a.0).u32(b.0);
-                    }
-                    _ => {
-                        p.u32(0);
-                    }
-                }
-            });
+            let span = cells.first().zip(cells.last());
+            row_record(&mut r, &head, def_h, span.map(|(a, b)| (a.0, b.0)));
             for (col, c) in cells {
-                write_cell(&mut r, cx, c, rw, col);
+                write_cell(&mut r, cx, c, head.r, col);
             }
         }
     }
@@ -674,7 +859,7 @@ fn write_sheet(cx: &mut Cx<'_>, sh: &SheetIn, table_rids: &[String]) -> SheetOut
         crate::xlsb_filter::write(&mut r, af, &sh.name, cx.warnings);
     }
     if let Some(m) = root.child("mergeCells") {
-        let list: Vec<xlcalc::Rect> = m
+        let list: Vec<xlcalc_core::address::Rect> = m
             .children("mergeCell")
             .filter_map(|c| c.attr("ref").and_then(parse_rect))
             .collect();
@@ -1085,8 +1270,9 @@ fn strings_and_styles(pkg: &Package, refs: u32) -> Result<(Vec<u8>, Option<Vec<u
                 }
             }
             if let Some(ph) = &phonetic {
-                let (reading, readings, flags) = ph.binary(xlcalc::wide::units(&text).count());
-                p.wstr(&xlcalc::wide::from_units(&reading));
+                let (reading, readings, flags) =
+                    ph.binary(xlcalc_core::text::wide::units(&text).count());
+                p.wstr(&xlcalc_core::text::wide::from_units(&reading));
                 p.u32(readings.len() as u32);
                 for v in readings.iter().flatten() {
                     p.u16(*v);
@@ -1140,10 +1326,22 @@ fn name_record(p: &mut P, n: &NameEnt) {
 }
 
 pub fn xlsx_to_xlsb(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
-    let pkg = Package::read(bytes)?;
+    package_to_xlsb(&Package::read(bytes)?)
+}
+
+pub fn package_to_xlsb(pkg: &Package) -> Result<(Vec<u8>, Vec<String>), String> {
+    package_to_xlsb_with(pkg, Vec::new())
+}
+
+pub(crate) type CellsOut = Vec<(String, Vec<RowOut>)>;
+
+pub(crate) fn package_to_xlsb_with(
+    pkg: &Package,
+    mut cells: CellsOut,
+) -> Result<(Vec<u8>, Vec<String>), String> {
     let mut warnings = Vec::new();
     let book_part = "xl/workbook.xml";
-    let book = rd_xml(&pkg, book_part)?;
+    let book = rd_xml(pkg, book_part)?;
     let book_rels = pkg.rels(book_part);
     let target_of = |rid: &str| -> Option<String> {
         book_rels
@@ -1164,7 +1362,7 @@ pub fn xlsx_to_xlsb(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
     {
         let rid = s.attr("id").unwrap_or("");
         let part = target_of(rid).ok_or_else(|| format!("sheet {rid}: no part"))?;
-        let node = rd_xml(&pkg, &part)?;
+        let node = rd_xml(pkg, &part)?;
         let mut mine = Vec::new();
         let mut drawing = None;
         let mut comments_node = None;
@@ -1176,7 +1374,7 @@ pub fn xlsx_to_xlsb(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
         for rel in pkg.rels(&part) {
             if rel.kind() == "table" {
                 let tp = resolve(dir_of(&part), &rel.target);
-                let tn = rd_xml(&pkg, &tp)?;
+                let tn = rd_xml(pkg, &tp)?;
                 let columns: Vec<String> = tn
                     .child("tableColumns")
                     .map(|c| {
@@ -1201,7 +1399,7 @@ pub fn xlsx_to_xlsb(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
                 });
             } else if rel.kind() == "pivotTable" {
                 let tp = resolve(dir_of(&part), &rel.target);
-                let node = rd_xml(&pkg, &tp)?;
+                let node = rd_xml(pkg, &tp)?;
                 let Some(cp) = pkg
                     .rels(&tp)
                     .iter()
@@ -1214,12 +1412,12 @@ pub fn xlsx_to_xlsb(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
                 let cache = if let Some(k) = caches.iter().position(|c| c.part == cp) {
                     k
                 } else {
-                    let def = rd_xml(&pkg, &cp)?;
+                    let def = rd_xml(pkg, &cp)?;
                     let records = pkg
                         .rels(&cp)
                         .iter()
                         .find(|r| r.kind() == "pivotCacheRecords")
-                        .and_then(|r| rd_xml(&pkg, &resolve(dir_of(&cp), &r.target)).ok());
+                        .and_then(|r| rd_xml(pkg, &resolve(dir_of(&cp), &r.target)).ok());
                     let id = book
                         .child("pivotCaches")
                         .into_iter()
@@ -1238,7 +1436,7 @@ pub fn xlsx_to_xlsb(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
                 mine_pivots.push(pivots.len());
                 pivots.push(PivotIn { cache, node });
             } else if rel.kind() == "slicer" {
-                let node = rd_xml(&pkg, &resolve(dir_of(&part), &rel.target))?;
+                let node = rd_xml(pkg, &resolve(dir_of(&part), &rel.target))?;
                 slicers.extend(node.children("slicer").cloned());
             } else if rel.kind() == "timeline" {
                 let tp = resolve(dir_of(&part), &rel.target);
@@ -1249,7 +1447,7 @@ pub fn xlsx_to_xlsb(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
             } else if rel.kind() == "drawing" {
                 drawing = Some(resolve(dir_of(&part), &rel.target));
             } else if rel.kind() == "comments" {
-                comments_node = rd_xml(&pkg, &resolve(dir_of(&part), &rel.target)).ok();
+                comments_node = rd_xml(pkg, &resolve(dir_of(&part), &rel.target)).ok();
             } else if rel.kind() == "vmlDrawing" {
                 vml = pkg
                     .part(&resolve(dir_of(&part), &rel.target))
@@ -1287,6 +1485,10 @@ pub fn xlsx_to_xlsb(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
                 })
                 .unwrap_or_default(),
             vml,
+            rows: cells
+                .iter()
+                .position(|(p, _)| *p == part)
+                .map(|i| cells.swap_remove(i).1),
             node,
             links,
             tables: mine,
@@ -1318,7 +1520,7 @@ pub fn xlsx_to_xlsb(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
         let Some(part) = c.attr("id").and_then(target_of) else {
             continue;
         };
-        let node = rd_xml(&pkg, &part)?;
+        let node = rd_xml(pkg, &part)?;
         let pivot = crate::xlsb_slicer::is_pivot(&node);
         slicer_caches.push((node, pivot));
     }
@@ -1365,7 +1567,7 @@ pub fn xlsx_to_xlsb(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
         }
     }
 
-    let ext_out = ext::read_all(&pkg, &book, &target_of)?;
+    let ext_out = ext::read_all(pkg, &book, &target_of)?;
 
     let mut st = State {
         ext: ext_out.iter().map(|e| e.ent.clone()).collect(),
@@ -1433,6 +1635,10 @@ pub fn xlsx_to_xlsb(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
         t.formulas = table_formulas(t, &ctx, &mut st, &mut warnings);
     }
 
+    if let Some((p, _)) = cells.first() {
+        return Err(format!("{p}: cells given for a part that is not a sheet"));
+    }
+
     let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
     let mut sheet_rels: Vec<Vec<(String, String, String)>> = Vec::new();
     let mut extra: Vec<(String, Vec<u8>)> = Vec::new();
@@ -1441,7 +1647,13 @@ pub fn xlsx_to_xlsb(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
     let mut sst_refs = 0u32;
     let mut outs: Vec<SheetOut> = Vec::new();
     for (i, sh) in sheets.iter().enumerate() {
-        if let Some(d) = sh.node.child("sheetData") {
+        if let Some(rows) = &sh.rows {
+            sst_refs += rows
+                .iter()
+                .flat_map(|r| &r.cells)
+                .filter(|c| matches!(c.val, V::Sst(_)))
+                .count() as u32;
+        } else if let Some(d) = sh.node.child("sheetData") {
             sst_refs += d
                 .children("row")
                 .flat_map(|r| r.children("c"))
@@ -1455,6 +1667,7 @@ pub fn xlsx_to_xlsb(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
             sheet: i as u32,
             warnings: &mut warnings,
             members: std::collections::HashMap::new(),
+            ahead: std::collections::HashMap::new(),
         };
         let out = write_sheet(&mut cx, sh, &rids);
         let mut rl: Vec<(String, String, String)> = sh
@@ -1482,7 +1695,7 @@ pub fn xlsx_to_xlsb(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
                 format!("{REL}/drawing"),
                 format!("../{}", d.strip_prefix("xl/").unwrap_or(d)),
             ));
-            copy_reach(&pkg, d, &mut extra, &mut extra_ct);
+            copy_reach(pkg, d, &mut extra, &mut extra_ct);
         }
         if !sh.notes.is_empty() {
             let n = i + 1;
@@ -1863,7 +2076,7 @@ pub fn xlsx_to_xlsb(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
         rel_items.push((format!("rId{next}"), ty.to_string(), target.to_string()));
         next += 1;
     };
-    let (strings, styles) = strings_and_styles(&pkg, sst_refs)?;
+    let (strings, styles) = strings_and_styles(pkg, sst_refs)?;
     parts.push(("xl/sharedStrings.bin".into(), strings));
     ct.push((
         "/xl/sharedStrings.bin".into(),
@@ -1963,15 +2176,21 @@ pub fn xlsx_to_xlsb(bytes: &[u8]) -> Result<(Vec<u8>, Vec<String>), String> {
     }
     cts.push_str("</Types>");
 
+    rayon::spawn(move || drop(sheets));
+
+    let listed: Vec<(&str, &[u8])> = std::iter::once(("[Content_Types].xml", cts.as_bytes()))
+        .chain(parts.iter().map(|(n, b)| (n.as_str(), b.as_slice())))
+        .collect();
+    if let Some(bytes) = crate::zipout::write_zip(&listed)? {
+        return Ok((bytes, warnings));
+    }
+
     let mut out = std::io::Cursor::new(Vec::new());
     {
         let mut zw = zip::ZipWriter::new(&mut out);
         let opts = zip::write::SimpleFileOptions::default();
-        zw.start_file("[Content_Types].xml", opts)
-            .map_err(|e| e.to_string())?;
-        zw.write_all(cts.as_bytes()).map_err(|e| e.to_string())?;
-        for (name, bytes) in &parts {
-            zw.start_file(name, opts).map_err(|e| e.to_string())?;
+        for (name, bytes) in &listed {
+            zw.start_file(*name, opts).map_err(|e| e.to_string())?;
             zw.write_all(bytes).map_err(|e| e.to_string())?;
         }
         zw.finish().map_err(|e| e.to_string())?;

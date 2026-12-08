@@ -1,12 +1,12 @@
 use crate::xml::Node;
 use std::collections::HashMap;
 use std::sync::Arc;
-use xlcalc::cfv::Dxf;
-use xlcalc::rich::{Phonetic, RunFont};
-use xlcalc::style::{
+use xlcalc_core::style::{
     Alignment, Border, BorderLine, Borders, CellColor, Fill, Font, FontScheme, HAlign, NamedStyle,
     Pattern, Style, StyleTable, Underline, VAlign,
 };
+use xlcalc_model::cfv::Dxf;
+use xlcalc_model::rich::{Phonetic, RunFont};
 
 #[derive(Default)]
 pub struct Styles {
@@ -26,7 +26,7 @@ pub struct Styles {
 }
 
 fn builtin(id: u32) -> Option<String> {
-    xlcalc::builtin_code_of_file_id(&xlcalc::Locale::default(), id)
+    xlcalc_model::ifmt_slots::builtin_code_of_file_id(&xlcalc_core::locale::Locale::default(), id)
 }
 
 impl Styles {
@@ -740,7 +740,7 @@ fn norm_code(code: &str) -> String {
     if code.is_empty() || code.eq_ignore_ascii_case("general") {
         "General".into()
     } else {
-        xlcalc::format_code_as_read(code)
+        xlcalc_model::cellfmt::format_code_as_read(code)
     }
 }
 
@@ -829,7 +829,7 @@ fn style_xf(n: &NamedStyle) -> StyleXf {
 pub struct StyleWriter {
     split: crate::rawxml::Split,
 
-    formats: xlcalc::NumberFormatTable,
+    formats: xlcalc_model::ifmt_slots::NumberFormatTable,
 
     claimed_dxfs: std::collections::HashSet<usize>,
 
@@ -857,7 +857,9 @@ pub struct StyleWriter {
 
     deleted: Vec<NamedStyle>,
 
-    locale: xlcalc::Locale,
+    locale: xlcalc_core::locale::Locale,
+
+    slots: xlcalc_model::ifmt_slots::SlotCache,
 }
 
 fn nodes<'a>(n: &'a Node, name: &str, item: &'a str) -> Vec<&'a Node> {
@@ -869,7 +871,8 @@ fn nodes<'a>(n: &'a Node, name: &str, item: &'a str) -> Vec<&'a Node> {
 impl StyleWriter {
     pub fn new(
         src: Option<&[u8]>,
-        wb: &xlcalc::Workbook,
+        wb: &xlcalc_model::workbook::Model,
+        calc: &xlcalc_model::SaveData,
         fresh: bool,
     ) -> Result<StyleWriter, String> {
         let src = if fresh { None } else { src };
@@ -944,7 +947,7 @@ impl StyleWriter {
             style_xfs: List::read(&split, "cellStyleXfs", sxf_v)?,
             xfs: List::read(&split, "cellXfs", src_xfs.clone())?,
             split,
-            formats: wb.number_format_table(),
+            formats: calc.number_format_table.clone(),
             used_formats: Default::default(),
             builtin_defs: Default::default(),
             claimed_dxfs: Default::default(),
@@ -952,11 +955,12 @@ impl StyleWriter {
             used_xfs: Default::default(),
             used_fonts: Default::default(),
             src_xfs,
-            table: wb.style_table().clone(),
+            table: wb.doc().style_table().clone(),
             named: HashMap::new(),
             src_cell_styles,
             deleted: Vec::new(),
             locale: wb.locale().clone(),
+            slots: Default::default(),
         };
         sw.renumber_source(&src_formats);
 
@@ -1054,7 +1058,9 @@ impl StyleWriter {
         if code == "General" {
             return 0;
         }
-        if let Some(id) = xlcalc::builtin_file_id_of_code(&self.locale, &code) {
+        if let Some(id) =
+            xlcalc_model::ifmt_slots::builtin_file_id_of_code(&self.slots, &self.locale, &code)
+        {
             return id;
         }
         164 + self.formats.slot(&code) as u32
@@ -1103,7 +1109,10 @@ impl StyleWriter {
             .filter_map(|id| {
                 let code = match self.builtin_defs.get(&id) {
                     Some(c) => c.clone(),
-                    None => file_code(&xlcalc::builtin_code_of_file_id(&self.locale, id)?),
+                    None => file_code(&xlcalc_model::ifmt_slots::builtin_code_of_file_id(
+                        &self.locale,
+                        id,
+                    )?),
                 };
                 Some((id, code))
             });
@@ -1218,8 +1227,8 @@ impl StyleWriter {
         self.xfs.push(key, xml)
     }
 
-    pub(crate) fn stamp_source_dxfs(&mut self, wb: &xlcalc::Workbook) {
-        let sheets = wb.sheets().filter_map(|s| wb.cfv_sheet(s.id));
+    pub(crate) fn stamp_source_dxfs(&mut self, wb: &xlcalc_model::workbook::Model) {
+        let sheets = wb.sheets().filter_map(|s| wb.doc().cfv_sheet(s.id));
         for r in sheets.flat_map(|s| &s.rules) {
             if let Some(i) = r.dxf.made.source.filter(|&i| i < self.table.dxfs.len()) {
                 let at = self.dxf_stamps.entry(i).or_default();
@@ -1480,9 +1489,9 @@ impl StyleWriter {
             self.split.put(name, raw, STYLE_ORDER);
         }
 
-        if self.table.theme.palette != xlcalc::style::PALETTE {
+        if self.table.theme.palette != xlcalc_core::style::PALETTE {
             let mut o = String::from("<colors><indexedColors>");
-            for c in &xlcalc::style::PALETTE[..8] {
+            for c in &xlcalc_core::style::PALETTE[..8] {
                 o.push_str(&format!("<rgbColor rgb=\"FF{c:06X}\"/>"));
             }
             for c in &self.table.theme.palette {
@@ -1755,15 +1764,16 @@ mod writer_tests {
     #[test]
     fn writes_into_a_prefixed_style_sheet() {
         let src = br#"<x:styleSheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:fonts count="1"><x:font><x:sz val="11"/><x:name val="Calibri"/></x:font></x:fonts><x:fills count="2"><x:fill><x:patternFill patternType="none"/></x:fill><x:fill><x:patternFill patternType="gray125"/></x:fill></x:fills><x:borders count="1"><x:border/></x:borders><x:cellStyleXfs count="1"><x:xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></x:cellStyleXfs><x:cellXfs count="1"><x:xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></x:cellXfs><x:cellStyles count="1"><x:cellStyle name="Normal" xfId="0" builtinId="0"/></x:cellStyles><x:dxfs count="1"><x:dxf><x:font><x:i/></x:font></x:dxf></x:dxfs></x:styleSheet>"#;
-        let mut wb = xlcalc::Workbook::new();
+        let mut md = xlcalc_model::workbook::Model::new();
         let first = Styles::read(&crate::xml::parse(src).unwrap());
-        *wb.style_table_mut() = first.table().clone();
-        wb.set_base_style(first.base().unwrap());
+        *md.doc_mut().style_table_mut() = first.table().clone();
+        md.set_base_style(first.base().unwrap());
         let mut bold = first.base().unwrap();
         bold.font.bold = true;
         bold.number_format = Arc::from("$0.00");
-        let mut w = StyleWriter::new(Some(src), &wb, false).unwrap();
-        assert_eq!(w.xf(wb.base_style(), false, None), 0);
+        let mut w =
+            StyleWriter::new(Some(src), &md, &xlcalc_model::SaveData::default(), false).unwrap();
+        assert_eq!(w.xf(md.base_style(), false, None), 0);
         assert_eq!(w.xf(&bold, true, None), 1);
         let out = String::from_utf8(w.write()).unwrap();
         assert!(
@@ -1780,6 +1790,10 @@ mod writer_tests {
     }
 }
 
-pub(crate) fn builtin_id(loc: &xlcalc::Locale, code: &str) -> u32 {
-    xlcalc::builtin_file_id_of_code(loc, &norm_code(code)).unwrap_or(0)
+pub(crate) fn builtin_id(
+    slots: &xlcalc_model::ifmt_slots::SlotCache,
+    loc: &xlcalc_core::locale::Locale,
+    code: &str,
+) -> u32 {
+    xlcalc_model::ifmt_slots::builtin_file_id_of_code(slots, loc, &norm_code(code)).unwrap_or(0)
 }

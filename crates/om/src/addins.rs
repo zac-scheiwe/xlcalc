@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use xlcalc::{Arg, CallContext, FunctionHost, RuntimeError, Signature, Value};
+use xlcalc_calc::host::{Arg, CallContext, FunctionHost, RuntimeError, Signature};
+use xlcalc_core::Value;
 use xlcalc_variant::Variant;
 
 use crate::app::{unsupported, Application, BookId, Object};
@@ -176,7 +177,7 @@ impl ChainHost {
     }
 }
 
-impl FunctionHost for ChainHost {
+impl xlcalc_model::workbook::HostNames for ChainHost {
     fn display(&self, name: &str) -> Option<String> {
         let (book, _) = name.rsplit_once('!')?;
         if self.hosts.iter().any(|(n, _)| n == book) || self.other(book).is_some() {
@@ -204,7 +205,9 @@ impl FunctionHost for ChainHost {
             .find(|(_, h)| h.signature(name).is_some())
             .map(|(book, _)| format!("{book}!{name}"))
     }
+}
 
+impl FunctionHost for ChainHost {
     fn macro_callable(&self, name: &str) -> bool {
         match self.route(name) {
             Some(Route::Host(h, func)) => h.macro_callable(func),

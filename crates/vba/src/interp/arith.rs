@@ -3,8 +3,8 @@ use crate::ast::UnOp;
 use crate::types::{BinOp, VType};
 use crate::VbaError;
 use std::cmp::Ordering;
-use xlcalc::crt;
-use xlcalc::f80::F80;
+use xlcalc_core::crt;
+use xlcalc_core::f80::F80;
 use xlcalc_variant::{change_type, flags, Locale, VarType, Variant};
 
 #[derive(Clone, Debug)]

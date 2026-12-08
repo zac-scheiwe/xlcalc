@@ -4,8 +4,8 @@ use super::write::Out;
 use super::wsheet::Cx;
 use crate::parse_rect;
 use crate::xml::Node;
-use xlcalc::FormulaContext;
-use xlcalc::Rect;
+use xlcalc_core::address::Rect;
+use xlcalc_model::token_classes::FormulaContext;
 
 const FONT: u32 = 0x0400_0000;
 const BORDER: u32 = 0x1000_0000;

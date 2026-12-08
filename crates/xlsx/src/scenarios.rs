@@ -1,6 +1,6 @@
 use crate::rawxml::escape_attr;
 use crate::xml::Node;
-use xlcalc::scenarios::{Scenario, ScenarioCell, SheetScenarios};
+use xlcalc_model::scenarios::{Scenario, ScenarioCell, SheetScenarios};
 
 pub(crate) fn read(sheet: &Node) -> Option<SheetScenarios> {
     let n = sheet.child("scenarios")?;
@@ -68,7 +68,7 @@ pub(crate) fn write(s: Option<&SheetScenarios>) -> Option<String> {
         for c in &sc.cells {
             o.push_str(&format!(
                 "<inputCells r=\"{}{}\" val=\"{}\"/>",
-                xlcalc::col_to_letters(c.col),
+                xlcalc_core::address::col_to_letters(c.col),
                 c.row + 1,
                 escape_attr(&c.value)
             ));

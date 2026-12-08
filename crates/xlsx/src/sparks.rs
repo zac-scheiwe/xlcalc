@@ -1,7 +1,8 @@
 use crate::rawxml::{escape_attr, escape_text};
 use crate::xml::Node;
-use xlcalc::sparkline::{SparkGroup, Sparkline};
-use xlcalc::{col_to_letters, parse_a1_rect, Rect, SheetId, Workbook};
+use xlcalc_core::address::{col_to_letters, parse_a1_rect, Rect, SheetId};
+use xlcalc_model::sparkline::{SparkGroup, Sparkline};
+use xlcalc_model::{workbook::Model, ModelBuilder};
 
 pub(crate) const URI: &str = "{05C60535-1F16-4fd2-B633-F4F36F0B64E0}";
 
@@ -45,14 +46,14 @@ fn cell_rect(t: &str) -> Option<Rect> {
     }
 }
 
-pub(crate) fn read(wb: &mut Workbook, sheet: SheetId, node: &Node) {
+pub(crate) fn read(b: &mut ModelBuilder, sheet: SheetId, node: &Node) {
     for gn in node.children("sparklineGroup") {
         let kind = match gn.attr("type") {
             Some("column") => 2,
             Some("stacked") => 3,
             _ => 1,
         };
-        let id = wb.next_spark_id();
+        let id = b.raw().doc_mut().next_spark_id();
         let mut g = SparkGroup::new(id, kind, false);
         if let Some(w) = gn.attr("lineWeight").and_then(|v| v.parse().ok()) {
             g.line_weight = w;
@@ -109,7 +110,7 @@ pub(crate) fn read(wb: &mut Workbook, sheet: SheetId, node: &Node) {
                             .strip_prefix('\'')
                             .and_then(|x| x.strip_suffix('\''))
                             .map_or_else(|| n.to_string(), |x| x.replace("''", "'"));
-                        match wb.sheet_by_name(&n) {
+                        match b.model().sheet_by_name(&n) {
                             Some(s) => s.id,
                             None => continue,
                         }
@@ -130,7 +131,7 @@ pub(crate) fn read(wb: &mut Workbook, sheet: SheetId, node: &Node) {
             }
         }
         if !g.lines.is_empty() {
-            wb.spark_groups_mut(sheet).push(g);
+            b.raw().doc_mut().spark_groups_mut(sheet).push(g);
         }
     }
 }
@@ -161,8 +162,8 @@ fn a1(r: &Rect, abs: bool) -> String {
     }
 }
 
-pub(crate) fn write(wb: &Workbook, sheet: SheetId) -> Option<String> {
-    let groups = wb.spark_groups(sheet);
+pub(crate) fn write(md: &Model, sheet: SheetId) -> Option<String> {
+    let groups = md.doc().spark_groups(sheet);
     if groups.is_empty() {
         return None;
     }
@@ -233,15 +234,15 @@ pub(crate) fn write(wb: &Workbook, sheet: SheetId) -> Option<String> {
         o.push_str("<x14:sparklines>");
         for l in &g.lines {
             let prefix = if l.src_sheet == sheet {
-                wb.sheet(sheet)
+                md.sheet(sheet)
             } else {
-                wb.sheet(l.src_sheet)
+                md.sheet(l.src_sheet)
             }
-            .map(|s| format!("{}!", xlcalc::testing::sheet_name_text(&s.name)))
+            .map(|s| format!("{}!", xlcalc_parser::print::sheet_name_text(&s.name)))
             .unwrap_or_default();
             o.push_str(&format!(
                 "<x14:sparkline><xm:f>{}</xm:f><xm:sqref>{}</xm:sqref></x14:sparkline>",
-                escape_text(&xlcalc::stored_formula_text(&format!(
+                escape_text(&xlcalc_parser::print::stored_formula_text(&format!(
                     "{prefix}{}",
                     a1(&l.src, g.abs)
                 ))),

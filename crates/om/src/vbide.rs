@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use xlcalc::SheetId;
+use xlcalc_core::address::SheetId;
 use xlcalc_variant::Variant;
 use xlcalc_vba::{ModuleKind, SourceModule};
 use xlcalc_vbaproject::write::{build, header, ModuleSource};
@@ -247,8 +247,12 @@ impl Application<'_> {
     pub(crate) fn ide_import(&mut self, b: BookId, part: &xlcalc_xlsx::VbaPart) {
         let Ok(book) = self.book_mut(b) else { return };
         book.ide.workbook_code = part.workbook_code_name.clone();
-        let ids: Vec<(SheetId, String)> =
-            book.wb.sheets().map(|s| (s.id, s.name.clone())).collect();
+        let ids: Vec<(SheetId, String)> = book
+            .wb
+            .model()
+            .sheets()
+            .map(|s| (s.id, s.name.clone()))
+            .collect();
         for (name, code) in &part.sheet_code_names {
             let id = ids.iter().find(|(_, n)| n == name).map(|(id, _)| *id);
             if let (Some(id), Some(code)) = (id, code) {
@@ -259,7 +263,7 @@ impl Application<'_> {
 
     fn ide_sync(&mut self, b: BookId) -> Result<(), OmError> {
         let book = self.book_mut(b)?;
-        let sheets: Vec<SheetId> = book.wb.sheets().map(|s| s.id).collect();
+        let sheets: Vec<SheetId> = book.wb.model().sheets().map(|s| s.id).collect();
         let mut taken: Vec<String> = book
             .vba
             .modules
@@ -331,7 +335,7 @@ impl Application<'_> {
     fn components(&self, b: BookId) -> Result<Vec<Comp>, OmError> {
         let book = self.book(b)?;
         let mut out = vec![Comp::Workbook];
-        out.extend(book.wb.sheets().map(|s| Comp::Sheet(s.id)));
+        out.extend(book.wb.model().sheets().map(|s| Comp::Sheet(s.id)));
         for m in &book.vba.modules {
             if m.kind == ModuleKind::Document {
                 continue;
@@ -356,7 +360,7 @@ impl Application<'_> {
                 .ide
                 .sheet_codes
                 .get(&s)
-                .filter(|_| book.wb.sheet(s).is_some())
+                .filter(|_| book.wb.model().sheet(s).is_some())
                 .cloned()
                 .ok_or_else(OmError::object_required),
             Comp::Module(uid) => book
@@ -524,6 +528,7 @@ impl Application<'_> {
             .map_err(|e| OmError::app_defined_with(&e.to_string()))?;
         let sheet_code_names = book
             .wb
+            .model()
             .sheets()
             .map(|s| book.ide.sheet_codes.get(&s.id).cloned().unwrap_or_default())
             .collect();

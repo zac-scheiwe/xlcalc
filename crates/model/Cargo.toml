@@ -1,0 +1,21 @@
+[package]
+name = "xlcalc-model"
+description = "Document model of the xlcalc engine: sheets, cells, formulas, names, tables, formats, drawings and pivot data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+xlcalc-core.workspace = true
+xlcalc-stack.workspace = true
+xlcalc-parser.workspace = true
+xlcalc-numfmt.workspace = true
+xlcalc-legacy-tables.workspace = true
+xlcalc-formula.workspace = true
+xlcalc-fnlib.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+rstar.workspace = true
+chrono.workspace = true
+rayon = "1.10"

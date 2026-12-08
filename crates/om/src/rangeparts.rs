@@ -1,9 +1,11 @@
 use crate::sheetprot::ProtObject;
 use std::sync::Arc;
 
-use xlcalc::hyperlink::{normalize_address, split_fragment, Hyperlink};
-use xlcalc::rich::{RichText, Run, RunValue};
-use xlcalc::{CellAddr, Rect, Selection, SheetId, Value};
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_core::Value;
+use xlcalc_model::hyperlink::{normalize_address, split_fragment, Hyperlink};
+use xlcalc_model::rich::{RichText, Run, RunValue};
+use xlcalc_model::workbook::Selection;
 use xlcalc_variant::Variant;
 
 use crate::addr::parse_range_text;
@@ -90,7 +92,7 @@ impl Application<'_> {
 
     fn live_runs(&self, r: &RangeRef) -> Option<(Arc<str>, Vec<Run>)> {
         let at = self.cell_at(r)?;
-        let rich = self.book(r.book).ok()?.wb.rich_text(at)?;
+        let rich = self.book(r.book).ok()?.wb.read().rich_text(at)?;
 
         (!rich.runs.is_empty()).then(|| (rich.text.clone(), rich.runs.clone()))
     }
@@ -102,7 +104,11 @@ impl Application<'_> {
         if let Ok(bk) = self.book_mut(r.book) {
             let mut names = part_names(member);
             names.push(member);
-            bk.wb.rich_unset(at, &names);
+            bk.wb
+                .own_mut()
+                .expect("a read-only view book is never borrowed mutably")
+                .doc_mut()
+                .rich_unset(at, &names);
         }
     }
 
@@ -117,6 +123,7 @@ impl Application<'_> {
             };
             out.extend(
                 bk.wb
+                    .read()
                     .rich_cells(sheet, rect)
                     .into_iter()
                     .map(|(row, col)| RangeRef {
@@ -189,7 +196,7 @@ impl Application<'_> {
                             .and_then(|(sheet, rect)| {
                                 let at = CellAddr::new(sheet, rect.r0, rect.c0);
                                 let wb = &self.book(r.book).ok()?.wb;
-                                Some((sheet, rect, wb.cell_style(at).clone()))
+                                Some((sheet, rect, wb.model().cell_style(at).clone()))
                             })
                     } else {
                         None
@@ -200,11 +207,12 @@ impl Application<'_> {
                 if let Some((sheet, rect, style)) = keep {
                     self.book_mut(r.book)?
                         .wb
+                        .own_mut()?
                         .set_style_with(sheet, rect, &|_| style.clone());
                 }
                 return put;
             };
-            let units: Vec<u16> = xlcalc::wide::units(&text).collect();
+            let units: Vec<u16> = xlcalc_core::text::wide::units(&text).collect();
             let (from, to) = span.bounds(&units);
             let mut runs = self.live_runs(r).map(|x| x.1).unwrap_or_default();
 
@@ -235,7 +243,7 @@ impl Application<'_> {
                 },
                 _ => vec![(member, v)],
             };
-            let n = xlcalc::wide::units(&text).count();
+            let n = xlcalc_core::text::wide::units(&text).count();
             if from < to {
                 let parts = parts
                     .iter()
@@ -264,8 +272,8 @@ impl Application<'_> {
             }
             let text = Arc::from(text.as_str());
             let wb = &mut self.book_mut(r.book)?.wb;
-            let phonetic = wb.rich_text(at).and_then(|x| x.phonetic.clone());
-            wb.rich_set(
+            let phonetic = wb.read().rich_text(at).and_then(|x| x.phonetic.clone());
+            wb.own_mut()?.doc_mut().rich_set(
                 at,
                 RichText {
                     text,
@@ -301,13 +309,13 @@ impl Application<'_> {
         };
         let names = part_names(m.name);
         let color_index = m.name == "ColorIndex";
-        let theme = self.book(r.book)?.wb.style_table().theme.clone();
+        let theme = self.book(r.book)?.wb.doc().style_table().theme.clone();
         let base_index = match &base {
             Variant::I4(-4105) => 1,
             Variant::I4(n) => *n,
             _ => 1,
         };
-        let units: Vec<u16> = xlcalc::wide::units(&text).collect();
+        let units: Vec<u16> = xlcalc_core::text::wide::units(&text).collect();
         let (mut from, mut to) = span.bounds(&units);
         if from >= to {
             if units.is_empty() {
@@ -371,20 +379,21 @@ impl Application<'_> {
         if let (Some(Variant::I4(i)), "ColorIndex") = (a.put.as_ref(), m.name) {
             if let Some(&rgb) = usize::try_from(i - 1)
                 .ok()
-                .and_then(|k| xlcalc::style::PALETTE.get(k))
+                .and_then(|k| xlcalc_core::style::PALETTE.get(k))
             {
                 return Ok(((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF));
             }
         }
         let (sheet, rect) = self.resolve(r)?;
         let at = CellAddr::new(sheet, rect.r0, rect.c0);
-        let saved = self.book(r.book)?.wb.cell_style(at).clone();
+        let saved = self.book(r.book)?.wb.model().cell_style(at).clone();
         let put = self.font_member(&StyleOwner::Range(*r), m, a);
         let wb = &mut self.book_mut(r.book)?.wb;
-        let color = wb.cell_style(at).font.color;
-        let rgb = wb.style_table().theme.rgb_cv(color, 0);
+        let color = wb.model().cell_style(at).font.color;
+        let rgb = wb.doc().style_table().theme.rgb_cv(color, 0);
         let bgr = ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF);
-        wb.set_style_with(sheet, rect, &|_| saved.clone());
+        wb.own_mut()?
+            .set_style_with(sheet, rect, &|_| saved.clone());
         put?;
         Ok(bgr)
     }
@@ -396,10 +405,10 @@ impl Application<'_> {
         }
         let wb = &self.book(r.book)?.wb;
         let at = CellAddr::new(sheet, rect.r0, rect.c0);
-        if wb.formula_text(at).is_some() {
+        if wb.read().formula_text(at).is_some() {
             return Ok(None);
         }
-        Ok(match wb.value(at) {
+        Ok(match wb.read().value(at) {
             Value::Text(t) => Some(t.to_string()),
             _ => None,
         })
@@ -409,7 +418,9 @@ impl Application<'_> {
         let (sheet, rect) = self.resolve(r)?;
         let wb = &self.book(r.book)?.wb;
         let at = CellAddr::new(sheet, rect.r0, rect.c0);
-        Ok(rect.is_cell() && wb.formula_text(at).is_none() && matches!(wb.value(at), Value::Blank))
+        Ok(rect.is_cell()
+            && wb.read().formula_text(at).is_none()
+            && matches!(wb.read().value(at), Value::Blank))
     }
 
     pub(crate) fn hyperlinks_member(
@@ -422,10 +433,10 @@ impl Application<'_> {
     ) -> Result<Variant, OmError> {
         use InvokeKind::*;
 
-        let whole = rect == crate::objects::whole_sheet();
+        let whole = rect == crate::objects::whole_sheet(self.grid);
         let ids = |this: &Application| -> Result<Vec<u32>, OmError> {
             let wb = &this.book(book)?.wb;
-            let links = wb.hyperlinks(sheet);
+            let links = wb.doc().hyperlinks(sheet);
             let cells = links
                 .iter()
                 .filter(|h| h.shape.is_none() && h.rect.intersection(&rect).is_some());
@@ -434,7 +445,7 @@ impl Application<'_> {
                 .iter()
                 .filter(|_| whole)
                 .filter_map(|h| {
-                    let z = wb.drawing(sheet)?.index_of(h.shape?)?;
+                    let z = wb.doc().drawing(sheet)?.index_of(h.shape?)?;
                     Some((z, h.id))
                 })
                 .collect();
@@ -466,7 +477,11 @@ impl Application<'_> {
             }
             ("Delete", Func) => {
                 for id in ids(self)? {
-                    self.book_mut(book)?.wb.hyperlink_remove(sheet, id);
+                    self.book_mut(book)?
+                        .wb
+                        .own_mut()?
+                        .doc_mut()
+                        .hyperlink_remove(sheet, id);
                 }
                 Ok(Variant::Empty)
             }
@@ -484,9 +499,9 @@ impl Application<'_> {
                 let doe = z.rem_euclid(146_097);
                 let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
                 let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-                let mp = (5 * doy + 2) / 153;
-                let day = doy - (153 * mp + 2) / 5 + 1;
-                let month = if mp < 10 { mp + 3 } else { mp - 9 };
+                let arith = (5 * doy + 2) / 153;
+                let day = doy - (153 * arith + 2) / 5 + 1;
+                let month = if arith < 10 { arith + 3 } else { arith - 9 };
                 let year = yoe + era * 400 + i64::from(month <= 2);
                 Variant::Bstr(format!("{day}/{month:02}/{year}"))
             }
@@ -514,7 +529,12 @@ impl Application<'_> {
                 let (rs, r) = self
                     .range_arg(Some(v))
                     .map_err(|_| OmError::arg(DISP_E_TYPEMISMATCH, 0))?;
-                let text = match self.book(book)?.wb.value(CellAddr::new(rs, r.r0, r.c0)) {
+                let text = match self
+                    .book(book)?
+                    .wb
+                    .read()
+                    .value(CellAddr::new(rs, r.r0, r.c0))
+                {
                     Value::Text(t) => t.to_string(),
                     Value::Number(n) => a.variant_string(&Variant::R8(n))?.unwrap_or_default(),
                     Value::Blank => String::new(),
@@ -564,9 +584,10 @@ impl Application<'_> {
             let mut sub = a.string(2)?.unwrap_or_default();
             if hashed {
                 if sub.is_empty() {
-                    sub = address;
+                    sub = std::mem::take(&mut address);
+                } else {
+                    address.clear();
                 }
-                address = String::new();
             } else if let (a, Some(frag)) = split_fragment(&address) {
                 address = a;
                 if sub.is_empty() {
@@ -582,7 +603,12 @@ impl Application<'_> {
                 name: None,
                 shape: Some(sid),
             };
-            let id = self.book_mut(sb)?.wb.hyperlink_add(ss, link);
+            let id = self
+                .book_mut(sb)?
+                .wb
+                .own_mut()?
+                .doc_mut()
+                .hyperlink_add(ss, link);
             return Ok(self.alloc(Object::Hyperlink(book, ss, id)));
         }
         let Some(Variant::Dispatch(Some(_))) = a.get(0) else {
@@ -601,7 +627,7 @@ impl Application<'_> {
             self.object_guard(anchor_book, sheet, ProtObject::Hyperlink, Some(*rect))?;
         }
         let raw = a.string(1)?.unwrap_or_default();
-        if xlcalc::hyperlink::add_refused(
+        if xlcalc_model::hyperlink::add_refused(
             &raw,
             &a.string(2)?.unwrap_or_default(),
             &a.string(3)?.unwrap_or_default(),
@@ -613,9 +639,10 @@ impl Application<'_> {
         let mut sub = a.string(2)?.unwrap_or_default();
         if hashed {
             if sub.is_empty() {
-                sub = address;
+                sub = std::mem::take(&mut address);
+            } else {
+                address.clear();
             }
-            address = String::new();
         } else if let (a, Some(frag)) = split_fragment(&address) {
             address = a;
             if sub.is_empty() {
@@ -642,14 +669,14 @@ impl Application<'_> {
             let at = CellAddr::new(sheet, rect.r0, rect.c0);
             let wb = &mut self.book_mut(anchor_book)?.wb;
             if let Some(t) = shown.filter(|_| k == 0) {
-                let constant = wb.formula_text(at).is_none();
-                let blank = constant && matches!(wb.value(at), Value::Blank);
-                let text = constant && matches!(wb.value(at), Value::Text(_));
+                let constant = wb.read().formula_text(at).is_none();
+                let blank = constant && matches!(wb.read().value(at), Value::Blank);
+                let text = constant && matches!(wb.read().value(at), Value::Text(_));
                 if blank || (text && ttd_given) {
-                    crate::range::enter_text(wb, at, &t, false, a.lcid)?;
+                    crate::range::enter_text(wb.own_mut()?, at, &t, false, a.lcid)?;
                 }
             }
-            let id = wb.hyperlink_add(sheet, link);
+            let id = wb.own_mut()?.doc_mut().hyperlink_add(sheet, link);
             first.get_or_insert(id);
             self.hyperlink_style(anchor_book, sheet, *rect)?;
         }
@@ -697,19 +724,24 @@ impl Application<'_> {
                 return Ok(());
             };
             book = opened;
-            sheet = self.book(book)?.wb.active_sheet();
+            sheet = self.book(book)?.wb.model().active_sheet();
         }
         let wb = &self.book(book)?.wb;
         let sub = sub_address.trim();
-        let named = wb.names().lookup(&sub.to_uppercase(), sheet).and_then(|d| {
-            let t = d.refers_to.trim_start_matches('=').replace('$', "");
-            parse_range_text(wb, sheet, &t)
-        });
-        let target = parse_range_text(wb, sheet, sub).or(named);
+        let named = wb
+            .model()
+            .names()
+            .lookup(&sub.to_uppercase(), sheet)
+            .and_then(|d| {
+                let t = d.refers_to.trim_start_matches('=').replace('$', "");
+                parse_range_text(wb.read(), sheet, &t)
+            });
+        let target = parse_range_text(wb.read(), sheet, sub).or(named);
         if let Some((s, rect)) = target {
             self.select(book, s, Selection::of(&[rect]))?;
             self.book_mut(book)?
                 .wb
+                .own_mut()?
                 .set_active_sheet(s)
                 .map_err(edit_error)?;
             self.active = Some(book);
@@ -744,6 +776,7 @@ impl Application<'_> {
         let link = self
             .book(book)?
             .wb
+            .doc()
             .hyperlinks(sheet)
             .iter()
             .find(|h| h.id == id)
@@ -759,11 +792,17 @@ impl Application<'_> {
         let e_fail = || OmError::exception(0x8000_4005_u32 as i32, None);
 
         let too_long = |t: &str| {
-            (xlcalc::wide::units(t).count() > 254)
+            (xlcalc_core::text::wide::units(t).count() > 254)
                 .then(|| OmError::exception(0x8007_000E_u32 as i32, None))
         };
         let edit = |this: &mut Application, f: &dyn Fn(&mut Hyperlink)| -> Result<(), OmError> {
-            if let Some(h) = this.book_mut(book)?.wb.hyperlink_mut(sheet, id) {
+            if let Some(h) = this
+                .book_mut(book)?
+                .wb
+                .own_mut()?
+                .doc_mut()
+                .hyperlink_mut(sheet, id)
+            {
                 f(h);
             }
             Ok(())
@@ -823,8 +862,8 @@ impl Application<'_> {
             ("TextToDisplay", Get | Put) if link.shape.is_some() => Err(e_fail()),
             ("TextToDisplay", Get) => {
                 let wb = &self.book(book)?.wb;
-                Ok(match wb.value(at) {
-                    Value::Text(t) if wb.formula_text(at).is_none() && !t.is_empty() => {
+                Ok(match wb.read().value(at) {
+                    Value::Text(t) if wb.read().formula_text(at).is_none() && !t.is_empty() => {
                         Variant::Bstr(t.chars().take(255).collect())
                     }
                     _ => Variant::BstrNull,
@@ -837,10 +876,10 @@ impl Application<'_> {
 
                 if matches!(a.put, Some(Variant::Empty)) {
                     let wb = &mut self.book_mut(book)?.wb;
-                    let constant = wb.formula_text(at).is_none();
-                    let again = matches!(wb.value(at), Value::Text(_) | Value::Bool(_));
+                    let constant = wb.read().formula_text(at).is_none();
+                    let again = matches!(wb.read().value(at), Value::Text(_) | Value::Bool(_));
                     if let Some(t) = link.display_name().filter(|_| constant && again) {
-                        crate::range::enter_text(wb, at, &t, false, a.lcid)?;
+                        crate::range::enter_text(wb.own_mut()?, at, &t, false, a.lcid)?;
                     }
                     return Ok(Variant::Empty);
                 }
@@ -853,14 +892,14 @@ impl Application<'_> {
                     v = link.sub_address.clone();
                 }
 
-                if xlcalc::wide::units(&v).count() > 0x824 {
+                if xlcalc_core::text::wide::units(&v).count() > 0x824 {
                     return Err(OmError::exception(0x8007_0057_u32 as i32, None));
                 }
                 edit(self, &|h| h.name = Some(v.clone()))?;
 
                 if !v.is_empty() {
                     let wb = &mut self.book_mut(book)?.wb;
-                    crate::range::enter_text(wb, at, &v, false, a.lcid)?;
+                    crate::range::enter_text(wb.own_mut()?, at, &v, false, a.lcid)?;
                 }
                 Ok(Variant::Empty)
             }
@@ -931,7 +970,11 @@ impl Application<'_> {
                 {
                     return Err(OmError::app_defined_with(crate::sheetprot::LOCKED_CELL));
                 }
-                self.book_mut(book)?.wb.hyperlink_remove(sheet, id);
+                self.book_mut(book)?
+                    .wb
+                    .own_mut()?
+                    .doc_mut()
+                    .hyperlink_remove(sheet, id);
                 if link.shape.is_none() {
                     self.unhyperlink_style(book, sheet, link.rect)?;
                 }
@@ -957,7 +1000,7 @@ impl Application<'_> {
             let Some(s) = &source else {
                 return String::new();
             };
-            let units: Vec<u16> = xlcalc::wide::units(s).collect();
+            let units: Vec<u16> = xlcalc_core::text::wide::units(s).collect();
             let from = usize::try_from(span.start.unwrap_or(1).max(1) - 1).unwrap_or(0);
 
             let len = span
@@ -965,7 +1008,7 @@ impl Application<'_> {
                 .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
             let to = snap(&units, from.saturating_add(len).min(units.len()));
             let from = snap(&units, from.min(units.len()));
-            xlcalc::wide::from_units(&units[from..to.max(from)])
+            xlcalc_core::text::wide::from_units(&units[from..to.max(from)])
         };
         match (m.name, m.kind) {
             ("Text" | "Caption", Get) if !usable => Err(fail(&format!(
@@ -984,7 +1027,7 @@ impl Application<'_> {
                     _ => self.put_string(a)?,
                 };
 
-                if xlcalc::wide::units(&t).count() > 255 {
+                if xlcalc_core::text::wide::units(&t).count() > 255 {
                     return Err(fail(&format!(
                         "Unable to set the {} property of the Characters class",
                         m.name
@@ -992,7 +1035,8 @@ impl Application<'_> {
                 }
 
                 let old = source.as_deref().unwrap_or("");
-                if xlcalc::wide::units(&characters_spliced(old, span, &t)).count() > 255 {
+                if xlcalc_core::text::wide::units(&characters_spliced(old, span, &t)).count() > 255
+                {
                     return Ok(Variant::Empty);
                 }
                 self.characters_replace(r, span, old, &t)?;
@@ -1010,7 +1054,7 @@ impl Application<'_> {
 
             ("Text" | "Caption", Get) => {
                 let t = text();
-                if xlcalc::wide::units(&t).count() > 256 {
+                if xlcalc_core::text::wide::units(&t).count() > 256 {
                     return Err(fail(&format!(
                         "Unable to get the {} property of the Characters class",
                         m.name
@@ -1025,7 +1069,7 @@ impl Application<'_> {
                     "Unable to get the Count property of the Characters class",
                 )),
                 (_, _, Some(s)) => Ok(Variant::I4(
-                    i32::try_from(xlcalc::wide::units(s).count()).unwrap_or(i32::MAX),
+                    i32::try_from(xlcalc_core::text::wide::units(s).count()).unwrap_or(i32::MAX),
                 )),
                 _ if self.is_blank_cell(r)? => Ok(Variant::I4(0)),
                 _ => Ok(Variant::Empty),
@@ -1053,6 +1097,7 @@ impl Application<'_> {
         let at = CellAddr::new(sheet, rect.r0, rect.c0);
         self.book_mut(r.book)?
             .wb
+            .own_mut()?
             .set_value(at, Value::Text(out.as_str().into()));
         Ok(())
     }
@@ -1095,7 +1140,7 @@ const FONT_PARTS: [&str; 14] = [
 ];
 
 fn characters_spliced(old: &str, span: CharSpan, new: &str) -> String {
-    let mut out: Vec<u16> = xlcalc::wide::units(old).collect();
+    let mut out: Vec<u16> = xlcalc_core::text::wide::units(old).collect();
     let n = out.len();
     let from = usize::try_from(span.start.unwrap_or(1).max(1) - 1)
         .unwrap_or(0)
@@ -1105,6 +1150,6 @@ fn characters_spliced(old: &str, span: CharSpan, new: &str) -> String {
         Some(len) => (from + usize::try_from(len).unwrap_or(0)).min(n),
     };
     let (from, to) = (snap(&out, from), snap(&out, to));
-    out.splice(from..to, xlcalc::wide::units(new));
-    xlcalc::wide::from_units(&out)
+    out.splice(from..to, xlcalc_core::text::wide::units(new));
+    xlcalc_core::text::wide::from_units(&out)
 }

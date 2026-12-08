@@ -1,12 +1,14 @@
 use std::sync::Arc;
-use xlcalc::style::Style;
-use xlcalc::{CellAddr, DateSystem, EditError, Notice, Rect, SheetId, Value, Workbook, XlError};
+use xlcalc::Workbook;
+use xlcalc_calc::calc_notes::Notice;
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_core::datetime::DateSystem;
+use xlcalc_core::style::Style;
+use xlcalc_core::{Value, XlError};
+use xlcalc_model::workbook::EditError;
 use xlcalc_variant::{change_type, HResult, Locale, VarType, Variant};
 
-use crate::addr::{
-    external_prefix, max_cols, max_rows, parse_areas_text, parse_range_text, range_text,
-    AddressStyle,
-};
+use crate::addr::{external_prefix, parse_areas_text, parse_range_text, range_text, AddressStyle};
 use crate::app::{unsupported, Application, BookId, Mode, Object, RangeRef};
 use crate::cmdargs::Reader;
 use crate::conv::{
@@ -38,7 +40,7 @@ fn union_add(mut list: Vec<Rect>, area: Rect) -> Vec<Rect> {
     list
 }
 
-fn header_class(wb: &Workbook, at: CellAddr) -> Option<(u8, Style)> {
+fn header_class(wb: xlcalc_calc::host::BookRef<'_>, at: CellAddr) -> Option<(u8, Style)> {
     let kind = match wb.value(at) {
         Value::Blank => return None,
         Value::Number(_) => 1,
@@ -47,22 +49,27 @@ fn header_class(wb: &Workbook, at: CellAddr) -> Option<(u8, Style)> {
         Value::Error(_) => 4,
         Value::Array(_) | Value::Lambda(_) => 5,
     };
-    let mut st = wb.cell_style(at).clone();
+    let mut st = wb.model.cell_style(at).clone();
     st.locked = true;
     st.formula_hidden = false;
     st.named = Arc::from("");
     st.custom_code = false;
     st.implicit_general = false;
 
-    st.borders = xlcalc::style::Borders {
-        bottom: wb.shown_border(at, xlcalc::style::Edge::Bottom),
+    st.borders = xlcalc_core::style::Borders {
+        bottom: wb.model.shown_border(at, xlcalc_core::style::Edge::Bottom),
         ..Default::default()
     };
     Some((kind, st))
 }
 
-fn header_row_count(wb: &Workbook, sheet: SheetId, rect: Rect) -> i32 {
-    if rect.r0 == rect.r1 || (rect.c0 == 0 && rect.c1 == max_cols() - 1) {
+fn header_row_count(
+    grid: crate::addr::Grid,
+    wb: xlcalc_calc::host::BookRef<'_>,
+    sheet: SheetId,
+    rect: Rect,
+) -> i32 {
+    if rect.r0 == rect.r1 || (rect.c0 == 0 && rect.c1 == grid.cols() - 1) {
         return 0;
     }
     let row = |r: u32| -> Vec<Option<(u8, Style)>> {
@@ -74,7 +81,7 @@ fn header_row_count(wb: &Workbook, sheet: SheetId, rect: Rect) -> i32 {
     let mut seen = false;
     let mut run = 0;
     let mut r = rect.r0;
-    while r < max_rows() && run < 3 {
+    while r < grid.rows() && run < 3 {
         let cur = row(r);
         if cur.iter().all(Option::is_none) {
             if seen {
@@ -121,7 +128,12 @@ enum R1c1Tok {
     Col(String),
 }
 
-pub(crate) fn r1c1_to_a1(text: &str, row: u32, col: u32) -> Option<String> {
+pub(crate) fn r1c1_to_a1(
+    grid: crate::addr::Grid,
+    text: &str,
+    row: u32,
+    col: u32,
+) -> Option<String> {
     let b: Vec<char> = text.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -184,7 +196,7 @@ pub(crate) fn r1c1_to_a1(text: &str, row: u32, col: u32) -> Option<String> {
             j += 1;
         }
         if matches!(c, 'R' | 'r' | 'C' | 'c') {
-            if let Some((tok, used)) = parse_r1c1_ref(&b[i..], row, col).ok()? {
+            if let Some((tok, used)) = parse_r1c1_ref(grid, &b[i..], row, col).ok()? {
                 let after = b.get(i + used).copied();
                 if !after.is_some_and(|a| ident(a) || a == '(') {
                     let colon_after = after == Some(':')
@@ -231,7 +243,7 @@ pub(crate) fn r1c1_to_a1(text: &str, row: u32, col: u32) -> Option<String> {
         if word.contains('$') {
             return None;
         }
-        if xlcalc::parser::r1c1::forced_name(&word) && b.get(j) != Some(&'(') {
+        if xlcalc_parser::r1c1::forced_name(&word) && b.get(j) != Some(&'(') {
             out.push('\u{1}');
         }
         out.push_str(&word);
@@ -240,7 +252,12 @@ pub(crate) fn r1c1_to_a1(text: &str, row: u32, col: u32) -> Option<String> {
     Some(out)
 }
 
-fn parse_r1c1_ref(s: &[char], row: u32, col: u32) -> Result<Option<(R1c1Tok, usize)>, ()> {
+fn parse_r1c1_ref(
+    grid: crate::addr::Grid,
+    s: &[char],
+    row: u32,
+    col: u32,
+) -> Result<Option<(R1c1Tok, usize)>, ()> {
     #[derive(Clone, Copy)]
     enum Part {
         Abs(i64),
@@ -276,12 +293,17 @@ fn parse_r1c1_ref(s: &[char], row: u32, col: u32) -> Result<Option<(R1c1Tok, usi
         }
     }
 
-    fn resolve(p: Option<Part>, host: u32, max: u32) -> Result<Option<(u32, bool)>, ()> {
+    fn resolve(
+        grid: crate::addr::Grid,
+        p: Option<Part>,
+        host: u32,
+        max: u32,
+    ) -> Result<Option<(u32, bool)>, ()> {
         match p {
             None => Ok(Some((host, false))),
             Some(Part::Abs(0)) => Ok(None),
 
-            Some(Part::Abs(n)) if n > i64::from(max) && max == max_cols() => Err(()),
+            Some(Part::Abs(n)) if n > i64::from(max) && max == grid.cols() => Err(()),
             Some(Part::Abs(n)) if n > i64::from(max) => Ok(None),
             Some(Part::Abs(n)) => Ok(Some((n as u32 - 1, true))),
             Some(Part::Rel(d)) if d.unsigned_abs() >= u64::from(max) => Err(()),
@@ -307,15 +329,15 @@ fn parse_r1c1_ref(s: &[char], row: u32, col: u32) -> Result<Option<(R1c1Tok, usi
         }
     };
     let row_txt = |p: Option<Part>| -> Result<Option<String>, ()> {
-        Ok(resolve(p, row, max_rows())?
+        Ok(resolve(grid, p, row, grid.rows())?
             .map(|(n, abs)| format!("{}{}", if abs { "$" } else { "" }, n + 1)))
     };
     let col_txt = |p: Option<Part>| -> Result<Option<String>, ()> {
-        Ok(resolve(p, col, max_cols())?.map(|(n, abs)| {
+        Ok(resolve(grid, p, col, grid.cols())?.map(|(n, abs)| {
             format!(
                 "{}{}",
                 if abs { "$" } else { "" },
-                xlcalc::col_to_letters(n)
+                xlcalc_core::address::col_to_letters(n)
             )
         }))
     };
@@ -406,13 +428,13 @@ impl Application<'_> {
         }
         let book = self.active_book()?.name.clone();
         match convert(
+            self.grid,
             &formula,
             from,
             to.unwrap_or(Style::R1c1),
             mode,
             &book,
-            row,
-            col,
+            (row, col),
         ) {
             Some(t) => Ok(Variant::Bstr(t)),
             None => err(),
@@ -429,27 +451,36 @@ impl Application<'_> {
         book: BookId,
         sheet: SheetId,
         rect: Rect,
-        f: impl Fn(&Workbook, CellAddr) -> Variant,
+        f: impl Fn(xlcalc_calc::host::BookRef<'_>, CellAddr) -> Variant,
     ) -> Result<Variant, OmError> {
         let wb = &self.book(book)?.wb;
         if rect.is_cell() {
-            return Ok(f(wb, CellAddr::new(sheet, rect.r0, rect.c0)));
+            return Ok(f(wb.read(), CellAddr::new(sheet, rect.r0, rect.c0)));
         }
         if rect.cell_count() > MAX_READ_CELLS {
             return Err(OmError::exception(vba_scode(7), None));
         }
         let items = Application::rect_cells(sheet, rect)
-            .map(|a| f(wb, a))
+            .map(|a| f(wb.read(), a))
             .collect();
         Ok(array_variant(rect.rows(), rect.cols(), items))
     }
 
-    pub(crate) fn value_variant(wb: &Workbook, a: CellAddr, flavour: Flavour) -> Variant {
-        let d1904 = wb.settings().date_system == DateSystem::D1904;
-        cell_variant(&wb.value(a), wb.number_format(a), flavour, d1904)
+    pub(crate) fn value_variant(
+        wb: xlcalc_calc::host::BookRef<'_>,
+        a: CellAddr,
+        flavour: Flavour,
+    ) -> Variant {
+        let d1904 = wb.model.settings().date_system == DateSystem::D1904;
+        cell_variant(&wb.value(a), wb.model.number_format(a), flavour, d1904)
     }
 
-    pub(crate) fn formula_variant(wb: &Workbook, a: CellAddr, r1c1: bool, legacy: bool) -> Variant {
+    pub(crate) fn formula_variant(
+        wb: xlcalc_calc::host::BookRef<'_>,
+        a: CellAddr,
+        r1c1: bool,
+        legacy: bool,
+    ) -> Variant {
         let text = if r1c1 && legacy {
             wb.legacy_formula_text_r1c1(a)
         } else if r1c1 {
@@ -459,11 +490,11 @@ impl Application<'_> {
         } else {
             wb.formula_text(a)
         };
-        let spilled_child = wb.spill_anchor(a).is_some_and(|anchor| anchor != a);
+        let spilled_child = wb.model.spill_anchor(a).is_some_and(|anchor| anchor != a);
         Variant::Bstr(text.unwrap_or_else(|| match wb.value(a) {
             _ if spilled_child => String::new(),
             Value::Blank => String::new(),
-            Value::Number(n) => xlcalc::format_general(n),
+            Value::Number(n) => xlcalc_core::number::format_general(n),
             Value::Text(t) => t.to_string(),
             Value::Bool(b) => if b { "TRUE" } else { "FALSE" }.into(),
             Value::Error(e) => e.to_string(),
@@ -476,7 +507,7 @@ impl Application<'_> {
         book: BookId,
         sheet: SheetId,
         rect: Rect,
-        f: impl Fn(&Workbook, CellAddr) -> Variant,
+        f: impl Fn(xlcalc_calc::host::BookRef<'_>, CellAddr) -> Variant,
     ) -> Result<Variant, OmError> {
         self.same_or_null_in(book, &[(sheet, rect)], f)
     }
@@ -485,13 +516,13 @@ impl Application<'_> {
         &self,
         book: BookId,
         parts: &[(SheetId, Rect)],
-        f: impl Fn(&Workbook, &Style) -> Variant,
+        f: impl Fn(xlcalc_calc::host::BookRef<'_>, &Style) -> Variant,
     ) -> Result<Variant, OmError> {
         let wb = &self.book(book)?.wb;
         let mut values = parts
             .iter()
-            .flat_map(|&(sheet, rect)| wb.range_styles(sheet, rect))
-            .map(|s| f(wb, s));
+            .flat_map(|&(sheet, rect)| wb.model().range_styles(sheet, rect))
+            .map(|s| f(wb.read(), s));
         let first = values.next().unwrap_or(Variant::Null);
         Ok(if values.all(|v| v == first) {
             first
@@ -504,13 +535,13 @@ impl Application<'_> {
         &self,
         book: BookId,
         parts: &[(SheetId, Rect)],
-        f: impl Fn(&Workbook, CellAddr) -> Variant,
+        f: impl Fn(xlcalc_calc::host::BookRef<'_>, CellAddr) -> Variant,
     ) -> Result<Variant, OmError> {
         let wb = &self.book(book)?.wb;
         let mut first: Option<Variant> = None;
         for &(sheet, rect) in parts {
             for a in Application::rect_cells(sheet, rect) {
-                let v = f(wb, a);
+                let v = f(wb.read(), a);
                 match &first {
                     None => first = Some(v),
                     Some(p) if *p == v => {}
@@ -540,7 +571,7 @@ impl Application<'_> {
             [rect] if rect.is_cell() => {
                 let wb = &self.book(book)?.wb;
                 Ok(Self::value_variant(
-                    wb,
+                    wb.read(),
                     CellAddr::new(sheet, rect.r0, rect.c0),
                     Flavour::Value,
                 ))
@@ -597,13 +628,13 @@ impl Application<'_> {
         rect: Rect,
         a: &Args,
     ) -> Result<Variant, OmError> {
-        let (rw_max, col_max) = (i64::from(max_rows()), i64::from(max_cols()));
+        let (rw_max, col_max) = (i64::from(self.grid.rows()), i64::from(self.grid.cols()));
         let given = |i: usize| a.get(i).is_some_and(|v| !is_missing(v));
         let (r0, c0) = (i64::from(rect.r0), i64::from(rect.c0));
         let (r1, c1) = (i64::from(rect.r1), i64::from(rect.c1));
         let text_ref = |i: usize| match a.get(i) {
             Some(Variant::Bstr(t)) => {
-                crate::addr::sz_to_ref(t, true).and_then(crate::addr::fit_grid)
+                crate::addr::sz_to_ref(t, true).and_then(|r| self.grid.fit(r))
             }
             _ => None,
         };
@@ -690,8 +721,14 @@ impl Application<'_> {
             }
         }
 
-        let found = grid_rect(r0 + ro, c0 + co, r0 + ro + height, c0 + co + width)
-            .ok_or_else(OmError::app_defined)?;
+        let found = grid_rect(
+            self.grid,
+            r0 + ro,
+            c0 + co,
+            r0 + ro + height,
+            c0 + co + width,
+        )
+        .ok_or_else(OmError::app_defined)?;
         self.sub_range(r, sheet, found, mode)
     }
 
@@ -704,14 +741,14 @@ impl Application<'_> {
         below: bool,
     ) -> Result<Variant, OmError> {
         let (sheet, rect) = at;
-        let whole_rows = shift == Some(3) || rect.c0 == 0 && rect.c1 == max_cols() - 1;
+        let whole_rows = shift == Some(3) || rect.c0 == 0 && rect.c1 == self.grid.cols() - 1;
         let whole_cols =
-            !whole_rows && (shift == Some(4) || rect.r0 == 0 && rect.r1 == max_rows() - 1);
+            !whole_rows && (shift == Some(4) || rect.r0 == 0 && rect.r1 == self.grid.rows() - 1);
         if !(whole_rows || whole_cols) && shift.is_some_and(|s| !(1..=2).contains(&s)) {
             return Err(OmError::app_defined());
         }
         let wb = &mut self.book_mut(book)?.wb;
-        wb.insert_format_below = below;
+        wb.own_mut()?.set_insert_format_below(below);
         let band = if whole_rows {
             Some((true, rect.r0, rect.rows()))
         } else if whole_cols {
@@ -722,21 +759,21 @@ impl Application<'_> {
         let done = if whole_rows {
             let n = rect.rows();
             if insert {
-                wb.insert_rows(sheet, rect.r0, n)
+                wb.own_mut()?.insert_rows(sheet, rect.r0, n)
             } else {
-                wb.delete_rows(sheet, rect.r0, n)
+                wb.own_mut()?.delete_rows(sheet, rect.r0, n)
             }
         } else if whole_cols {
             let n = rect.cols();
             if insert {
-                wb.insert_cols(sheet, rect.c0, n)
+                wb.own_mut()?.insert_cols(sheet, rect.c0, n)
             } else {
-                wb.delete_cols(sheet, rect.c0, n)
+                wb.own_mut()?.delete_cols(sheet, rect.c0, n)
             }
         } else {
             let down = match shift {
                 Some(s) => s == 2,
-                None => match wb.data_beside(sheet, rect, insert) {
+                None => match wb.model().data_beside(sheet, rect, insert) {
                     (true, false) => false,
                     (false, true) => true,
                     (true, true) => rect.cols() >= rect.rows(),
@@ -744,12 +781,12 @@ impl Application<'_> {
                 },
             };
             if insert {
-                wb.insert_cells(sheet, rect, down)
+                wb.own_mut()?.insert_cells(sheet, rect, down)
             } else {
-                wb.delete_cells(sheet, rect, down)
+                wb.own_mut()?.delete_cells(sheet, rect, down)
             }
         };
-        wb.insert_format_below = false;
+        wb.own_mut()?.set_insert_format_below(false);
         done.map_err(edit_error)?;
         if let Some((rows, at, n)) = band {
             self.follow_source_shift(book, sheet, rows, at, n, insert);
@@ -776,7 +813,7 @@ impl Application<'_> {
             self.resolve(r)
                 .ok()
                 .and_then(|(sheet, rect)| {
-                    let sh = self.book(r.book).ok()?.wb.sheet(sheet)?;
+                    let sh = self.book(r.book).ok()?.wb.model().sheet(sheet)?;
                     Some(
                         sh.entries_in(rect)
                             .map(|(row, col, _)| (sheet, row, col))
@@ -802,7 +839,7 @@ impl Application<'_> {
                 let gone: Vec<_> = held
                     .into_iter()
                     .filter(|&(s, row, col)| {
-                        matches!(b.wb.value(CellAddr::new(s, row, col)), Value::Blank)
+                        matches!(b.wb.read().value(CellAddr::new(s, row, col)), Value::Blank)
                     })
                     .collect();
                 self.emptied
@@ -837,8 +874,8 @@ impl Application<'_> {
 
         if let Ok(b) = self.book_mut(book) {
             match vifmt_effect(m.name, m.kind) {
-                Vifmt::Exact => b.wb.note_exact_cell_format(top_left),
-                Vifmt::Reset => b.wb.note_number_format(None),
+                Vifmt::Exact => b.wb.own_mut()?.note_exact_cell_format(top_left),
+                Vifmt::Reset => b.wb.own_mut()?.note_number_format(None),
                 Vifmt::Leaves => {}
             }
         }
@@ -860,7 +897,7 @@ impl Application<'_> {
                 Ok(self.alloc(Object::Areas(areas)))
             }
             ("Calculate" | "CalculateRowMajorOrder", Func) => {
-                self.book_mut(book)?.wb.calculate_range(sheet, rect);
+                self.book_mut(book)?.wb.own_mut()?.calculate_range(sheet, rect);
                 Ok(Variant::Null)
             }
             ("Cells" | "Rows" | "Columns", Get) => {
@@ -876,10 +913,10 @@ impl Application<'_> {
                 self.sub_range(r, sheet, rect, mode)
             }
             ("ClearContents", Func) => {
-                self.book_mut(book)?.wb.hl_clear(sheet, &rect);
+                self.book_mut(book)?.wb.own_mut()?.doc_mut().hl_clear(sheet, &rect);
                 self.book_mut(book)?
                     .wb
-                    .clear_range(sheet, rect)
+                    .own_mut()?.clear_range(sheet, rect)
                     .map_err(edit_error)?;
                 Ok(Variant::Empty)
             }
@@ -894,7 +931,7 @@ impl Application<'_> {
                     .map_err(|_| OmError::app_defined())?;
 
                 let reader = Reader {
-                    wb: &self.book(book)?.wb,
+                    wb: self.book(book)?.wb.read(),
                     lcid: a.lcid,
                 };
                 let origin = reader
@@ -905,7 +942,7 @@ impl Application<'_> {
                 let refused = OmError::type_mismatch();
                 self.run_command(book, a.lcid, operands, &refused, |app, o| {
                     let reader = Reader {
-                        wb: &app.book(book)?.wb,
+                        wb: app.book(book)?.wb.read(),
                         lcid: a.lcid,
                     };
                     let shift = reader
@@ -929,7 +966,7 @@ impl Application<'_> {
                     self.clip = Some((book, sheet, rect));
                     self.clip_cut = m.name == "Cut";
                     self.clip_more.0.clear();
-                    self.book_mut(book)?.wb.mark_copy(Some((sheet, rect)));
+                    self.book_mut(book)?.wb.own_mut()?.mark_copy(Some((sheet, rect)));
                     return Ok(Variant::Bool(true));
                 };
 
@@ -939,11 +976,11 @@ impl Application<'_> {
                 Ok(Variant::Bool(true))
             }
             ("Dirty", Func) => {
-                self.book_mut(book)?.wb.dirty_range(sheet, rect);
+                self.book_mut(book)?.wb.own_mut()?.dirty_range(sheet, rect);
                 Ok(Variant::Empty)
             }
             ("FillDown" | "FillUp" | "FillRight" | "FillLeft", Func)
-                if !fill_enabled(m.name, rect) =>
+                if !fill_enabled(self.grid, m.name, rect) =>
             {
                 Err(fill_failed(m.name))
             }
@@ -951,17 +988,17 @@ impl Application<'_> {
             ("FillDown" | "FillUp" | "FillRight" | "FillLeft", Func)
                 if (rect.r1 > rect.r0 || matches!(m.name, "FillRight" | "FillLeft"))
                     && self.book(book).is_ok_and(|b| {
-                        b.wb.filter_mode(sheet)
-                            && (rect.r0..=rect.r1).any(|r| !b.wb.row_hidden(sheet, r))
+                        b.wb.model().filter_mode(sheet)
+                            && (rect.r0..=rect.r1).any(|r| !b.wb.model().row_hidden(sheet, r))
                     }) =>
             {
                 let name = m.name;
                 let book_ref = self.book_mut(book)?;
                 let visible: Vec<u32> = (rect.r0..=rect.r1)
-                    .filter(|&r| !book_ref.wb.row_hidden(sheet, r))
+                    .filter(|&r| !book_ref.wb.model().row_hidden(sheet, r))
                     .collect();
                 let vcols: Vec<u32> = (rect.c0..=rect.c1)
-                    .filter(|&c| !book_ref.wb.col_hidden(sheet, c))
+                    .filter(|&c| !book_ref.wb.model().col_hidden(sheet, c))
                     .collect();
                 let mut jobs: Vec<(Rect, Rect)> = Vec::new();
                 match name {
@@ -990,7 +1027,7 @@ impl Application<'_> {
                 }
                 book_ref
                     .wb
-                    .command(xlcalc::Command::Fill, |wb| {
+                    .own_mut()?.command(xlcalc_calc::calc_notes::Command::Fill, |wb| {
                         wb.note_changed(sheet, &[rect]);
 
                         wb.creating_formulas(|wb| {
@@ -1025,7 +1062,7 @@ impl Application<'_> {
                 };
                 self.book_mut(book)?
                     .wb
-                    .command(xlcalc::Command::Fill, |wb| {
+                    .own_mut()?.command(xlcalc_calc::calc_notes::Command::Fill, |wb| {
                         wb.note_changed(sheet, &[rect]);
                         wb.fill(sheet, src, dst)
                     })
@@ -1044,7 +1081,7 @@ impl Application<'_> {
                 };
                 self.book_mut(book)?
                     .wb
-                    .command(xlcalc::Command::Fill, |wb| {
+                    .own_mut()?.command(xlcalc_calc::calc_notes::Command::Fill, |wb| {
                         wb.note_changed(sheet, &[rect]);
                         wb.fill(sheet, src, rect)
                     })
@@ -1068,7 +1105,7 @@ impl Application<'_> {
                 if (down && rect.r1 > rect.r0) || (!down && rect.c1 > rect.c0) {
                     self.book_mut(book)?
                         .wb
-                        .fill(sheet, src, dst)
+                        .own_mut()?.fill(sheet, src, dst)
                         .map_err(edit_error)?;
                     self.carry_objects(book, (sheet, src), (sheet, dst), false)?;
                 }
@@ -1096,11 +1133,11 @@ impl Application<'_> {
                     .map_err(|_| OmError::exception(HResult::DISP_E_OVERFLOW.0, None))
             }
             ("EntireRow", Get) => {
-                let whole = Rect::new(rect.r0, 0, rect.r1, max_cols() - 1);
+                let whole = Rect::new(rect.r0, 0, rect.r1, self.grid.cols() - 1);
                 self.sub_range(r, sheet, whole, Mode::Rows)
             }
             ("EntireColumn", Get) => {
-                let whole = Rect::new(0, rect.c0, max_rows() - 1, rect.c1);
+                let whole = Rect::new(0, rect.c0, self.grid.rows() - 1, rect.c1);
                 self.sub_range(r, sheet, whole, Mode::Columns)
             }
             ("Worksheet" | "Parent", Get) => Ok(self.alloc(Object::Worksheet(book, sheet))),
@@ -1116,7 +1153,7 @@ impl Application<'_> {
                 let region = self
                     .book(book)?
                     .wb
-                    .current_region(sheet, Rect::cell(rect.r0, rect.c0));
+                    .read().current_region(sheet, Rect::cell(rect.r0, rect.c0));
                 self.sub_range(r, sheet, region, Mode::Cells)
             }
 
@@ -1125,7 +1162,7 @@ impl Application<'_> {
             {
                 self.sub_range(r, sheet, Rect::cell(rect.r0, rect.c0), Mode::Cells)
             }
-            ("Next", Get) if rect.c0 + 1 < max_cols() => {
+            ("Next", Get) if rect.c0 + 1 < self.grid.cols() => {
                 self.sub_range(r, sheet, Rect::cell(rect.r0, rect.c0 + 1), Mode::Cells)
             }
             ("Offset", Get) => {
@@ -1135,14 +1172,14 @@ impl Application<'_> {
 
             ("Resize", Get) => {
                 let rows = self
-                    .coerce_variant_to_int(a, 0, 0, i64::from(max_rows()) + 1, i64::from(rect.rows()))
+                    .coerce_variant_to_int(a, 0, 0, i64::from(self.grid.rows()) + 1, i64::from(rect.rows()))
                     .map_err(|_| OmError::app_defined())?;
                 let cols = self
-                    .coerce_variant_to_int(a, 1, 0, i64::from(max_cols()) + 1, i64::from(rect.cols()))
+                    .coerce_variant_to_int(a, 1, 0, i64::from(self.grid.cols()) + 1, i64::from(rect.cols()))
                     .map_err(|_| OmError::app_defined())?;
                 let r1 = i64::from(rect.r0) + rows - 1;
                 let c1 = i64::from(rect.c0) + cols - 1;
-                if rows < 1 || cols < 1 || r1 >= i64::from(max_rows()) || c1 >= i64::from(max_cols()) {
+                if rows < 1 || cols < 1 || r1 >= i64::from(self.grid.rows()) || c1 >= i64::from(self.grid.cols()) {
                     return Err(OmError::app_defined());
                 }
                 let resized = Rect::new(rect.r0, rect.c0, r1 as u32, c1 as u32);
@@ -1163,9 +1200,9 @@ impl Application<'_> {
                         kind @ (11 | 12) => {
                             let wb = &self.book(book)?.wb;
                             let text = if kind == 11 {
-                                crate::xmlvalue::spreadsheet(wb, &|x| spill_of(wb, x), sheet, rect)
+                                crate::xmlvalue::spreadsheet(wb.read(), &|x| spill_of(wb.read(), x), sheet, rect)
                             } else {
-                                crate::xmlvalue::rowset(wb, sheet, rect)
+                                crate::xmlvalue::rowset(wb.read(), sheet, rect)
                             };
                             return text
                                 .map(Variant::Bstr)
@@ -1177,8 +1214,8 @@ impl Application<'_> {
                 if rect.is_cell() {
                     let wb = &self.book(book)?.wb;
                     let x = CellAddr::new(sheet, rect.r0, rect.c0);
-                    if currency_overflow(&wb.value(x), wb.number_format(x))
-                        || date_overflow(&wb.value(x), wb.number_format(x))
+                    if currency_overflow(&wb.read().value(x), wb.model().number_format(x))
+                        || date_overflow(&wb.read().value(x), wb.model().number_format(x))
                     {
                         return Err(OmError::exception(HResult::DISP_E_OVERFLOW.0, None));
                     }
@@ -1210,37 +1247,37 @@ impl Application<'_> {
 
             ("FormulaArray", Get)
                 if !rect.is_cell()
-                    && self.book(book)?.wb.current_array(top_left) != Some(rect) =>
+                    && self.book(book)?.wb.model().current_array(top_left) != Some(rect) =>
             {
                 self.same_or_null(book, sheet, rect, |wb, x| {
                     Application::formula_variant(wb, x, false, true)
                 })
             }
             ("FormulaArray", Get) => Ok(Application::formula_variant(
-                &self.book(book)?.wb,
+                self.book(book)?.wb.read(),
                 CellAddr::new(sheet, rect.r0, rect.c0),
                 false,
                 true,
             )),
             ("HasArray", Get) => self.same_or_null(book, sheet, rect, |wb, x| {
-                Variant::Bool(wb.current_array(x).is_some())
+                Variant::Bool(wb.model.current_array(x).is_some())
             }),
             ("CurrentArray", Get) => {
                 let block = self
                     .book(book)?
                     .wb
-                    .current_array(CellAddr::new(sheet, rect.r0, rect.c0))
+                    .model().current_array(CellAddr::new(sheet, rect.r0, rect.c0))
                     .ok_or_else(crate::rangefind::no_cells)?;
                 self.sub_range(r, sheet, block, Mode::Cells)
             }
             ("MergeCells", Get) => self.same_or_null(book, sheet, rect, |wb, x| {
-                Variant::Bool(wb.merge_at(x).is_some())
+                Variant::Bool(wb.model.merge_at(x).is_some())
             }),
             ("MergeArea", Get) => {
                 let merged = self
                     .book(book)?
                     .wb
-                    .merge_at(CellAddr::new(sheet, rect.r0, rect.c0));
+                    .model().merge_at(CellAddr::new(sheet, rect.r0, rect.c0));
 
                 if merged.is_none() && !rect.is_cell() {
                     return Err(OmError::app_defined());
@@ -1252,7 +1289,7 @@ impl Application<'_> {
                 Variant::Bool(spill_of(wb, x).is_some())
             }),
             ("SpillingToRange", Get) => {
-                let block = spill_of(&self.book(book)?.wb, CellAddr::new(sheet, rect.r0, rect.c0))
+                let block = spill_of(self.book(book)?.wb.read(), CellAddr::new(sheet, rect.r0, rect.c0))
                     .map(|(_, block)| block);
 
                 let Some(block) = block else {
@@ -1265,7 +1302,7 @@ impl Application<'_> {
                 self.sub_range(r, sheet, block, Mode::Cells)
             }
             ("SpillParent", Get) => {
-                let anchor = spill_of(&self.book(book)?.wb, CellAddr::new(sheet, rect.r0, rect.c0))
+                let anchor = spill_of(self.book(book)?.wb.read(), CellAddr::new(sheet, rect.r0, rect.c0))
                     .map(|(anchor, _)| anchor);
                 let Some(anchor) = anchor else {
                     return if rect.is_cell() {
@@ -1324,7 +1361,7 @@ impl Application<'_> {
             }
             ("ListHeaderRows", Get) => {
                 let wb = &self.book(book)?.wb;
-                Ok(Variant::I4(header_row_count(wb, sheet, rect)))
+                Ok(Variant::I4(header_row_count(self.grid, wb.read(), sheet, rect)))
             }
             ("LinkedDataTypeState", Get) => Ok(Variant::I4(0)),
             ("AllowEdit", Get) => Ok(Variant::Bool(
@@ -1343,7 +1380,7 @@ impl Application<'_> {
                 let has = self
                     .book(book)?
                     .wb
-                    .all_page_breaks(sheet, rows)
+                    .doc().all_page_breaks(sheet, rows)
                     .contains(&at);
                 Ok(Variant::I4(if has { -4135 } else { -4142 }))
             }
@@ -1375,8 +1412,8 @@ impl Application<'_> {
                 let mode = r.eff_mode();
                 let wb = &mut self.book_mut(book)?.wb;
                 if !manual && rect.is_full_rows() && rect.is_full_columns() {
-                    for at in wb.all_page_breaks(sheet, true) {
-                        wb.delete_page_break(sheet, true, at);
+                    for at in wb.doc().all_page_breaks(sheet, true) {
+                        wb.own_mut()?.doc_mut().delete_page_break(sheet, true, at);
                     }
                     return Ok(Variant::Empty);
                 }
@@ -1395,9 +1432,9 @@ impl Application<'_> {
                 }
                 for (is_rows, at) in sides {
                     if manual {
-                        wb.add_page_break(sheet, is_rows, at);
+                        wb.own_mut()?.doc_mut().add_page_break(sheet, is_rows, at);
                     } else {
-                        wb.delete_page_break(sheet, is_rows, at);
+                        wb.own_mut()?.doc_mut().delete_page_break(sheet, is_rows, at);
                     }
                 }
                 Ok(Variant::Empty)
@@ -1405,8 +1442,8 @@ impl Application<'_> {
             ("UseStandardWidth", Get) => {
                 let wb = &self.book(book)?.wb;
 
-                let first = wb.col_standard(sheet, rect.c0);
-                Ok(if used_area_differs(wb, sheet, rect, |c| wb.col_standard(sheet, c)) {
+                let first = wb.model().doc().col_standard(sheet, rect.c0);
+                Ok(if used_area_differs(wb.read(), sheet, rect, |c| wb.model().doc().col_standard(sheet, c)) {
                     Variant::Null
                 } else {
                     Variant::Bool(first)
@@ -1418,7 +1455,7 @@ impl Application<'_> {
                 }
                 if self.put_bool(a)? {
                     let wb = &mut self.book_mut(book)?.wb;
-                    wb.use_standard_width(sheet, rect.c0, rect.c1);
+                    wb.own_mut()?.use_standard_width(sheet, rect.c0, rect.c1);
                 }
                 Ok(Variant::Empty)
             }
@@ -1426,7 +1463,7 @@ impl Application<'_> {
                 let wb = &self.book(book)?.wb;
                 let (mut all, mut none) = (true, true);
                 for row in rect.r0..=rect.r1 {
-                    if !wb.row_hidden(sheet, row) && wb.row_custom_h8(sheet, row).is_none() {
+                    if !wb.model().row_hidden(sheet, row) && wb.model().row_custom_h8(sheet, row).is_none() {
                         none = false;
                     } else {
                         all = false;
@@ -1447,11 +1484,11 @@ impl Application<'_> {
                 let standard = self.put_bool(a)?;
                 let wb = &mut self.book_mut(book)?.wb;
                 if standard {
-                    wb.autofit_rows(sheet, rect.r0, rect.r1);
+                    wb.own_mut()?.autofit_rows(sheet, rect.r0, rect.r1);
                 } else {
                     for row in rect.r0..=rect.r1 {
-                        let h = wb.row_height(sheet, row);
-                        let _ = wb.set_row_height(sheet, row, row, h);
+                        let h = wb.model().row_height(sheet, row);
+                        let _ = wb.own_mut()?.set_row_height(sheet, row, row, h);
                     }
                 }
                 Ok(Variant::Empty)
@@ -1466,7 +1503,7 @@ impl Application<'_> {
                         rect.r0 + rel.r1,
                         rect.c0 + rel.c1,
                     );
-                    if moved.r1 >= max_rows() || moved.c1 >= max_cols() {
+                    if moved.r1 >= self.grid.rows() || moved.c1 >= self.grid.cols() {
                         return Err(OmError::app_defined());
                     }
                     Ok(moved)
@@ -1508,7 +1545,7 @@ impl Application<'_> {
                 }
                 let text = text.strip_prefix('=').unwrap_or(text);
                 let (found, rels) =
-                    parse_areas_text(wb, sheet, text).ok_or_else(OmError::app_defined)?;
+                    parse_areas_text(wb.read(), sheet, text).ok_or_else(OmError::app_defined)?;
                 if found != sheet {
                     return Err(OmError::app_defined());
                 }
@@ -1614,14 +1651,14 @@ impl Application<'_> {
 
                     let fmt = self.put_string(&one)?.replace("\"$\"", "$");
 
-                    if xlcalc::number_format_refused(&fmt) {
+                    if xlcalc_model::cellfmt::number_format_refused(&fmt) {
                         return Err(OmError::unable_to_set("NumberFormat", "Range"));
                     }
                     codes.push(fmt);
                 }
                 let ampm_lcid = if self.command_format_put { 0 } else { lcid };
                 let wb = &mut self.book_mut(book)?.wb;
-                let engine = |wb: &Workbook, code: &str| {
+                let engine = |wb: xlcalc_calc::host::BookRef<'_>, code: &str| {
                     if us_names(lcid) {
                         engine_format(wb, code)
                     } else {
@@ -1629,27 +1666,27 @@ impl Application<'_> {
                     }
                 };
                 if let Some(c) = codes.first() {
-                    let first = engine(wb, c);
-                    wb.note_number_format(Some(&first));
+                    let first = engine(wb.read(), c);
+                    wb.own_mut()?.note_number_format(Some(&first));
                 }
-                let host = |wb: &Workbook, code: &str| us_names(lcid) && host_spelled(wb, code);
+                let host = |wb: xlcalc_calc::host::BookRef<'_>, code: &str| us_names(lcid) && host_spelled(wb, code);
                 if codes.len() == 1 {
-                    let fmt = engine(wb, &codes[0]);
-                    wb.set_number_format_lcid(sheet, rect, &fmt, ampm_lcid);
-                    let h = host(wb, &codes[0]);
-                    wb.mark_custom_code(sheet, rect, &fmt, h);
+                    let fmt = engine(wb.read(), &codes[0]);
+                    wb.own_mut()?.set_number_format_lcid(sheet, rect, &fmt, ampm_lcid);
+                    let h = host(wb.read(), &codes[0]);
+                    wb.own_mut()?.mark_custom_code(sheet, rect, &fmt, h);
                 } else {
                     for (i, row) in (rect.r0..=rect.r1).enumerate() {
                         for (j, col) in (rect.c0..=rect.c1).enumerate() {
                             let k = (i % rows as usize) * cols as usize + j % cols as usize;
-                            let fmt = engine(wb, &codes[k]);
-                            wb.set_number_format_lcid(sheet, Rect::cell(row, col), &fmt, ampm_lcid);
-                            let h = host(wb, &codes[k]);
-                            wb.mark_custom_code(sheet, Rect::cell(row, col), &fmt, h);
+                            let fmt = engine(wb.read(), &codes[k]);
+                            wb.own_mut()?.set_number_format_lcid(sheet, Rect::cell(row, col), &fmt, ampm_lcid);
+                            let h = host(wb.read(), &codes[k]);
+                            wb.own_mut()?.mark_custom_code(sheet, Rect::cell(row, col), &fmt, h);
                         }
                     }
                 }
-                wb.widen_for_format(sheet, rect);
+                wb.own_mut()?.widen_for_format(sheet, rect);
                 Ok(Variant::Empty)
             }
             ("FormulaArray", Put) if !matches!(Application::put_value(a).get(0), Some(Variant::Bstr(t)) if t.starts_with('=')) =>
@@ -1660,8 +1697,8 @@ impl Application<'_> {
             ("FormulaArray", Put) => {
                 let text = self.put_string(a)?;
                 let wb = &mut self.book_mut(book)?.wb;
-                let locale = input_locale(a.lcid, wb.locale());
-                wb.with_input_locale(&locale, |wb| wb.set_array_formula(sheet, rect, &text))
+                let locale = input_locale(a.lcid, wb.model().locale());
+                wb.own_mut()?.with_input_locale(&locale, |wb| wb.set_array_formula(sheet, rect, &text))
                     .map_err(edit_error)?;
                 Ok(Variant::Empty)
             }
@@ -1687,7 +1724,7 @@ impl Application<'_> {
                 let refused = OmError::app_defined();
                 self.run_command(book, a.lcid, operands, &refused, |app, o| {
                     let reader = Reader {
-                        wb: &app.book(book)?.wb,
+                        wb: app.book(book)?.wb.read(),
                         lcid: a.lcid,
                     };
                     let mut sides = [false; 4];
@@ -1701,8 +1738,8 @@ impl Application<'_> {
             }
             ("ClearOutline", Func) => {
 
-                let rect = if rect.is_cell() { whole_sheet() } else { rect };
-                self.book_mut(book)?.wb.clear_outline(sheet, rect);
+                let rect = if rect.is_cell() { whole_sheet(self.grid, ) } else { rect };
+                self.book_mut(book)?.wb.own_mut()?.clear_outline(sheet, rect);
                 Ok(Variant::Bool(true))
             }
             ("Justify", Func) => {
@@ -1710,9 +1747,9 @@ impl Application<'_> {
                 let bad = (rect.r0..=rect.r1)
                     .flat_map(|row| (rect.c0..=rect.c1).map(move |col| (row, col)))
                     .any(|(row, col)| {
-                        let x = xlcalc::CellAddr::new(sheet, row, col);
-                        book.wb.formula_text(x).is_some()
-                            || matches!(book.wb.value(x), xlcalc::Value::Number(_))
+                        let x = xlcalc_core::address::CellAddr::new(sheet, row, col);
+                        book.wb.read().formula_text(x).is_some()
+                            || matches!(book.wb.read().value(x), xlcalc_core::Value::Number(_))
                     });
                 if bad {
                     return Err(OmError::app_defined_with(
@@ -1723,24 +1760,24 @@ impl Application<'_> {
             }
             ("ClearFormats", Func) | ("Clear", Func) => {
                 let wb = &mut self.book_mut(book)?.wb;
-                wb.cfv_clear(sheet, rect, m.name == "Clear");
+                wb.own_mut()?.cfv_clear(sheet, rect, m.name == "Clear");
                 if m.name == "Clear" {
-                    wb.hl_clear(sheet, &rect);
-                    wb.notes_clear(sheet, &rect);
-                    wb.rich_clear(sheet, &rect);
-                    wb.spark_clear(sheet, &rect);
-                    wb.clear_range(sheet, rect).map_err(edit_error)?;
+                    wb.own_mut()?.doc_mut().hl_clear(sheet, &rect);
+                    wb.own_mut()?.doc_mut().notes_clear(sheet, &rect);
+                    wb.own_mut()?.doc_mut().rich_clear(sheet, &rect);
+                    wb.own_mut()?.doc_mut().spark_clear(sheet, &rect);
+                    wb.own_mut()?.clear_range(sheet, rect).map_err(edit_error)?;
 
-                    wb.reset_number_format(sheet, rect);
+                    wb.own_mut()?.reset_number_format(sheet, rect);
                 } else {
-                    wb.clear_formats(sheet, rect);
+                    wb.own_mut()?.clear_formats(sheet, rect);
                 }
 
                 if m.name == "Clear" && self.clear_keeps_locked(book, sheet) {
-                    self.book_mut(book)?.wb.set_style_with(
+                    self.book_mut(book)?.wb.own_mut()?.set_style_with(
                         sheet,
                         rect,
-                        &|s: &xlcalc::style::Style| {
+                        &|s: &xlcalc_core::style::Style| {
                             let mut s = s.clone();
                             s.locked = false;
                             s
@@ -1761,7 +1798,7 @@ impl Application<'_> {
                     .then(|| self.whole_row_plan(book, sheet, rect))
                     .transpose()?
                     .flatten();
-                let before: Vec<(u32, u32, xlcalc::style::Style)> = if on
+                let before: Vec<(u32, u32, xlcalc_core::style::Style)> = if on
                     && rows.is_none()
                     && u64::from(rect.rows()) * u64::from(rect.cols()) <= 1 << 16
                 {
@@ -1769,7 +1806,7 @@ impl Application<'_> {
                         (rect.r0..=rect.r1)
                             .flat_map(|row| (rect.c0..=rect.c1).map(move |col| (row, col)))
                             .map(|(row, col)| {
-                                (row, col, wb.cell_style(CellAddr::new(sheet, row, col)).clone())
+                                (row, col, wb.model().cell_style(CellAddr::new(sheet, row, col)).clone())
                             })
                             .collect()
                     } else {
@@ -1785,11 +1822,11 @@ impl Application<'_> {
                     let wb = &mut self.book_mut(book)?.wb;
                     if rect.r1 > rect.r0 {
                         let below = Rect::new(rect.r0 + 1, rect.c0, rect.r1, rect.c1);
-                        wb.clear_range(sheet, below).map_err(edit_error)?;
+                        wb.own_mut()?.clear_range(sheet, below).map_err(edit_error)?;
                     }
                     if rect.c1 > rect.c0 {
                         let right = Rect::new(rect.r0, rect.c0 + 1, rect.r0, rect.c1);
-                        wb.clear_range(sheet, right).map_err(edit_error)?;
+                        wb.own_mut()?.clear_range(sheet, right).map_err(edit_error)?;
                     }
                 }
                 let outline = if before.is_empty() {
@@ -1814,7 +1851,7 @@ impl Application<'_> {
                         .collect();
                     let wb = &mut self.book_mut(book)?.wb;
                     for cell in rest {
-                        wb.set_style_with(sheet, cell, &|st: &xlcalc::style::Style| {
+                        wb.own_mut()?.set_style_with(sheet, cell, &|st: &xlcalc_core::style::Style| {
                             let mut st = st.clone();
                             st.locked = true;
                             st
@@ -1839,7 +1876,7 @@ impl Application<'_> {
             ("DisplayFormat", Get) => Ok(self.alloc(Object::DisplayFormat(*r))),
             ("Hyperlinks", Get) => Ok(self.alloc(Object::Hyperlinks(book, sheet, rect))),
             ("ClearHyperlinks", Func) => {
-                self.book_mut(book)?.wb.hl_clear(sheet, &rect);
+                self.book_mut(book)?.wb.own_mut()?.doc_mut().hl_clear(sheet, &rect);
                 Ok(Variant::Empty)
             }
             ("Characters", _) => {
@@ -1913,13 +1950,16 @@ impl Application<'_> {
         areas: &[Rect],
         a: &Args,
     ) -> Result<Vec<Rect>, OmError> {
-        let (rows, cols) = (i64::from(max_rows()), i64::from(max_cols()));
+        let (rows, cols) = (i64::from(self.grid.rows()), i64::from(self.grid.cols()));
         let mut dr = self.coerce_variant_to_int(a, 0, -rows, rows, 0)?;
         let mut dc = self.coerce_variant_to_int(a, 1, -cols, cols, 0)?;
         let mut areas = areas.to_vec();
         let first = areas[0];
         let wb = &self.book(book)?.wb;
-        if let Some(mc) = wb.merge_at(CellAddr::new(sheet, first.r0, first.c0)) {
+        if let Some(mc) = wb
+            .model()
+            .merge_at(CellAddr::new(sheet, first.r0, first.c0))
+        {
             if first.is_cell() || first == mc {
                 let (mut r0, mut c0) = (first.r0, first.c0);
                 if dc > 0 {
@@ -1940,7 +1980,7 @@ impl Application<'_> {
                 let r1 = u32::try_from(i64::from(rect.r1) + dr).ok()?;
                 let c0 = u32::try_from(i64::from(rect.c0) + dc).ok()?;
                 let c1 = u32::try_from(i64::from(rect.c1) + dc).ok()?;
-                (r1 < max_rows() && c1 < max_cols()).then(|| Rect::new(r0, c0, r1, c1))
+                (r1 < self.grid.rows() && c1 < self.grid.cols()).then(|| Rect::new(r0, c0, r1, c1))
             })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(OmError::app_defined)
@@ -1966,6 +2006,7 @@ impl Application<'_> {
             _ => (0, 0),
         };
         let style = AddressStyle {
+            grid: self.grid,
             row_abs: flag(0),
             col_abs: flag(1),
             r1c1,
@@ -1980,7 +2021,8 @@ impl Application<'_> {
                 .ok_or_else(OmError::app_defined)?;
             let b = self.book(book)?;
             let name =
-                b.wb.sheet(sheet)
+                b.wb.model()
+                    .sheet(sheet)
                     .map(|s| s.name.clone())
                     .unwrap_or_default();
             prefix = external_prefix(&b.name, &name);
@@ -2045,9 +2087,9 @@ impl Application<'_> {
         let wb = &self.book(book)?.wb;
         let direct = name.starts_with("Direct");
         let found = if name.ends_with("Precedents") {
-            wb.trace_precedents(sheet, rects, direct)
+            xlcalc::edit::trace::trace_precedents(wb.own()?, sheet, rects, direct)
         } else {
-            wb.trace_dependents(sheet, rects, direct)
+            xlcalc::edit::trace::trace_dependents(wb.own()?, sheet, rects, direct)
         };
         if found.is_empty() {
             let mut e = OmError::app_defined_with("No cells were found.");
@@ -2072,9 +2114,11 @@ impl Application<'_> {
                 Some(Object::Range(dest)) => self.resolve(dest).map(Some),
                 _ => Err(OmError::app_defined()),
             },
-            Some(Variant::Bstr(text)) => text_destination(&self.book(book)?.wb, sheet, text)
-                .map(Some)
-                .ok_or_else(refused),
+            Some(Variant::Bstr(text)) => {
+                text_destination(self.grid, self.book(book)?.wb.read(), sheet, text)
+                    .map(Some)
+                    .ok_or_else(refused)
+            }
             Some(_) => Err(refused()),
         }
     }
@@ -2210,11 +2254,11 @@ impl Application<'_> {
                 Ok(Variant::Empty)
             }
             ("FillDown" | "FillUp" | "FillLeft" | "FillRight", Func) => {
-                if rects.first().is_some_and(|a| !fill_enabled(m.name, *a)) {
+                if rects.first().is_some_and(|a| !fill_enabled(self.grid, m.name, *a)) {
                     return Err(fill_failed(m.name));
                 }
 
-                if self.book(book)?.wb.filter_mode(sheet) {
+                if self.book(book)?.wb.model().filter_mode(sheet) {
                     for area in &areas {
                         self.range_member(area, m, a)?;
                     }
@@ -2223,7 +2267,7 @@ impl Application<'_> {
                 let (sorted, jobs) = multi_fill(m.name, &rects);
                 self.book_mut(book)?
                     .wb
-                    .command(xlcalc::Command::Fill, |wb| {
+                    .own_mut()?.command(xlcalc_calc::calc_notes::Command::Fill, |wb| {
 
                         wb.note_changed(sheet, &sorted);
                         wb.creating_formulas(|wb| {
@@ -2289,9 +2333,9 @@ impl Application<'_> {
                     .iter()
                     .map(|r| {
                         if rows {
-                            Rect::new(r.r0, 0, r.r1, max_cols() - 1)
+                            Rect::new(r.r0, 0, r.r1, self.grid.cols() - 1)
                         } else {
-                            Rect::new(0, r.c0, max_rows() - 1, r.c1)
+                            Rect::new(0, r.c0, self.grid.rows() - 1, r.c1)
                         }
                     })
                     .collect();
@@ -2399,11 +2443,11 @@ impl Application<'_> {
                 Get | Func,
             ) => self.range_member(&first, m, a),
             ("HasArray", Get) => self.same_or_null_in(book, &parts, |wb, x| {
-                Variant::Bool(wb.current_array(x).is_some())
+                Variant::Bool(wb.model.current_array(x).is_some())
             }),
 
             ("MergeCells", Get) => {
-                let got = self.same_or_null_in(book, &parts, |wb, x| match wb.merge_at(x) {
+                let got = self.same_or_null_in(book, &parts, |wb, x| match wb.model.merge_at(x) {
                     Some(m) => Variant::Bstr(format!("{m:?}")),
                     None => Variant::Bool(false),
                 })?;
@@ -2471,13 +2515,13 @@ impl Application<'_> {
                     self.value_put_kind(a, areas.len())?;
                 }
                 let mut last = Variant::Empty;
-                let from = self.book_mut(book)?.wb.notices().len();
+                let from = self.book_mut(book)?.wb.own_mut()?.notices().len();
                 for area in &areas {
                     last = self.range_member(area, m, a)?;
                 }
                 if m.name != "NumberFormat" && m.kind == Put {
                     let wb = &mut self.book_mut(book)?.wb;
-                    merge_changes(wb, from, sheet, &rects);
+                    merge_changes(wb.own_mut()?, from, sheet, &rects);
                 }
                 Ok(last)
             }
@@ -2493,7 +2537,7 @@ impl Application<'_> {
             ) => {
 
                 if let ("Style", Some(Variant::Bstr(name))) = (m.name, &a.put) {
-                    if self.book(book)?.wb.style_table().get(name).is_none() {
+                    if self.book(book)?.wb.doc().style_table().get(name).is_none() {
                         return Err(OmError::app_defined_with(&format!(
                             "Style '{name}' not found."
                         )));
@@ -2637,7 +2681,7 @@ impl Application<'_> {
             std::collections::HashSet::new()
         };
         let wb = &mut self.book_mut(r.book)?.wb;
-        let first_notice = wb.notices().len();
+        let first_notice = wb.own_mut()?.notices().len();
         for (i, row) in (target.r0..=target.r1).enumerate() {
             for (j, col) in (target.c0..=target.c1).enumerate() {
                 let (ai, aj) = (if rows == 1 { 0 } else { i }, if cols == 1 { 0 } else { j });
@@ -2653,14 +2697,14 @@ impl Application<'_> {
                     continue;
                 }
                 match item {
-                    Some(v) => put_cell(wb, addr, v, flavour, lcid)?,
+                    Some(v) => put_cell(wb.own_mut()?, addr, v, flavour, lcid)?,
                     None => {
-                        wb.set_value(addr, Value::Error(XlError::NA));
+                        wb.own_mut()?.set_value(addr, Value::Error(XlError::NA));
                     }
                 }
             }
         }
-        merge_changes(wb, first_notice, sheet, &[target]);
+        merge_changes(wb.own_mut()?, first_notice, sheet, &[target]);
         Ok(Variant::Empty)
     }
 
@@ -2726,6 +2770,7 @@ impl Application<'_> {
         entry: Entry,
         local: bool,
     ) -> Result<Variant, OmError> {
+        let grid = self.grid;
         let value = self.range_object_value(a.put.clone().unwrap_or(Variant::Empty))?;
         let (rows, cols, items) = array_cells(&value).ok_or_else(OmError::app_defined)?;
         let scalar = !matches!(value, Variant::Array(_));
@@ -2736,33 +2781,33 @@ impl Application<'_> {
         let lcid = if local { HOST_LCID } else { a.lcid };
         let wb = &mut self.book_mut(book)?.wb;
         let &(sheet, _) = parts.first().ok_or_else(OmError::app_defined)?;
-        let from = wb.notices().len();
+        let from = wb.own_mut()?.notices().len();
 
         let several = parts.len() > 1 || parts.iter().any(|p| !p.1.is_cell());
         let put = |wb: &mut Workbook| {
             wb.creating_formulas(|wb| {
-                put_formula_cells(wb, parts, &items, (rows, cols), scalar, entry, lcid)
+                put_formula_cells(grid, wb, parts, &items, (rows, cols), scalar, (entry, lcid))
             })
         };
         if several {
-            wb.with_range_entry(put)?;
+            wb.own_mut()?.with_range_entry(put)?;
         } else {
-            put(wb)?;
+            put(wb.own_mut()?)?;
         }
         let rects: Vec<Rect> = parts.iter().map(|p| p.1).collect();
-        merge_formula_changes(wb, from, sheet, &rects);
+        merge_formula_changes(wb.own_mut()?, from, sheet, &rects);
         Ok(Variant::Empty)
     }
 }
 
 pub(crate) fn used_area_differs<T: PartialEq>(
-    wb: &Workbook,
+    wb: xlcalc_calc::host::BookRef<'_>,
     sheet: SheetId,
     rect: Rect,
     value: impl Fn(u32) -> T,
 ) -> bool {
     let used = |rows: bool| {
-        let set = wb.populated_lines(sheet, rows);
+        let set = wb.model.populated_lines(sheet, rows);
         Some((*set.first()?, *set.last()?))
     };
     let ((r0, r1), (c0, c1)) = match (used(true), used(false)) {
@@ -2779,18 +2824,18 @@ pub(crate) fn used_area_differs<T: PartialEq>(
 }
 
 fn put_formula_cells(
+    grid: crate::addr::Grid,
     wb: &mut Workbook,
     parts: &[(SheetId, Rect)],
     items: &[Variant],
     (rows, cols): (u32, u32),
     scalar: bool,
-    entry: Entry,
-    lcid: u32,
+    (entry, lcid): (Entry, u32),
 ) -> Result<(), OmError> {
     let &(sheet, rect) = parts.first().ok_or_else(OmError::app_defined)?;
     if scalar {
         let first = CellAddr::new(sheet, rect.r0, rect.c0);
-        put_formula_cell(wb, first, &items[0], entry, lcid)?;
+        put_formula_cell(grid, wb, first, &items[0], entry, lcid)?;
         let src = Rect::cell(rect.r0, rect.c0);
         let is_text = matches!(items[0], Variant::Bstr(_));
         for &(sheet, rect) in parts {
@@ -2799,10 +2844,10 @@ fn put_formula_cells(
                     continue;
                 }
                 if is_text {
-                    let before = wb.cell_style(addr).clone();
+                    let before = wb.model().cell_style(addr).clone();
                     wb.copy_range(sheet, src, addr).map_err(edit_error)?;
-                    let copied = wb.cell_style(addr).clone();
-                    let kept = xlcalc::style::Style {
+                    let copied = wb.model().cell_style(addr).clone();
+                    let kept = xlcalc_core::style::Style {
                         number_format: copied.number_format,
                         custom_code: copied.custom_code,
                         implicit_general: copied.implicit_general,
@@ -2810,7 +2855,7 @@ fn put_formula_cells(
                     };
                     wb.set_style_with(sheet, Rect::cell(addr.row, addr.col), &|_| kept.clone());
                 } else {
-                    put_formula_cell(wb, addr, &items[0], entry, lcid)?;
+                    put_formula_cell(grid, wb, addr, &items[0], entry, lcid)?;
                 }
             }
         }
@@ -2826,11 +2871,11 @@ fn put_formula_cells(
                         let item = &items[i * cols as usize + j];
 
                         let blank = matches!(item, Variant::Bstr(s) if s.is_empty())
-                            && !wb.has_own_entry(addr);
+                            && !wb.model().has_own_entry(addr);
                         if blank {
                             continue;
                         }
-                        put_formula_cell(wb, addr, item, entry, lcid)?;
+                        put_formula_cell(grid, wb, addr, item, entry, lcid)?;
                     }
                 }
             }
@@ -2858,10 +2903,10 @@ pub(crate) fn enter_text(
     legacy: bool,
     lcid: u32,
 ) -> Result<(), OmError> {
-    let locale = input_locale(lcid, wb.locale());
+    let locale = input_locale(lcid, wb.model().locale());
     let r = wb.with_input_locale(&locale, |wb| {
         let text = &*wb.typed_text(addr, text).into_owned();
-        if !text.starts_with('=') && xlcalc::testing::is_formula_entry(wb, text) {
+        if !text.starts_with('=') && wb.is_formula_entry(text) {
             wb.set_value(addr, Value::from(text));
             return Ok(());
         }
@@ -2880,6 +2925,7 @@ pub(crate) fn enter_text(
 }
 
 fn put_formula_cell(
+    grid: crate::addr::Grid,
     wb: &mut Workbook,
     addr: CellAddr,
     v: &Variant,
@@ -2892,7 +2938,7 @@ fn put_formula_cell(
                 return Err(OmError::exception(crate::error::vba_scode(7), None));
             }
             let text = if matches!(entry, Entry::R1C1 | Entry::DynamicR1C1) && t.starts_with('=') {
-                r1c1_to_a1(t, addr.row, addr.col).ok_or_else(OmError::app_defined)?
+                r1c1_to_a1(grid, t, addr.row, addr.col).ok_or_else(OmError::app_defined)?
             } else {
                 t.clone()
             };
@@ -2910,9 +2956,9 @@ fn put_formula_cell(
     }
 }
 
-fn spill_of(wb: &Workbook, a: CellAddr) -> Option<(CellAddr, Rect)> {
-    let anchor = wb.spill_anchor(a)?;
-    let f = wb.formula(wb.formula_at(anchor)?);
+fn spill_of(wb: xlcalc_calc::host::BookRef<'_>, a: CellAddr) -> Option<(CellAddr, Rect)> {
+    let anchor = wb.model.spill_anchor(a)?;
+    let f = wb.model.formula(wb.model.formula_at(anchor)?);
     if f.is_legacy_array() {
         return None;
     }
@@ -2933,8 +2979,8 @@ pub(crate) fn date_format(d: f64) -> &'static str {
     }
 }
 
-fn builtin_pairs(wb: &Workbook) -> [(String, String); 12] {
-    let c = wb.locale().currency.clone();
+fn builtin_pairs(wb: xlcalc_calc::host::BookRef<'_>) -> [(String, String); 12] {
+    let c = wb.model.locale().currency.clone();
     let us = |s: &str| s.to_string();
     [
         (format!("{c}#,##0;-{c}#,##0"), us("$#,##0_);($#,##0)")),
@@ -2976,15 +3022,15 @@ fn builtin_pairs(wb: &Workbook) -> [(String, String); 12] {
     ]
 }
 
-pub(crate) fn host_spelled(wb: &Workbook, code: &str) -> bool {
+pub(crate) fn host_spelled(wb: xlcalc_calc::host::BookRef<'_>, code: &str) -> bool {
     let code = plain_escapes(code);
     builtin_pairs(wb)
         .iter()
         .any(|(host, us)| host.eq_ignore_ascii_case(&code) && !us.eq_ignore_ascii_case(&code))
 }
 
-pub(crate) fn engine_format(wb: &Workbook, code: &str) -> String {
-    let short = &wb.locale().short_date_format;
+pub(crate) fn engine_format(wb: xlcalc_calc::host::BookRef<'_>, code: &str) -> String {
+    let short = &wb.model.locale().short_date_format;
     if code.eq_ignore_ascii_case("m/d/yyyy") {
         short.clone()
     } else if code.eq_ignore_ascii_case("m/d/yyyy h:mm") {
@@ -3027,8 +3073,8 @@ fn plain_escapes(code: &str) -> String {
     out
 }
 
-pub(crate) fn com_format(wb: &Workbook, code: &str, lcid: u32) -> String {
-    let short = &wb.locale().short_date_format;
+pub(crate) fn com_format(wb: xlcalc_calc::host::BookRef<'_>, code: &str, lcid: u32) -> String {
+    let short = &wb.model.locale().short_date_format;
     if !us_names(lcid) {
         host_ampm(code)
     } else if code == short {
@@ -3069,7 +3115,7 @@ fn put_cell(
     flavour: Flavour,
     lcid: u32,
 ) -> Result<(), OmError> {
-    let d1904 = wb.settings().date_system == DateSystem::D1904;
+    let d1904 = wb.model().settings().date_system == DateSystem::D1904;
     let number = |wb: &mut Workbook, n: f64| {
         let n = if n != 0.0 && n.abs() < f64::MIN_POSITIVE {
             0.0
@@ -3094,7 +3140,7 @@ fn put_cell(
         Variant::Bstr(t) => enter_text(wb, addr, t, true, lcid)?,
         Variant::Date(d) => {
             let serial = if d1904 { d - 1462.0 } else { *d };
-            if flavour == Flavour::Value && wb.number_format(addr) == "@" {
+            if flavour == Flavour::Value && wb.model().number_format(addr) == "@" {
                 let code = if serial.abs() < 1.0 {
                     "h:mm:ss AM/PM"
                 } else if serial.fract() == 0.0 {
@@ -3102,22 +3148,22 @@ fn put_cell(
                 } else {
                     "m/d/yyyy  h:mm:ss AM/PM"
                 };
-                let text = render_us(code, serial, wb.settings().date_system);
+                let text = render_us(code, serial, wb.model().settings().date_system);
                 wb.set_value(addr, Value::Text(text.into()));
                 return Ok(());
             }
             number(wb, serial);
             if flavour == Flavour::Value
-                && format_replaced(wb.number_format(addr), d.abs() >= 1.0, false)
+                && format_replaced(wb.model().number_format(addr), d.abs() >= 1.0, false)
             {
-                let fmt = engine_format(wb, date_format(*d));
+                let fmt = engine_format(wb.book(), date_format(*d));
                 wb.set_number_format_stored(addr.sheet, Rect::cell(addr.row, addr.col), &fmt);
             }
         }
         Variant::Cy(c) if flavour == Flavour::Value => {
             let rounded = xlcalc::round_worksheet(*c as f64 / 10_000.0, 2);
-            if wb.number_format(addr) == "@" {
-                let text = render_us(CURRENCY_FORMAT, rounded, wb.settings().date_system);
+            if wb.model().number_format(addr) == "@" {
+                let text = render_us(CURRENCY_FORMAT, rounded, wb.model().settings().date_system);
                 wb.set_value(addr, Value::Text(text.into()));
                 wb.set_number_format_stored(
                     addr.sheet,
@@ -3127,8 +3173,8 @@ fn put_cell(
                 return Ok(());
             }
             number(wb, rounded);
-            if format_replaced(wb.number_format(addr), false, true) {
-                let fmt = engine_format(wb, CURRENCY_FORMAT);
+            if format_replaced(wb.model().number_format(addr), false, true) {
+                let fmt = engine_format(wb.book(), CURRENCY_FORMAT);
                 wb.set_number_format_stored(addr.sheet, Rect::cell(addr.row, addr.col), &fmt);
             }
         }
@@ -3152,9 +3198,9 @@ fn put_cell(
     Ok(())
 }
 
-fn grid_rect(r0: i64, c0: i64, r1: i64, c1: i64) -> Option<Rect> {
-    let rows = 0..i64::from(max_rows());
-    let cols = 0..i64::from(max_cols());
+fn grid_rect(grid: crate::addr::Grid, r0: i64, c0: i64, r1: i64, c1: i64) -> Option<Rect> {
+    let rows = 0..i64::from(grid.rows());
+    let cols = 0..i64::from(grid.cols());
     (rows.contains(&r0) && rows.contains(&r1) && cols.contains(&c0) && cols.contains(&c1))
         .then(|| Rect::new(r0 as u32, c0 as u32, r1 as u32, c1 as u32))
 }
@@ -3162,8 +3208,8 @@ fn grid_rect(r0: i64, c0: i64, r1: i64, c1: i64) -> Option<Rect> {
 const CURRENCY_FORMAT: &str = "$#,##0.00_);($#,##0.00)";
 
 fn render_us(code: &str, x: f64, ds: DateSystem) -> String {
-    xlcalc::NumberFormat::parse(code)
-        .and_then(|f| f.format_number(x, &xlcalc::Locale::en_us(), ds))
+    xlcalc_numfmt::NumberFormat::parse(code)
+        .and_then(|f| f.format_number(x, &xlcalc_core::locale::Locale::en_us(), ds))
         .map_or_else(
             |_| x.to_string(),
             |r| match r
@@ -3179,7 +3225,7 @@ fn render_us(code: &str, x: f64, ds: DateSystem) -> String {
 
 const TEXT_CAP: usize = 0x201e - 1;
 
-fn cell_text_capped(wb: &xlcalc::Workbook, at: CellAddr) -> String {
+fn cell_text_capped(wb: xlcalc_calc::host::BookRef<'_>, at: CellAddr) -> String {
     let mut s = wb.shown_text(at);
 
     wb.note_text_read(at);
@@ -3253,20 +3299,20 @@ fn merge_formula_changes(wb: &mut Workbook, from: usize, sheet: SheetId, rects: 
 const XPATH_RANGE_INVALID: &str = "The specified range is invalid due to one or more of the following reasons:\n\n\u{2022}The range refers to cells in more than one column.\n\u{2022}The range contains mapped cells from more than one XML map.\n\u{2022}The range contains both mapped and unmapped cells.\n\u{2022}The range contains both table and non-table cells.\n\u{2022}The range is not contiguous.";
 
 struct WholeLineEdges {
-    anchor: xlcalc::style::Style,
-    cells: Vec<(u32, u32, xlcalc::style::Style)>,
-    line_diagonals: Vec<Option<(xlcalc::style::Border, bool, bool)>>,
+    anchor: xlcalc_core::style::Style,
+    cells: Vec<(u32, u32, xlcalc_core::style::Style)>,
+    line_diagonals: Vec<Option<(xlcalc_core::style::Border, bool, bool)>>,
 
     last_row: Option<u32>,
 }
 
 struct WholeRowPlan {
-    anchor: xlcalc::style::Style,
+    anchor: xlcalc_core::style::Style,
 
     extent: u32,
-    diagonal: Option<(xlcalc::style::Border, bool, bool)>,
+    diagonal: Option<(xlcalc_core::style::Border, bool, bool)>,
 
-    edge: Vec<(u32, u32, xlcalc::style::Style)>,
+    edge: Vec<(u32, u32, xlcalc_core::style::Style)>,
 
     keep_right: bool,
 }
@@ -3283,11 +3329,12 @@ impl Application<'_> {
         }
         let wb = &self.book(book)?.wb;
         let mut at: Vec<(u32, u32)> = wb
+            .model()
             .formatted_cells(sheet)
             .into_iter()
             .filter(|&(r, c)| rect.contains(r, c))
             .collect();
-        if let Some(sh) = wb.sheet(sheet) {
+        if let Some(sh) = wb.model().sheet(sheet) {
             at.extend(
                 sh.entries()
                     .map(|(r, c, _)| (r, c))
@@ -3297,6 +3344,7 @@ impl Application<'_> {
         at.sort_unstable();
         at.dedup();
         let last_row = wb
+            .model()
             .used_range_with_formats(sheet)
             .map(|u| u.r1)
             .into_iter()
@@ -3304,13 +3352,19 @@ impl Application<'_> {
             .max();
         let cells = at
             .into_iter()
-            .map(|(r, c)| (r, c, wb.cell_style(CellAddr::new(sheet, r, c)).clone()))
+            .map(|(r, c)| {
+                (
+                    r,
+                    c,
+                    wb.model().cell_style(CellAddr::new(sheet, r, c)).clone(),
+                )
+            })
             .collect();
         let line_diagonals = if rect.is_full_columns() {
             (rect.c0..=rect.c1)
                 .map(|c| {
-                    let b = &wb.line_style(sheet, false, c).borders;
-                    (b.diagonal.line != xlcalc::style::BorderLine::None).then_some((
+                    let b = &wb.model().line_style(sheet, false, c).borders;
+                    (b.diagonal.line != xlcalc_core::style::BorderLine::None).then_some((
                         b.diagonal,
                         b.diagonal_down,
                         b.diagonal_up,
@@ -3322,6 +3376,7 @@ impl Application<'_> {
         };
         Ok(Some(WholeLineEdges {
             anchor: wb
+                .model()
                 .cell_style(CellAddr::new(sheet, rect.r0, rect.c0))
                 .clone(),
             cells,
@@ -3337,7 +3392,7 @@ impl Application<'_> {
         rect: Rect,
         whole: &WholeLineEdges,
     ) -> Result<(), OmError> {
-        use xlcalc::style::{Border, BorderLine, Style};
+        use xlcalc_core::style::{Border, BorderLine, Style};
         let cols = rect.is_full_columns();
         let wb = &mut self.book_mut(book)?.wb;
         let anchor_alignment = whole.anchor.alignment.clone();
@@ -3367,7 +3422,7 @@ impl Application<'_> {
             } else {
                 Rect::new(i, rect.c0, i, rect.c1)
             };
-            wb.set_style_with(sheet, slice, &|old: &Style| {
+            wb.own_mut()?.set_style_with(sheet, slice, &|old: &Style| {
                 let mut s = Style::default();
                 if old.alignment == anchor_alignment {
                     s.alignment = old.alignment.clone();
@@ -3378,13 +3433,17 @@ impl Application<'_> {
         if let Some(last) = whole.last_row.filter(|&l| cols && l >= rect.r0) {
             for c in rect.c0..=rect.c1 {
                 if let Some((d, down, up)) = line_diagonal(c) {
-                    wb.set_style_with(sheet, Rect::new(rect.r0, c, last, c), &|s: &Style| {
-                        let mut s = s.clone();
-                        s.borders.diagonal = d;
-                        s.borders.diagonal_down = down;
-                        s.borders.diagonal_up = up;
-                        s
-                    });
+                    wb.own_mut()?.set_style_with(
+                        sheet,
+                        Rect::new(rect.r0, c, last, c),
+                        &|s: &Style| {
+                            let mut s = s.clone();
+                            s.borders.diagonal = d;
+                            s.borders.diagonal_down = down;
+                            s.borders.diagonal_up = up;
+                            s
+                        },
+                    );
                 }
             }
         }
@@ -3399,23 +3458,24 @@ impl Application<'_> {
             ]
             .iter()
             .any(|b| b.line != BorderLine::None);
-            wb.set_style_with(sheet, Rect::cell(*row, *col), &|s: &Style| {
-                let mut s = s.clone();
-                if let Some((d, down, up)) = line_diagonal(*col) {
-                    s.borders.diagonal = d;
-                    s.borders.diagonal_down = down;
-                    s.borders.diagonal_up = up;
-                } else if diagonal_uniform && side_line {
-                    s.borders.diagonal = old.borders.diagonal;
-                    s.borders.diagonal_down = old.borders.diagonal_down;
-                    s.borders.diagonal_up = old.borders.diagonal_up;
-                }
-                s.borders.left = keep(*col == rect.c0, old.borders.left);
-                s.borders.right = keep(*col == rect.c1, old.borders.right);
-                s.borders.top = keep(*row == rect.r0, old.borders.top);
-                s.borders.bottom = keep(*row == rect.r1, old.borders.bottom);
-                s
-            });
+            wb.own_mut()?
+                .set_style_with(sheet, Rect::cell(*row, *col), &|s: &Style| {
+                    let mut s = s.clone();
+                    if let Some((d, down, up)) = line_diagonal(*col) {
+                        s.borders.diagonal = d;
+                        s.borders.diagonal_down = down;
+                        s.borders.diagonal_up = up;
+                    } else if diagonal_uniform && side_line {
+                        s.borders.diagonal = old.borders.diagonal;
+                        s.borders.diagonal_down = old.borders.diagonal_down;
+                        s.borders.diagonal_up = old.borders.diagonal_up;
+                    }
+                    s.borders.left = keep(*col == rect.c0, old.borders.left);
+                    s.borders.right = keep(*col == rect.c1, old.borders.right);
+                    s.borders.top = keep(*row == rect.r0, old.borders.top);
+                    s.borders.bottom = keep(*row == rect.r1, old.borders.bottom);
+                    s
+                });
         }
 
         let mut anchor = whole.anchor.clone();
@@ -3442,7 +3502,8 @@ impl Application<'_> {
         if rect.r1 > rect.r0 {
             anchor.borders.bottom = Border::default();
         }
-        wb.set_style_with(sheet, Rect::cell(rect.r0, rect.c0), &|_| anchor.clone());
+        wb.own_mut()?
+            .set_style_with(sheet, Rect::cell(rect.r0, rect.c0), &|_| anchor.clone());
         Ok(())
     }
 
@@ -3452,11 +3513,12 @@ impl Application<'_> {
         sheet: SheetId,
         rect: Rect,
     ) -> Result<Option<(Rect, WholeRowPlan)>, OmError> {
-        use xlcalc::style::BorderLine;
+        use xlcalc_core::style::BorderLine;
         let wb = &self.book(book)?.wb;
         let mut grown = rect;
         loop {
             let next = wb
+                .model()
                 .merges(sheet)
                 .into_iter()
                 .filter(|m| m.intersects(&grown))
@@ -3471,7 +3533,7 @@ impl Application<'_> {
                 (
                     grown,
                     WholeRowPlan {
-                        anchor: wb.cell_style(CellAddr::new(sheet, 0, 0)).clone(),
+                        anchor: wb.model().cell_style(CellAddr::new(sheet, 0, 0)).clone(),
                         extent: 0,
                         diagonal: None,
                         edge: Vec::new(),
@@ -3482,6 +3544,7 @@ impl Application<'_> {
         }
         let (b0, b1) = (rect.r0 / 16 * 16, rect.r1 / 16 * 16 + 15);
         let mut records: Vec<(u32, u32)> = wb
+            .model()
             .formatted_cells(sheet)
             .into_iter()
             .filter(|&(r, _)| (b0..=b1).contains(&r))
@@ -3493,7 +3556,7 @@ impl Application<'_> {
                 .filter(|&&(b, s, r, _)| b == book && s == sheet && (b0..=b1).contains(&r))
                 .map(|&(_, _, r, c)| (r, c)),
         );
-        if let Some(sh) = wb.sheet(sheet) {
+        if let Some(sh) = wb.model().sheet(sheet) {
             for (r, c, _) in sh.entries() {
                 if (b0..=b1).contains(&r) {
                     records.push((r, c));
@@ -3506,18 +3569,25 @@ impl Application<'_> {
         } else {
             0
         };
-        let diag = |b: &xlcalc::style::Borders| (b.diagonal, b.diagonal_down, b.diagonal_up);
-        let line = diag(&wb.line_style(sheet, true, rect.r0).borders);
+        let diag = |b: &xlcalc_core::style::Borders| (b.diagonal, b.diagonal_down, b.diagonal_up);
+        let line = diag(&wb.model().line_style(sheet, true, rect.r0).borders);
         let uniform = line.0.line != BorderLine::None
-            && (rect.r0..=rect.r1).all(|r| diag(&wb.line_style(sheet, true, r).borders) == line)
+            && (rect.r0..=rect.r1)
+                .all(|r| diag(&wb.model().line_style(sheet, true, r).borders) == line)
             && records
                 .iter()
                 .filter(|&&(r, _)| (rect.r0..=rect.r1).contains(&r))
                 .all(|&(r, c)| {
-                    let b = &wb.cell_style(CellAddr::new(sheet, r, c)).borders;
+                    let b = &wb.model().cell_style(CellAddr::new(sheet, r, c)).borders;
                     b.diagonal.line == BorderLine::None || diag(b) == line
                 });
-        let style = |r: u32, c: u32| (r, c, wb.cell_style(CellAddr::new(sheet, r, c)).clone());
+        let style = |r: u32, c: u32| {
+            (
+                r,
+                c,
+                wb.model().cell_style(CellAddr::new(sheet, r, c)).clone(),
+            )
+        };
         let mut edge: Vec<_> = (rect.r0..=rect.r1)
             .flat_map(|r| [style(r, 0), style(r, extent)])
             .chain((0..=extent).flat_map(|c| [style(rect.r0, c), style(rect.r1, c)]))
@@ -3527,11 +3597,14 @@ impl Application<'_> {
         Ok(Some((
             rect,
             WholeRowPlan {
-                anchor: wb.cell_style(CellAddr::new(sheet, rect.r0, 0)).clone(),
+                anchor: wb
+                    .model()
+                    .cell_style(CellAddr::new(sheet, rect.r0, 0))
+                    .clone(),
                 extent,
                 diagonal: uniform.then_some(line),
                 edge,
-                keep_right: wb.ever_used(sheet).is_none_or(|u| u.c1 <= extent),
+                keep_right: wb.model().ever_used(sheet).is_none_or(|u| u.c1 <= extent),
             },
         )))
     }
@@ -3543,7 +3616,7 @@ impl Application<'_> {
         rect: Rect,
         plan: &WholeRowPlan,
     ) -> Result<(), OmError> {
-        use xlcalc::style::{Border, Style};
+        use xlcalc_core::style::{Border, Style};
         let wb = &mut self.book_mut(book)?.wb;
         let align = plan.anchor.alignment.clone();
         let reset = |old: &Style| {
@@ -3553,9 +3626,9 @@ impl Application<'_> {
             }
             s
         };
-        wb.set_style_with_merged(sheet, rect, &reset);
+        wb.own_mut()?.set_style_with_merged(sheet, rect, &reset);
         if let Some((d, down, up)) = plan.diagonal {
-            wb.set_style_with(
+            wb.own_mut()?.set_style_with(
                 sheet,
                 Rect::new(rect.r0, 0, rect.r1, plan.extent),
                 &|s: &Style| {
@@ -3568,22 +3641,23 @@ impl Application<'_> {
             );
         }
         for (r, c, old) in &plan.edge {
-            wb.set_style_with(sheet, Rect::cell(*r, *c), &|s: &Style| {
-                let mut s = s.clone();
-                if *c == 0 {
-                    s.borders.left = old.borders.left;
-                }
-                if *c == plan.extent && plan.keep_right {
-                    s.borders.right = old.borders.right;
-                }
-                if *r == rect.r0 {
-                    s.borders.top = old.borders.top;
-                }
-                if *r == rect.r1 {
-                    s.borders.bottom = old.borders.bottom;
-                }
-                s
-            });
+            wb.own_mut()?
+                .set_style_with(sheet, Rect::cell(*r, *c), &|s: &Style| {
+                    let mut s = s.clone();
+                    if *c == 0 {
+                        s.borders.left = old.borders.left;
+                    }
+                    if *c == plan.extent && plan.keep_right {
+                        s.borders.right = old.borders.right;
+                    }
+                    if *r == rect.r0 {
+                        s.borders.top = old.borders.top;
+                    }
+                    if *r == rect.r1 {
+                        s.borders.bottom = old.borders.bottom;
+                    }
+                    s
+                });
         }
         let mut anchor = plan.anchor.clone();
         anchor.borders.right = Border::default();
@@ -3594,7 +3668,8 @@ impl Application<'_> {
         anchor.borders.diagonal = d;
         anchor.borders.diagonal_down = down;
         anchor.borders.diagonal_up = up;
-        wb.set_style_with(sheet, Rect::cell(rect.r0, 0), &|_| anchor.clone());
+        wb.own_mut()?
+            .set_style_with(sheet, Rect::cell(rect.r0, 0), &|_| anchor.clone());
         Ok(())
     }
 
@@ -3603,11 +3678,12 @@ impl Application<'_> {
         book: BookId,
         sheet: SheetId,
         rect: Rect,
-    ) -> Result<[xlcalc::style::Border; 4], OmError> {
-        use xlcalc::style::{Border, Edge};
+    ) -> Result<[xlcalc_core::style::Border; 4], OmError> {
+        use xlcalc_core::style::{Border, Edge};
         let wb = &self.book(book)?.wb;
         let side = |edge: Edge, cells: &mut dyn Iterator<Item = (u32, u32)>| -> Border {
-            let mut lines = cells.map(|(r, c)| wb.shown_border(CellAddr::new(sheet, r, c), edge));
+            let mut lines =
+                cells.map(|(r, c)| wb.model().shown_border(CellAddr::new(sheet, r, c), edge));
             let first = lines.next().unwrap_or_default();
             if lines.all(|b| b == first) {
                 first
@@ -3628,14 +3704,14 @@ impl Application<'_> {
         book: BookId,
         sheet: SheetId,
         rect: Rect,
-        before: &[(u32, u32, xlcalc::style::Style)],
-        outline: Option<[xlcalc::style::Border; 4]>,
+        before: &[(u32, u32, xlcalc_core::style::Style)],
+        outline: Option<[xlcalc_core::style::Border; 4]>,
     ) -> Result<(), OmError> {
         let Some((_, _, anchor)) = before.first() else {
             return Ok(());
         };
         let anchor_alignment = anchor.alignment.clone();
-        let diagonal_uniform = anchor.borders.diagonal.line != xlcalc::style::BorderLine::None
+        let diagonal_uniform = anchor.borders.diagonal.line != xlcalc_core::style::BorderLine::None
             && before.iter().all(|(_, _, s)| {
                 s.borders.diagonal == anchor.borders.diagonal
                     && s.borders.diagonal_down == anchor.borders.diagonal_down
@@ -3643,7 +3719,7 @@ impl Application<'_> {
             });
 
         let has_side_line: Vec<bool> = {
-            use xlcalc::style::Edge;
+            use xlcalc_core::style::Edge;
             let wb = &self.book(book)?.wb;
             before
                 .iter()
@@ -3651,8 +3727,10 @@ impl Application<'_> {
                     [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
                         .into_iter()
                         .any(|e| {
-                            wb.shown_border(CellAddr::new(sheet, *row, *col), e).line
-                                != xlcalc::style::BorderLine::None
+                            wb.model()
+                                .shown_border(CellAddr::new(sheet, *row, *col), e)
+                                .line
+                                != xlcalc_core::style::BorderLine::None
                         })
                 })
                 .collect()
@@ -3662,13 +3740,13 @@ impl Application<'_> {
             let mut new = if i == 0 {
                 old.clone()
             } else {
-                let mut s = xlcalc::style::Style::default();
+                let mut s = xlcalc_core::style::Style::default();
                 if old.alignment == anchor_alignment {
                     s.alignment = old.alignment.clone();
                 }
                 s
             };
-            let none = xlcalc::style::Border::default();
+            let none = xlcalc_core::style::Border::default();
 
             let [out_l, out_r, out_t, out_b] = outline.unwrap_or([
                 old.borders.left,
@@ -3687,7 +3765,8 @@ impl Application<'_> {
                 new.borders.diagonal_down = old.borders.diagonal_down;
                 new.borders.diagonal_up = old.borders.diagonal_up;
             }
-            wb.set_style_with(sheet, Rect::cell(*row, *col), &|_| new.clone());
+            wb.own_mut()?
+                .set_style_with(sheet, Rect::cell(*row, *col), &|_| new.clone());
         }
         Ok(())
     }
@@ -3750,25 +3829,32 @@ impl Application<'_> {
         };
         if let Ok((sheet, rect)) = self.resolve(r) {
             if let Ok(b) = self.book_mut(r.book) {
-                b.wb.note_exact_cell_format(CellAddr::new(sheet, rect.r0, rect.c0));
+                b.wb.own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .note_exact_cell_format(CellAddr::new(sheet, rect.r0, rect.c0));
             }
         }
     }
 }
 
-fn text_destination(wb: &Workbook, sheet: SheetId, text: &str) -> Option<(SheetId, Rect)> {
-    let (row, col) = wb.active_cell_of(sheet);
+fn text_destination(
+    grid: crate::addr::Grid,
+    wb: xlcalc_calc::host::BookRef<'_>,
+    sheet: SheetId,
+    text: &str,
+) -> Option<(SheetId, Rect)> {
+    let (row, col) = wb.model.active_cell_of(sheet);
     let body = text.strip_prefix('=').unwrap_or(text);
-    let a1 = r1c1_to_a1(&format!("={body}"), row, col)?;
+    let a1 = r1c1_to_a1(grid, &format!("={body}"), row, col)?;
     parse_range_text(wb, sheet, a1.strip_prefix('=')?)
 }
 
-fn fill_enabled(name: &str, first: Rect) -> bool {
+fn fill_enabled(grid: crate::addr::Grid, name: &str, first: Rect) -> bool {
     let (from, to, edge) = match name {
         "FillDown" => (first.r0, first.r1, 0),
-        "FillUp" => (first.r0, first.r1, max_rows() - 1),
+        "FillUp" => (first.r0, first.r1, grid.rows() - 1),
         "FillRight" => (first.c0, first.c1, 0),
-        _ => (first.c0, first.c1, max_cols() - 1),
+        _ => (first.c0, first.c1, grid.cols() - 1),
     };
     from != edge || to != edge
 }
@@ -3875,17 +3961,21 @@ mod tests {
 
     #[test]
     fn fill_is_disabled_on_the_edge_it_would_fill_from() {
-        let (last_r, last_c) = (max_rows() - 1, max_cols() - 1);
+        let grid = crate::addr::Grid::default();
+        let (last_r, last_c) = (
+            crate::addr::Grid::default().rows() - 1,
+            crate::addr::Grid::default().cols() - 1,
+        );
         let r = Rect::new;
-        assert!(!fill_enabled("FillDown", r(0, 0, 0, 3)));
-        assert!(fill_enabled("FillDown", r(0, 0, 1, 0)));
-        assert!(fill_enabled("FillDown", r(1, 0, 1, 0)));
-        assert!(!fill_enabled("FillRight", r(0, 0, 3, 0)));
-        assert!(fill_enabled("FillRight", r(0, 0, 0, 1)));
-        assert!(!fill_enabled("FillUp", r(last_r, 0, last_r, 0)));
-        assert!(fill_enabled("FillUp", r(last_r - 1, 0, last_r, 0)));
-        assert!(!fill_enabled("FillLeft", r(0, last_c, 0, last_c)));
-        assert!(fill_enabled("FillLeft", r(0, 0, 0, 0)));
+        assert!(!fill_enabled(grid, "FillDown", r(0, 0, 0, 3)));
+        assert!(fill_enabled(grid, "FillDown", r(0, 0, 1, 0)));
+        assert!(fill_enabled(grid, "FillDown", r(1, 0, 1, 0)));
+        assert!(!fill_enabled(grid, "FillRight", r(0, 0, 3, 0)));
+        assert!(fill_enabled(grid, "FillRight", r(0, 0, 0, 1)));
+        assert!(!fill_enabled(grid, "FillUp", r(last_r, 0, last_r, 0)));
+        assert!(fill_enabled(grid, "FillUp", r(last_r - 1, 0, last_r, 0)));
+        assert!(!fill_enabled(grid, "FillLeft", r(0, last_c, 0, last_c)));
+        assert!(fill_enabled(grid, "FillLeft", r(0, 0, 0, 0)));
     }
 
     #[test]

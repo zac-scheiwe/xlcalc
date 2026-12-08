@@ -1,12 +1,11 @@
 use std::sync::Arc;
 
-use xlcalc::style::{
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_core::style::{
     stored_tint, Border, BorderLine, CellColor, Edge, Fill, FontScheme, HAlign, NamedStyle,
     Pattern, Style, Theme, Underline, VAlign,
 };
-use xlcalc::{CellAddr, Rect, SheetId, Workbook};
 
-use crate::addr::{max_cols, max_rows};
 use xlcalc_variant::{HResult, Variant};
 
 use crate::app::{unsupported, Application, BookId, Object, RangeRef};
@@ -76,12 +75,33 @@ fn color_from_index(n: i32) -> Result<CellColor, OmError> {
 
 fn index_of(theme: &Theme, c: CellColor, auto: u32) -> i32 {
     match c {
-        CellColor::Auto | CellColor::Indexed(64) | CellColor::AutoTint { .. } => AUTOMATIC,
-        CellColor::Indexed(i) | CellColor::IndexedTint { index: i, .. } if i < 64 => {
-            i32::from(i) - 7
-        }
+        CellColor::Auto | CellColor::AutoTint { .. } => AUTOMATIC,
+        CellColor::Indexed(i) | CellColor::IndexedTint { index: i, .. } => match i {
+            64 | 65 => AUTOMATIC,
+            i => i32::from(i) - 7,
+        },
         c => theme.color_index(theme.rgb(c, auto)),
     }
+}
+
+fn border_index_of(theme: &Theme, c: CellColor) -> i32 {
+    match c {
+        CellColor::Auto | CellColor::AutoTint { .. } => AUTOMATIC,
+        CellColor::Indexed(i) | CellColor::IndexedTint { index: i, .. } => match i {
+            0 | 65 => NONE,
+            64 => AUTOMATIC,
+            i => i32::from(i) - 7,
+        },
+        c => match theme.color_index(theme.rgb(c, 0)) {
+            -7 => NONE,
+            i => i,
+        },
+    }
+}
+
+fn font_size_twips(points: f64) -> Option<u32> {
+    let t = (points * 20.0 + 0.5).trunc();
+    (20.0..=8191.0).contains(&t).then_some(t as u32)
 }
 
 fn font_index_of(theme: &Theme, c: CellColor) -> i32 {
@@ -300,14 +320,19 @@ fn border_cells(rect: Rect, index: i32) -> Result<Option<(Rect, Side)>, OmError>
     })
 }
 
-fn odd_edge_cell(rect: Rect, index: i32, multi: bool) -> Option<(u32, u32)> {
+fn odd_edge_cell(
+    grid: crate::addr::Grid,
+    rect: Rect,
+    index: i32,
+    multi: bool,
+) -> Option<(u32, u32)> {
     let bottom = match index {
         9 | -4107 => true,
         10 | -4152 => false,
         _ => return None,
     };
-    let whole_col = rect.r0 == 0 && rect.r1 == max_rows() - 1;
-    let whole_row = rect.c0 == 0 && rect.c1 == max_cols() - 1;
+    let whole_col = rect.r0 == 0 && rect.r1 == grid.rows() - 1;
+    let whole_row = rect.c0 == 0 && rect.c1 == grid.cols() - 1;
     if multi || (!whole_row && !whole_col && rect != Rect::cell(rect.r0, rect.c0)) {
         return Some((rect.r1, rect.c1));
     }
@@ -362,26 +387,33 @@ fn reduced(rect: Rect, kind: Option<bool>) -> Rect {
     }
 }
 
-fn unit(kind: Option<bool>, c: CellAddr) -> Rect {
+fn unit(grid: crate::addr::Grid, kind: Option<bool>, c: CellAddr) -> Rect {
     match kind {
-        Some(true) => Rect::new(c.row, 0, c.row, max_cols() - 1),
-        Some(false) => Rect::new(0, c.col, max_rows() - 1, c.col),
+        Some(true) => Rect::new(c.row, 0, c.row, grid.cols() - 1),
+        Some(false) => Rect::new(0, c.col, grid.rows() - 1, c.col),
         None => Rect::cell(c.row, c.col),
     }
 }
 
-fn vstyle(wb: &Workbook, kind: Option<bool>, a: CellAddr) -> &Style {
+fn vstyle(wb: xlcalc_calc::host::BookRef<'_>, kind: Option<bool>, a: CellAddr) -> &Style {
     match kind {
-        Some(row) => wb
-            .own_style(a)
-            .unwrap_or_else(|| wb.line_style(a.sheet, row, if row { a.row } else { a.col })),
-        None => wb.cell_style(a),
+        Some(row) => wb.model.own_style(a).unwrap_or_else(|| {
+            wb.model
+                .line_style(a.sheet, row, if row { a.row } else { a.col })
+        }),
+        None => wb.model.cell_style(a),
     }
 }
 
-fn vshown(wb: &Workbook, kind: Option<bool>, a: CellAddr, e: Edge) -> Border {
+fn vshown(
+    grid: crate::addr::Grid,
+    wb: xlcalc_calc::host::BookRef<'_>,
+    kind: Option<bool>,
+    a: CellAddr,
+    e: Edge,
+) -> Border {
     let Some(row) = kind else {
-        return wb.shown_border(a, e);
+        return wb.model.shown_border(a, e);
     };
     let own = vstyle(wb, kind, a).borders.edge(e);
     let (r, c) = (i64::from(a.row), i64::from(a.col));
@@ -395,13 +427,13 @@ fn vshown(wb: &Workbook, kind: Option<bool>, a: CellAddr, e: Edge) -> Border {
     let (Ok(nr), Ok(nc)) = (u32::try_from(nr), u32::try_from(nc)) else {
         return own;
     };
-    if nr >= max_rows() || nc >= max_cols() {
+    if nr >= grid.rows() || nc >= grid.cols() {
         return own;
     }
     let other = vstyle(wb, kind, CellAddr::new(a.sheet, nr, nc))
         .borders
         .edge(e.opposite());
-    wb.merge_sides(own, other)
+    wb.model.merge_sides(own, other)
 }
 
 fn cells(sheet: SheetId, rect: Rect) -> impl Iterator<Item = CellAddr> {
@@ -409,42 +441,48 @@ fn cells(sheet: SheetId, rect: Rect) -> impl Iterator<Item = CellAddr> {
         .flat_map(move |r| (rect.c0..=rect.c1).map(move |c| CellAddr::new(sheet, r, c)))
 }
 
-fn line_range_styles(wb: &Workbook, sheet: SheetId, rect: Rect, row: bool) -> Vec<&Style> {
+fn line_range_styles(
+    wb: xlcalc_calc::host::BookRef<'_>,
+    sheet: SheetId,
+    rect: Rect,
+    row: bool,
+) -> Vec<&Style> {
     let (lo, hi) = if row {
         (rect.r0, rect.r1)
     } else {
         (rect.c0, rect.c1)
     };
     let mine: Vec<u32> = wb
+        .model
         .line_format_indices(sheet, row)
         .into_iter()
         .filter(|i| (lo..=hi).contains(i))
         .collect();
-    let mut v = vec![wb.line_style(sheet, row, lo)];
-    v.extend(mine.iter().map(|i| wb.line_style(sheet, row, *i)));
-    for (cr, cc) in wb.formatted_cells(sheet) {
+    let mut v = vec![wb.model.line_style(sheet, row, lo)];
+    v.extend(mine.iter().map(|i| wb.model.line_style(sheet, row, *i)));
+    for (cr, cc) in wb.model.formatted_cells(sheet) {
         let i = if row { cr } else { cc };
         if (lo..=hi).contains(&i) {
-            v.push(wb.cell_style(CellAddr::new(sheet, cr, cc)));
+            v.push(wb.model.cell_style(CellAddr::new(sheet, cr, cc)));
         }
     }
     let mut reps = vec![lo];
     reps.extend(mine.iter().take(256));
-    for j in wb.line_format_indices(sheet, !row) {
+    for j in wb.model.line_format_indices(sheet, !row) {
         for &i in &reps {
             let a = if row {
                 CellAddr::new(sheet, i, j)
             } else {
                 CellAddr::new(sheet, j, i)
             };
-            v.push(wb.cell_style(a));
+            v.push(wb.model.cell_style(a));
         }
     }
     v
 }
 
 fn side_uniform_none(
-    wb: &Workbook,
+    wb: xlcalc_calc::host::BookRef<'_>,
     sheet: SheetId,
     rect: Rect,
     kind: Option<bool>,
@@ -457,9 +495,9 @@ fn side_uniform_none(
             .all(|s| s.borders.edge(e).line == BorderLine::None),
         None => cells(sheet, rect).all(|c| {
             let b = if shown {
-                wb.shown_border(c, e)
+                wb.model.shown_border(c, e)
             } else {
-                wb.cell_style(c).borders.edge(e)
+                wb.model.cell_style(c).borders.edge(e)
             };
             b.line == BorderLine::None
         }),
@@ -493,7 +531,7 @@ fn border_prop(theme: &Theme, b: Option<Border>, prop: &str) -> Result<Variant, 
         "Weight" => i4(weight),
         "Color" => color_variant(theme.rgb(b.color, 0)),
         "ColorIndex" if none => i4(NONE),
-        "ColorIndex" => i4(index_of(theme, b.color, 0)),
+        "ColorIndex" => i4(border_index_of(theme, b.color)),
         "ThemeColor" | "TintAndShade" if none => Variant::Null,
         "ThemeColor" => i4(theme_index(b.color).ok_or_else(invalid_arg)?),
         "TintAndShade" => Variant::R8(b.color.tint()),
@@ -900,11 +938,7 @@ fn font_put(app: &Application, prop: &str, a: &Args, theme: &Theme) -> Result<St
                 _ => app.put_f64(a)?,
             };
 
-            let t = (x * 20.0 + 0.5).trunc();
-            if !(20.0..=8190.0).contains(&t) {
-                return Err(OmError::unable_to_set(prop, "Font"));
-            }
-            let t = t as u32;
+            let t = font_size_twips(x).ok_or_else(|| OmError::unable_to_set(prop, "Font"))?;
             Box::new(move |s: &mut Style| s.font.size_twips = t)
         }
         "Bold" => {
@@ -1563,6 +1597,7 @@ impl Application<'_> {
         };
         self.book(*b).is_ok_and(|bk| {
             bk.wb
+                .doc()
                 .style_table()
                 .get(n)
                 .is_some_and(|s| s.builtin_id.is_some())
@@ -1583,7 +1618,7 @@ impl Application<'_> {
             Some(Variant::I4(n)) => Some(*n as u32),
             _ => None,
         };
-        let theme = self.book(book)?.wb.style_table().theme.clone();
+        let theme = self.book(book)?.wb.doc().style_table().theme.clone();
         let tkey = format!("ws{}:{}:TabTheme", book.0, sheet.0);
         let skey = format!("ws{}:{}:TabTint", book.0, sheet.0);
         let tint = match self.opts.get(&skey) {
@@ -1668,16 +1703,22 @@ impl Application<'_> {
         rect: Rect,
     ) -> Result<(), OmError> {
         let wb = &mut self.book_mut(book)?.wb;
-        if &*wb.cell_style(CellAddr::new(sheet, rect.r0, rect.c0)).named != "Normal" {
+        if &*wb
+            .model()
+            .cell_style(CellAddr::new(sheet, rect.r0, rect.c0))
+            .named
+            != "Normal"
+        {
             return Ok(());
         }
-        wb.style_table_mut().ensure_hyperlink();
+        wb.own_mut()?.doc_mut().style_table_mut().ensure_hyperlink();
         let ns = wb
+            .doc()
             .style_table()
             .get("Hyperlink")
             .cloned()
             .ok_or_else(OmError::app_defined)?;
-        wb.set_style_with(sheet, rect, &|s: &Style| {
+        wb.own_mut()?.set_style_with(sheet, rect, &|s: &Style| {
             let mut s = s.clone();
             apply_named(&mut s, &ns);
             s.named = ns.name.clone();
@@ -1693,20 +1734,21 @@ impl Application<'_> {
         rect: Rect,
     ) -> Result<(), OmError> {
         let wb = &mut self.book_mut(book)?.wb;
-        let Some(ns) = wb.style_table().get("Normal").cloned() else {
+        let Some(ns) = wb.doc().style_table().get("Normal").cloned() else {
             return Ok(());
         };
         for r in rect.r0..=rect.r1 {
             for c in rect.c0..=rect.c1 {
-                if &*wb.cell_style(CellAddr::new(sheet, r, c)).named != "Hyperlink" {
+                if &*wb.model().cell_style(CellAddr::new(sheet, r, c)).named != "Hyperlink" {
                     continue;
                 }
-                wb.set_style_with(sheet, Rect::new(r, c, r, c), &|s: &Style| {
-                    let mut s = s.clone();
-                    apply_named(&mut s, &ns);
-                    s.named = ns.name.clone();
-                    s
-                });
+                wb.own_mut()?
+                    .set_style_with(sheet, Rect::new(r, c, r, c), &|s: &Style| {
+                        let mut s = s.clone();
+                        apply_named(&mut s, &ns);
+                        s.named = ns.name.clone();
+                        s
+                    });
             }
         }
         Ok(())
@@ -1749,7 +1791,7 @@ impl Application<'_> {
     }
 
     fn named_style(&self, b: BookId, name: &str) -> Result<&NamedStyle, OmError> {
-        let t = self.book(b)?.wb.style_table();
+        let t = self.book(b)?.wb.doc().style_table();
         t.position(name)
             .map(|i| &t.named[i])
             .ok_or_else(|| OmError::exception(SCODE_BAD_INDEX, None))
@@ -1764,14 +1806,16 @@ impl Application<'_> {
             StyleOwner::Range(r) => {
                 let (sheet, rect) = self.resolve(r)?;
                 let wb = &self.book(r.book)?.wb;
-                Ok(agree(wb.range_styles(sheet, rect).into_iter().map(f)))
+                Ok(agree(
+                    wb.model().range_styles(sheet, rect).into_iter().map(f),
+                ))
             }
             StyleOwner::Areas(rs) => {
                 let mut all = Vec::new();
                 for r in rs {
                     let (sheet, rect) = self.resolve(r)?;
                     let wb = &self.book(r.book)?.wb;
-                    all.extend(wb.range_styles(sheet, rect).into_iter().map(&f));
+                    all.extend(wb.model().range_styles(sheet, rect).into_iter().map(&f));
                 }
                 Ok(agree(all.into_iter()))
             }
@@ -1779,11 +1823,14 @@ impl Application<'_> {
             StyleOwner::Display(r) => {
                 let (sheet, rect) = self.resolve(r)?;
                 let wb = &self.book(r.book)?.wb;
-                Ok(agree(cells(sheet, rect).map(|a| f(&wb.display_style(a)))))
+                Ok(agree(
+                    cells(sheet, rect).map(|a| f(&wb.read().display_style(a))),
+                ))
             }
             StyleOwner::Cond(b, s, id, _) => {
                 let wb = &self.book(*b)?.wb;
                 let rule = wb
+                    .doc()
                     .cfv_sheet(*s)
                     .and_then(|sh| sh.index_of(*id).map(|i| &sh.rules[i]))
                     .ok_or_else(OmError::app_defined)?;
@@ -1792,23 +1839,23 @@ impl Application<'_> {
         }
     }
 
-    fn cond_mask(&self, o: &StyleOwner) -> Option<xlcalc::cfv::DxfMask> {
+    fn cond_mask(&self, o: &StyleOwner) -> Option<xlcalc_model::cfv::DxfMask> {
         let StyleOwner::Cond(b, s, id, _) = o else {
             return None;
         };
-        let sh = self.book(*b).ok()?.wb.cfv_sheet(*s)?;
+        let sh = self.book(*b).ok()?.wb.doc().cfv_sheet(*s)?;
         sh.index_of(*id).map(|i| sh.rules[i].dxf.mask)
     }
 
     fn edit_cond_dxf(
         &mut self,
         o: &StyleOwner,
-        f: impl FnOnce(&mut xlcalc::cfv::Dxf),
+        f: impl FnOnce(&mut xlcalc_model::cfv::Dxf),
     ) -> Result<(), OmError> {
         let StyleOwner::Cond(b, s, id, _) = o else {
             return Err(OmError::app_defined());
         };
-        let sh = self.book_mut(*b)?.wb.cfv_sheet_mut(*s);
+        let sh = self.book_mut(*b)?.wb.own_mut()?.doc_mut().cfv_sheet_mut(*s);
         let i = sh.index_of(*id).ok_or_else(OmError::app_defined)?;
         f(&mut sh.rules[i].dxf);
         Ok(())
@@ -1819,7 +1866,7 @@ impl Application<'_> {
             StyleOwner::Range(r) => {
                 let (sheet, rect) = self.resolve(r)?;
                 let wb = &mut self.book_mut(r.book)?.wb;
-                wb.set_style_with(sheet, rect, &|s: &Style| {
+                wb.own_mut()?.set_style_with(sheet, rect, &|s: &Style| {
                     let mut s = s.clone();
                     f(&mut s);
                     s
@@ -1833,12 +1880,12 @@ impl Application<'_> {
             StyleOwner::Display(_) => return Err(OmError::app_defined()),
             StyleOwner::Cond(b, s, id, _) => {
                 let wb = &mut self.book_mut(*b)?.wb;
-                let sh = wb.cfv_sheet_mut(*s);
+                let sh = wb.own_mut()?.doc_mut().cfv_sheet_mut(*s);
                 let i = sh.index_of(*id).ok_or_else(OmError::app_defined)?;
                 let dxf = &mut sh.rules[i].dxf;
                 let (a, b2) = dxf_probe(f);
                 merge_dxf(dxf, &a, &b2);
-                wb.cfv_format_made(*s, *id);
+                wb.own_mut()?.formats_edit(|e| e.cfv_format_made(*s, *id));
             }
             StyleOwner::Named(b, n) => {
                 let mut ns = self.named_style(*b, n)?.clone();
@@ -1847,14 +1894,17 @@ impl Application<'_> {
                 let book = self.book_mut(*b)?;
                 let (wb, views) = (&mut book.wb, &book.window.views);
 
-                wb.restyle_named(&ns.name, &old, &ns.style);
+                wb.own_mut()?
+                    .formats_edit(|e| e.restyle_named(&ns.name, &old, &ns.style));
 
                 if ns.name.eq_ignore_ascii_case("Normal") {
-                    wb.set_normal_style(ns.style.clone(), &|id| {
-                        views.get(&id).map_or(100.0, |v| v.zoom)
+                    wb.own_mut()?.formats_edit(|e| {
+                        e.set_normal_style(ns.style.clone(), &|id| {
+                            views.get(&id).map_or(100.0, |v| v.zoom)
+                        })
                     });
                 }
-                wb.style_table_mut().replace(ns);
+                wb.own_mut()?.doc_mut().style_table_mut().replace(ns);
             }
         }
         Ok(())
@@ -1883,7 +1933,12 @@ impl Application<'_> {
             return Ok(o.clone());
         };
         let builtin_id = self.named_style(*b, name)?.builtin_id;
-        let table = self.book_mut(active)?.wb.style_table_mut();
+        let table = self
+            .book_mut(active)?
+            .wb
+            .own_mut()?
+            .doc_mut()
+            .style_table_mut();
         let found = table.position(name).map(|i| table.named[i].name.clone());
         let name = match found {
             Some(found) => found,
@@ -1922,8 +1977,8 @@ impl Application<'_> {
         for r in areas {
             let (sheet, rect) = self.resolve(&r)?;
             let wb = &mut self.book_mut(r.book)?.wb;
-            wb.widen_for_font(sheet, rect);
-            let fitted = wb.widen_for_indent(sheet, rect);
+            wb.own_mut()?.widen_for_font(sheet, rect);
+            let fitted = wb.own_mut()?.widen_for_indent(sheet, rect);
             self.widen_kept
                 .extend(fitted.into_iter().map(|(r, t)| (sheet, r, t)));
         }
@@ -1942,6 +1997,7 @@ impl Application<'_> {
             (StyleOwner::Cond(b, s, id, _), true) => self
                 .book(*b)?
                 .wb
+                .doc()
                 .cfv_sheet(*s)
                 .and_then(|sh| sh.index_of(*id).map(|i| sh.rules[i].clone())),
             _ => None,
@@ -1950,9 +2006,10 @@ impl Application<'_> {
         if let (StyleOwner::Cond(b, s, id, scope), Some(old)) = (o, before) {
             let wb = &mut self.book_mut(*b)?.wb;
             if own {
-                wb.cfv_put_format(*s, *id);
+                wb.own_mut()?.cfv_put_format(*s, *id);
             } else {
-                wb.cfv_put_on_scope(*s, *id, scope, Some(&old), |_| {});
+                wb.own_mut()?
+                    .cfv_put_on_scope(*s, *id, scope, Some(&old), |_| {});
             }
         }
         Ok(out)
@@ -1977,12 +2034,13 @@ impl Application<'_> {
         let mut theme = self
             .book(self.owner_book(o))?
             .wb
+            .doc()
             .style_table()
             .theme
             .clone();
 
         if m.name == "ColorIndex" && matches!(o, StyleOwner::Cond(..)) {
-            theme.palette = xlcalc::style::PALETTE;
+            theme.palette = xlcalc_core::style::PALETTE;
         }
 
         let put = matches!(m.kind, InvokeKind::Put | InvokeKind::PutRef);
@@ -2020,10 +2078,13 @@ impl Application<'_> {
             };
             if cleared {
                 if let StyleOwner::Cond(b, s, id, _) = o {
-                    let sh = self.book_mut(*b)?.wb.cfv_sheet_mut(*s);
+                    let sh = self.book_mut(*b)?.wb.own_mut()?.doc_mut().cfv_sheet_mut(*s);
                     let i = sh.index_of(*id).ok_or_else(OmError::app_defined)?;
                     sh.rules[i].dxf.mask.font_color = false;
-                    self.book_mut(*b)?.wb.cfv_format_made(*s, *id);
+                    self.book_mut(*b)?
+                        .wb
+                        .own_mut()?
+                        .formats_edit(|e| e.cfv_format_made(*s, *id));
                 }
                 return Ok(Variant::Empty);
             }
@@ -2243,12 +2304,13 @@ impl Application<'_> {
         let mut theme = self
             .book(self.owner_book(o))?
             .wb
+            .doc()
             .style_table()
             .theme
             .clone();
 
         if m.name == "ColorIndex" && matches!(o, StyleOwner::Cond(..)) {
-            theme.palette = xlcalc::style::PALETTE;
+            theme.palette = xlcalc_core::style::PALETTE;
         }
         if m.name == "InvertIfNegative" {
             return Err(OmError::app_defined());
@@ -2349,7 +2411,7 @@ impl Application<'_> {
                     }
                     if let StyleOwner::Cond(b, s, id, _) = o {
                         if let Some(none) = fill_colour_put_clears(m.name, a) {
-                            let sh = self.book_mut(*b)?.wb.cfv_sheet_mut(*s);
+                            let sh = self.book_mut(*b)?.wb.own_mut()?.doc_mut().cfv_sheet_mut(*s);
                             if let Some(i) = sh.index_of(*id) {
                                 let mk = &mut sh.rules[i].dxf.mask;
                                 if m.name.starts_with("Pattern") {
@@ -2363,7 +2425,7 @@ impl Application<'_> {
                         let null_pattern =
                             m.name == "Pattern" && matches!(a.put, Some(Variant::Null));
                         if matches!(m.name, "Pattern" | "ThemeColor") && !null_pattern {
-                            let sh = self.book_mut(*b)?.wb.cfv_sheet_mut(*s);
+                            let sh = self.book_mut(*b)?.wb.own_mut()?.doc_mut().cfv_sheet_mut(*s);
                             if let Some(i) = sh.index_of(*id) {
                                 sh.rules[i].dxf.mask.pattern_read = true;
                             }
@@ -2375,7 +2437,7 @@ impl Application<'_> {
                 self.edit_style(o, &*edit)?;
                 if let StyleOwner::Cond(b, s, id, _) = o {
                     if matches!(m.name, "Pattern" | "ThemeColor") {
-                        let sh = self.book_mut(*b)?.wb.cfv_sheet_mut(*s);
+                        let sh = self.book_mut(*b)?.wb.own_mut()?.doc_mut().cfv_sheet_mut(*s);
                         if let Some(i) = sh.index_of(*id) {
                             sh.rules[i].dxf.mask.pattern_read = true;
                         }
@@ -2423,9 +2485,9 @@ impl Application<'_> {
             }
             ("Count", Get) => Ok(i4(match o {
                 StyleOwner::Cond(b, sh, id, _) => {
-                    let top10 = self.book(*b)?.wb.cfv_sheet(*sh).is_some_and(|c| {
+                    let top10 = self.book(*b)?.wb.doc().cfv_sheet(*sh).is_some_and(|c| {
                         c.index_of(*id).is_some_and(|i| {
-                            matches!(c.rules[i].kind, xlcalc::cfv::CfKind::Top10 { .. })
+                            matches!(c.rules[i].kind, xlcalc_model::cfv::CfKind::Top10 { .. })
                         })
                     });
                     if top10 {
@@ -2568,14 +2630,14 @@ impl Application<'_> {
                         let wb = &mut self.book_mut(r.book)?.wb;
 
                         let fresh = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom].map(|e| {
-                            if side_uniform_none(wb, sheet, rect, Some(true), e, false) {
+                            if side_uniform_none(wb.read(), sheet, rect, Some(true), e, false) {
                                 CellColor::Indexed(64)
                             } else {
                                 CellColor::Auto
                             }
                         });
 
-                        let row_was = wb.line_style(sheet, true, rect.r0).borders.clone();
+                        let row_was = wb.model().line_style(sheet, true, rect.r0).borders.clone();
                         let mut row_now = [None; 4];
                         for (k, e) in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
                             .into_iter()
@@ -2584,7 +2646,7 @@ impl Application<'_> {
                             row_now[k] =
                                 Some(edit(k, row_was.edge(e))).filter(|n| *n != row_was.edge(e));
                         }
-                        wb.set_style_with(sheet, rect, &|s: &Style| {
+                        wb.own_mut()?.set_style_with(sheet, rect, &|s: &Style| {
                             let mut s = s.clone();
                             for (k, e) in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom]
                                 .into_iter()
@@ -2794,7 +2856,7 @@ impl Application<'_> {
             StyleOwner::Areas(rs) => rs.clone(),
             _ => return Err(OmError::app_defined()),
         };
-        let theme = &self.book(self.owner_book(o))?.wb.style_table().theme;
+        let theme = &self.book(self.owner_book(o))?.wb.doc().style_table().theme;
         let mut first: Option<Border> = None;
         let mut line: Option<BorderLine> = None;
         let mut style: Option<i32> = None;
@@ -2813,16 +2875,17 @@ impl Application<'_> {
         for ((r, (sheet, rect)), kind) in areas.iter().zip(&placed).zip(kinds.iter().copied()) {
             let wb = &self.book(r.book)?.wb;
             for a in cells(*sheet, *rect) {
-                let s = vstyle(wb, kind, a);
+                let s = vstyle(wb.read(), kind, a);
                 for e in [Edge::Left, Edge::Top, Edge::Bottom, Edge::Right] {
-                    let inside = neighbour(Rect::cell(a.row, a.col), e).is_some_and(|n| {
-                        placed
-                            .iter()
-                            .any(|(sh, rc)| *sh == *sheet && rc.contains(n.r0, n.c0))
-                    });
+                    let inside =
+                        neighbour(self.grid, Rect::cell(a.row, a.col), e).is_some_and(|n| {
+                            placed
+                                .iter()
+                                .any(|(sh, rc)| *sh == *sheet && rc.contains(n.r0, n.c0))
+                        });
                     if inside && matches!(e, Edge::Right | Edge::Bottom) {
-                        if let Some(n) = neighbour(Rect::cell(a.row, a.col), e) {
-                            let other = vstyle(wb, kind, CellAddr::new(*sheet, n.r0, n.c0))
+                        if let Some(n) = neighbour(self.grid, Rect::cell(a.row, a.col), e) {
+                            let other = vstyle(wb.read(), kind, CellAddr::new(*sheet, n.r0, n.c0))
                                 .borders
                                 .edge(e.opposite());
                             let mine = s.borders.edge(e);
@@ -2834,29 +2897,30 @@ impl Application<'_> {
                     }
 
                     let b = if inside {
-                        vshown(wb, kind, a, e)
+                        vshown(self.grid, wb.read(), kind, a, e)
                     } else {
                         s.borders.edge(e)
                     };
 
                     if matches!(e, Edge::Left | Edge::Top | Edge::Bottom | Edge::Right) {
                         for step in [Edge::Right, Edge::Bottom] {
-                            if let Some(n) = neighbour(Rect::cell(a.row, a.col), step) {
+                            if let Some(n) = neighbour(self.grid, Rect::cell(a.row, a.col), step) {
                                 if placed
                                     .iter()
                                     .any(|(sh, rc)| *sh == *sheet && rc.contains(n.r0, n.c0))
                                 {
                                     let side_of = |c: CellAddr| {
-                                        let inner = neighbour(Rect::cell(c.row, c.col), e)
-                                            .is_some_and(|x| {
-                                                placed.iter().any(|(sh, rc)| {
-                                                    *sh == *sheet && rc.contains(x.r0, x.c0)
-                                                })
-                                            });
+                                        let inner =
+                                            neighbour(self.grid, Rect::cell(c.row, c.col), e)
+                                                .is_some_and(|x| {
+                                                    placed.iter().any(|(sh, rc)| {
+                                                        *sh == *sheet && rc.contains(x.r0, x.c0)
+                                                    })
+                                                });
                                         if inner {
-                                            vshown(wb, kind, c, e)
+                                            vshown(self.grid, wb.read(), kind, c, e)
                                         } else {
-                                            vstyle(wb, kind, c).borders.edge(e)
+                                            vstyle(wb.read(), kind, c).borders.edge(e)
                                         }
                                     };
                                     let o = side_of(CellAddr::new(*sheet, n.r0, n.c0));
@@ -2884,7 +2948,7 @@ impl Application<'_> {
         for ((r, (sheet, rect)), kind) in areas.iter().zip(&placed).zip(kinds.iter().copied()) {
             let Some(row) = kind else { continue };
             let wb = &self.book(r.book)?.wb;
-            for (cr, cc) in wb.formatted_cells(*sheet) {
+            for (cr, cc) in wb.model().formatted_cells(*sheet) {
                 let (idx, inside) = if row {
                     (cr, (rect.r0..=rect.r1).contains(&cr))
                 } else {
@@ -2893,10 +2957,10 @@ impl Application<'_> {
                 if !inside {
                     continue;
                 }
-                let fmt = wb.line_style(*sheet, row, idx);
+                let fmt = wb.model().line_style(*sheet, row, idx);
                 let c = CellAddr::new(*sheet, cr, cc);
                 for e in [Edge::Left, Edge::Top, Edge::Bottom, Edge::Right] {
-                    conflict |= wb.cell_style(c).borders.edge(e) != fmt.borders.edge(e);
+                    conflict |= wb.model().cell_style(c).borders.edge(e) != fmt.borders.edge(e);
                 }
             }
 
@@ -2907,21 +2971,22 @@ impl Application<'_> {
             };
             let mut reps = vec![lo];
             reps.extend(
-                wb.line_format_indices(*sheet, row)
+                wb.model()
+                    .line_format_indices(*sheet, row)
                     .into_iter()
                     .filter(|i| (lo..=hi).contains(i))
                     .take(256),
             );
-            for j in wb.line_format_indices(*sheet, !row) {
+            for j in wb.model().line_format_indices(*sheet, !row) {
                 for &i in &reps {
                     let c = if row {
                         CellAddr::new(*sheet, i, j)
                     } else {
                         CellAddr::new(*sheet, j, i)
                     };
-                    let fmt = wb.line_style(*sheet, row, i);
+                    let fmt = wb.model().line_style(*sheet, row, i);
                     for e in [Edge::Left, Edge::Top, Edge::Bottom, Edge::Right] {
-                        conflict |= wb.cell_style(c).borders.edge(e) != fmt.borders.edge(e);
+                        conflict |= wb.model().cell_style(c).borders.edge(e) != fmt.borders.edge(e);
                     }
                 }
             }
@@ -2941,7 +3006,7 @@ impl Application<'_> {
             _ => {
                 let (sheet, rect) = placed.first().ok_or_else(OmError::object_required)?;
                 let wb = &self.book(areas[0].book)?.wb;
-                let s = vstyle(wb, kinds[0], CellAddr::new(*sheet, rect.r0, rect.c0));
+                let s = vstyle(wb.read(), kinds[0], CellAddr::new(*sheet, rect.r0, rect.c0));
                 let sides =
                     [Edge::Left, Edge::Top, Edge::Bottom, Edge::Right].map(|e| s.borders.edge(e));
                 let uniform = sides
@@ -2967,12 +3032,12 @@ impl Application<'_> {
         let (sheet, rect) = self.resolve(r).ok()?;
         let wb = &self.book(r.book).ok()?.wb;
         let kind = whole_line(rect);
-        let first = vstyle(wb, kind, CellAddr::new(sheet, rect.r0, rect.c0));
+        let first = vstyle(wb.read(), kind, CellAddr::new(sheet, rect.r0, rect.c0));
         Some([Edge::Left, Edge::Right, Edge::Top, Edge::Bottom].map(|e| {
             let lead = first.borders.edge(e);
             if lead.line != BorderLine::None {
                 lead.color
-            } else if side_uniform_none(wb, sheet, rect, kind, e, false) {
+            } else if side_uniform_none(wb.read(), sheet, rect, kind, e, false) {
                 CellColor::Indexed(64)
             } else {
                 CellColor::Auto
@@ -2992,7 +3057,7 @@ impl Application<'_> {
         multi: bool,
     ) -> Result<Variant, OmError> {
         let b = self.owner_book(o);
-        let theme = &self.book(b)?.wb.style_table().theme;
+        let theme = &self.book(b)?.wb.doc().style_table().theme;
         match o {
             StyleOwner::Areas(rs) => {
                 let first = rs.first().ok_or_else(OmError::object_required)?;
@@ -3005,7 +3070,11 @@ impl Application<'_> {
                 };
                 let wb = &self.book(r.book)?.wb;
                 let first = CellAddr::new(sheet, cells_at.r0, cells_at.c0);
-                border_prop(theme, Some(side_of(&wb.display_style(first), side)), prop)
+                border_prop(
+                    theme,
+                    Some(side_of(&wb.read().display_style(first), side)),
+                    prop,
+                )
             }
             StyleOwner::Named(..) | StyleOwner::Cond(..) => {
                 let named = matches!(o, StyleOwner::Named(..));
@@ -3063,13 +3132,13 @@ impl Application<'_> {
 
                 let wb = &self.book(r.book)?.wb;
                 let kind = whole_line(rect);
-                let first = odd_edge_cell(rect, index, multi)
+                let first = odd_edge_cell(self.grid, rect, index, multi)
                     .map_or(CellAddr::new(sheet, cells_at.r0, cells_at.c0), |(r, c)| {
                         CellAddr::new(sheet, r, c)
                     });
 
                 if !matches!(side, Side::Edge(_)) {
-                    let s = vstyle(wb, kind, first);
+                    let s = vstyle(wb.read(), kind, first);
                     if rect != Rect::cell(rect.r0, rect.c0)
                         || (!s.borders.diagonal_down && !s.borders.diagonal_up)
                     {
@@ -3106,25 +3175,25 @@ impl Application<'_> {
 
         let mut stored = own || matches!(index, 11 | 12);
 
-        if let Some((r, c)) = odd_edge_cell(rect, index, multi) {
+        if let Some((r, c)) = odd_edge_cell(self.grid, rect, index, multi) {
             first = CellAddr::new(sheet, r, c);
             stored |= matches!(index, 9 | -4107);
         }
         let mut line = if stored {
-            side_of(vstyle(wb, kind, first), side)
+            side_of(vstyle(wb.read(), kind, first), side)
         } else if !matches!(side, Side::Edge(_)) && rect != Rect::cell(rect.r0, rect.c0) {
             side_of(
                 if kind.is_some() {
-                    wb.cell_style(first)
+                    wb.model().cell_style(first)
                 } else {
-                    vstyle(wb, kind, first)
+                    vstyle(wb.read(), kind, first)
                 },
                 side,
             )
         } else {
             match side {
-                Side::Edge(e) => vshown(wb, kind, first, e),
-                _ => side_of(wb.cell_style(first), side),
+                Side::Edge(e) => vshown(self.grid, wb.read(), kind, first, e),
+                _ => side_of(wb.model().cell_style(first), side),
             }
         };
 
@@ -3147,8 +3216,11 @@ impl Application<'_> {
                             _ => Edge::Right,
                         };
                         let wb = &self.book(r.book)?.wb;
-                        agree(cells(sheet, rect).map(|c| vshown(wb, None, c, e).line))
-                            .unwrap_or(BorderLine::None)
+                        agree(
+                            cells(sheet, rect)
+                                .map(|c| vshown(self.grid, wb.read(), None, c, e).line),
+                        )
+                        .unwrap_or(BorderLine::None)
                     }
                     _ => self.range_edge_read(r, index, false, own)?.line,
                 }
@@ -3169,6 +3241,7 @@ impl Application<'_> {
         a: &Args,
         how: EdgePut,
     ) -> Result<(), OmError> {
+        let grid = self.grid;
         self.style_guard(o, "Border", prop)?;
         let EdgePut { clear, whole, cur } = how;
 
@@ -3219,7 +3292,7 @@ impl Application<'_> {
             StyleOwner::Cond(b, sh, id, _) if matches!(index, 5 | 6) => {
                 let down = index == 5;
                 let wb = &mut self.book_mut(*b)?.wb;
-                let sheet = wb.cfv_sheet_mut(*sh);
+                let sheet = wb.own_mut()?.doc_mut().cfv_sheet_mut(*sh);
                 let i = sheet.index_of(*id).ok_or_else(OmError::app_defined)?;
                 let borders = &mut sheet.rules[i].dxf.style.borders;
                 let was = if (down && borders.diagonal_down) || (!down && borders.diagonal_up) {
@@ -3278,41 +3351,41 @@ impl Application<'_> {
 
         let mut kind = whole_line(rect);
 
-        let spans_cols = at.c0 == 0 && at.c1 + 2 >= max_cols();
-        let spans_rows = at.r0 == 0 && at.r1 + 2 >= max_rows();
+        let spans_cols = at.c0 == 0 && at.c1 + 2 >= grid.cols();
+        let spans_rows = at.r0 == 0 && at.r1 + 2 >= grid.rows();
         if clear {
             match kind {
                 Some(false) if !spans_rows && at.r0 > 0 => return Ok(()),
-                Some(true) if !spans_cols && at.c0 + 1 >= max_cols() => return Ok(()),
+                Some(true) if !spans_cols && at.c0 + 1 >= grid.cols() => return Ok(()),
                 _ => {}
             }
         }
 
         let top_strip = (kind == Some(false) && index == 8).then_some(at);
         let at = match kind {
-            Some(false) => Rect::new(0, at.c0, max_rows() - 1, at.c1),
+            Some(false) => Rect::new(0, at.c0, grid.rows() - 1, at.c1),
             Some(true) if clear && !spans_cols => {
                 kind = None;
                 at
             }
-            Some(true) => Rect::new(at.r0, 0, at.r1, max_cols() - 1),
+            Some(true) => Rect::new(at.r0, 0, at.r1, grid.cols() - 1),
             None => at,
         };
         let kind = kind;
         let wb = &mut self.book_mut(r.book)?.wb;
         let first = CellAddr::new(sheet, at.r0, at.c0);
         let shown = match side {
-            Side::Edge(_) if !clear => side_of(vstyle(wb, kind, first), side),
-            Side::Edge(e) => vshown(wb, kind, first, e),
+            Side::Edge(_) if !clear => side_of(vstyle(wb.read(), kind, first), side),
+            Side::Edge(e) => vshown(grid, wb.read(), kind, first, e),
 
             _ if matches!(prop, "Color" | "ColorIndex" | "ThemeColor" | "TintAndShade") && {
-                let b = &vstyle(wb, kind, first).borders;
+                let b = &vstyle(wb.read(), kind, first).borders;
                 b.diagonal_down != b.diagonal_up
             } =>
             {
-                vstyle(wb, kind, first).borders.diagonal
+                vstyle(wb.read(), kind, first).borders.diagonal
             }
-            _ => diagonal_base(vstyle(wb, kind, first), side),
+            _ => diagonal_base(vstyle(wb.read(), kind, first), side),
         };
 
         if !matches!(side, Side::Edge(_))
@@ -3336,8 +3409,8 @@ impl Application<'_> {
                     line.color = cols[edge_slot(e)];
                 } else if shown.line == BorderLine::None {
                     let none = match top_strip {
-                        Some(edge) => side_uniform_none(wb, sheet, edge, None, e, true),
-                        None => side_uniform_none(wb, sheet, at, kind, e, true),
+                        Some(edge) => side_uniform_none(wb.read(), sheet, edge, None, e, true),
+                        None => side_uniform_none(wb.read(), sheet, at, kind, e, true),
                     };
                     line.color = if none {
                         CellColor::Indexed(64)
@@ -3354,47 +3427,49 @@ impl Application<'_> {
                 let mut extra: Vec<(Rect, Edge, Border)> = Vec::new();
                 let mut clears: Vec<(Rect, Edge)> = Vec::new();
                 let at_cells = reduced(at, kind);
-                let changed =
-                    colour || !cells(sheet, at_cells).all(|c| vshown(wb, kind, c, e) == line);
+                let changed = colour
+                    || !cells(sheet, at_cells).all(|c| vshown(grid, wb.read(), kind, c, e) == line);
                 if dialog {
                     for c in cells(sheet, at_cells) {
                         for s in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
                             if s == e {
                                 continue;
                             }
-                            let Some(n) = neighbour(Rect::cell(c.row, c.col), s) else {
+                            let Some(n) = neighbour(grid, Rect::cell(c.row, c.col), s) else {
                                 continue;
                             };
                             if rect.contains(n.r0, n.c0) {
                                 continue;
                             }
-                            let sh = vshown(wb, kind, c, s);
+                            let sh = vshown(grid, wb.read(), kind, c, s);
                             if sh.line == BorderLine::None {
                                 continue;
                             }
                             if colour {
-                                extra.push((unit(kind, c), s, sh));
+                                extra.push((unit(grid, kind, c), s, sh));
                                 clears.push((n, s.opposite()));
-                            } else if vstyle(wb, kind, c).borders.edge(s).line == BorderLine::None {
-                                extra.push((unit(kind, c), s, sh));
+                            } else if vstyle(wb.read(), kind, c).borders.edge(s).line
+                                == BorderLine::None
+                            {
+                                extra.push((unit(grid, kind, c), s, sh));
                             }
                         }
                     }
                 }
-                wb.set_style_with(sheet, at, &|s: &Style| {
+                wb.own_mut()?.set_style_with(sheet, at, &|s: &Style| {
                     let mut s = s.clone();
                     *s.borders.edge_mut(e) = line;
                     s
                 });
                 for (c, s, b) in extra {
-                    wb.set_style_with(sheet, c, &|st: &Style| {
+                    wb.own_mut()?.set_style_with(sheet, c, &|st: &Style| {
                         let mut st = st.clone();
                         *st.borders.edge_mut(s) = b;
                         st
                     });
                 }
                 for (c, s) in clears {
-                    wb.set_style_with(sheet, c, &|st: &Style| {
+                    wb.own_mut()?.set_style_with(sheet, c, &|st: &Style| {
                         let mut st = st.clone();
                         *st.borders.edge_mut(s) = Border::default();
                         st
@@ -3403,7 +3478,7 @@ impl Application<'_> {
 
                 let strips: Vec<Rect> = if matches!(index, 11 | 12) {
                     cells(sheet, at_cells)
-                        .filter_map(|c| neighbour(Rect::cell(c.row, c.col), e))
+                        .filter_map(|c| neighbour(grid, Rect::cell(c.row, c.col), e))
                         .filter(|_| {
                             !matches!(
                                 (kind, e),
@@ -3411,13 +3486,13 @@ impl Application<'_> {
                                     | (Some(true), Edge::Left | Edge::Right)
                             )
                         })
-                        .map(|n| unit(kind, CellAddr::new(sheet, n.r0, n.c0)))
+                        .map(|n| unit(grid, kind, CellAddr::new(sheet, n.r0, n.c0)))
                         .collect()
                 } else {
-                    neighbour(at, e).into_iter().collect()
+                    neighbour(grid, at, e).into_iter().collect()
                 };
                 for n in strips.into_iter().filter(|_| clear && (changed || !dialog)) {
-                    wb.set_style_with(sheet, n, &|s: &Style| {
+                    wb.own_mut()?.set_style_with(sheet, n, &|s: &Style| {
                         let mut s = s.clone();
                         *s.borders.edge_mut(e.opposite()) = Border::default();
                         s
@@ -3434,10 +3509,10 @@ impl Application<'_> {
                         matches!(prop, "Color" | "ColorIndex" | "ThemeColor" | "TintAndShade")
                     })
                     .map(|_| {
-                        let b = &wb.cell_style(first).borders;
+                        let b = &wb.model().cell_style(first).borders;
                         (b.diagonal_down, b.diagonal_up)
                     });
-                wb.set_style_with(sheet, at, &|s: &Style| {
+                wb.own_mut()?.set_style_with(sheet, at, &|s: &Style| {
                     let mut s = s.clone();
                     if let Some((d, u)) =
                         seed.filter(|_| !s.borders.diagonal_down && !s.borders.diagonal_up)
@@ -3526,7 +3601,13 @@ impl Application<'_> {
                     },
                     _ => self.put_string(a)?,
                 };
-                let found = self.book(r.book)?.wb.style_table().get(&name).cloned();
+                let found = self
+                    .book(r.book)?
+                    .wb
+                    .doc()
+                    .style_table()
+                    .get(&name)
+                    .cloned();
 
                 let Some(ns) = found else {
                     return Err(match self.agree_on(&owner, |s| s.named.clone())? {
@@ -3535,19 +3616,20 @@ impl Application<'_> {
                     });
                 };
                 let wb = &mut self.book_mut(r.book)?.wb;
-                let formats = wb.number_formats_of_constants(sheet, rect);
-                wb.set_style_with(sheet, rect, &|s: &Style| {
+                let formats = wb.model().number_formats_of_constants(sheet, rect);
+                wb.own_mut()?.set_style_with(sheet, rect, &|s: &Style| {
                     let mut s = s.clone();
                     apply_named(&mut s, &ns);
                     s
                 });
                 if ns.include_number {
-                    wb.set_number_format_copy(sheet, rect, &ns.style.number_format);
-                    wb.round_reformatted(sheet, rect, formats);
+                    wb.own_mut()?
+                        .set_number_format_copy(sheet, rect, &ns.style.number_format);
+                    wb.own_mut()?.round_reformatted(sheet, rect, formats);
                 }
 
                 if ns.include_number || ns.include_font {
-                    wb.widen_for_format(sheet, rect);
+                    wb.own_mut()?.widen_for_format(sheet, rect);
                 }
                 Ok(Variant::Empty)
             })(),
@@ -3556,7 +3638,7 @@ impl Application<'_> {
                     Ok(b) => &b.wb,
                     Err(e) => return Some(Err(e)),
                 };
-                let styles = wb.range_styles(sheet, rect);
+                let styles = wb.model().range_styles(sheet, rect);
                 let get = |f: &dyn Fn(&Style) -> Variant| {
                     agree(styles.iter().map(|s| f(s))).unwrap_or(Variant::Null)
                 };
@@ -3579,14 +3661,16 @@ impl Application<'_> {
                         let h = |s: &Style| s.alignment.horizontal;
                         match whole_line(rect) {
                             Some(row) => agree(
-                                line_range_styles(&b.wb, sheet, rect, row)
+                                line_range_styles(b.wb.read(), sheet, rect, row)
                                     .into_iter()
                                     .map(h),
                             ),
                             None if rect.is_full_rows() => {
-                                Some(h(b.wb.cell_style(CellAddr::new(sheet, 0, 0))))
+                                Some(h(b.wb.model().cell_style(CellAddr::new(sheet, 0, 0))))
                             }
-                            None => agree(b.wb.range_styles(sheet, rect).into_iter().map(h)),
+                            None => {
+                                agree(b.wb.model().range_styles(sheet, rect).into_iter().map(h))
+                            }
                         }
                         .is_none()
                     });
@@ -3606,7 +3690,7 @@ impl Application<'_> {
                     "IndentLevel" | "VerticalAlignment" | "HorizontalAlignment" | "WrapText"
                 ) {
                     if let Ok(b) = self.book_mut(r.book) {
-                        let fitted = b.wb.widen_for_indent(sheet, rect);
+                        let fitted = b.wb.own_mut().ok()?.widen_for_indent(sheet, rect);
                         self.widen_kept
                             .extend(fitted.into_iter().map(|(r, t)| (sheet, r, t)));
                     }
@@ -3622,7 +3706,7 @@ impl Application<'_> {
         m: &'static Member,
         a: &Args,
     ) -> Result<Variant, OmError> {
-        let table = self.book(b)?.wb.style_table();
+        let table = self.book(b)?.wb.doc().style_table();
         match m.name {
             "Count" => Ok(i4(table.named.len() as i32)),
             "Item" | "_Default" => {
@@ -3677,13 +3761,14 @@ impl Application<'_> {
                     Some(Variant::Dispatch(_)) => {
                         let (sheet, rect) = self.range_arg(a.get(1))?;
 
-                        if self.book(b)?.wb.active_sheet() != sheet {
+                        if self.book(b)?.wb.model().active_sheet() != sheet {
                             return Err(OmError::app_defined_with(
                                 "Add method of Styles class failed",
                             ));
                         }
                         self.book(b)?
                             .wb
+                            .model()
                             .cell_style(CellAddr::new(sheet, rect.r0, rect.c0))
                             .clone()
                     }
@@ -3704,7 +3789,7 @@ impl Application<'_> {
                     include_patterns: true,
                     include_protection: true,
                 };
-                let tbl = self.book_mut(b)?.wb.style_table_mut();
+                let tbl = self.book_mut(b)?.wb.own_mut()?.doc_mut().style_table_mut();
                 let name: Arc<str> = if unnamed {
                     tbl.insert_unnamed(ns)
                 } else {
@@ -3736,10 +3821,10 @@ impl Application<'_> {
                     return Err(OmError::app_defined());
                 }
 
-                let theirs = self.book(src)?.wb.style_table().named.clone();
+                let theirs = self.book(src)?.wb.doc().style_table().named.clone();
                 let wb = &mut self.book_mut(b)?.wb;
                 for ns in theirs {
-                    let tbl = wb.style_table_mut();
+                    let tbl = wb.own_mut()?.doc_mut().style_table_mut();
                     let mut mine = tbl.lookup(&ns.name).ok().map(|i| tbl.named[i].clone());
                     if mine.is_none() {
                         if let Some(h) = tbl.lookup_hidden(&ns.name) {
@@ -3747,11 +3832,12 @@ impl Application<'_> {
                         }
                     }
                     let Some(old) = mine else {
-                        wb.register_number_format(&ns.style.number_format);
-                        wb.style_table_mut().insert_missed(ns);
+                        wb.own_mut()?
+                            .formats_edit(|e| e.register_number_format(&ns.style.number_format));
+                        wb.own_mut()?.doc_mut().style_table_mut().insert_missed(ns);
                         continue;
                     };
-                    if style_xf_eq(wb, &old, &ns) {
+                    if style_xf_eq(wb.read(), &old, &ns) {
                         continue;
                     }
                     let new = NamedStyle {
@@ -3763,12 +3849,15 @@ impl Application<'_> {
                         },
                         ..ns
                     };
-                    wb.register_number_format(&new.style.number_format);
-                    wb.restyle_named(&new.name, &old.style, &new.style);
+                    wb.own_mut()?
+                        .formats_edit(|e| e.register_number_format(&new.style.number_format));
+                    wb.own_mut()?
+                        .formats_edit(|e| e.restyle_named(&new.name, &old.style, &new.style));
                     if new.name.eq_ignore_ascii_case("Normal") {
-                        wb.set_base_style(new.style.clone());
+                        wb.own_mut()?
+                            .formats_edit(|e| e.set_base_style(new.style.clone()));
                     }
-                    wb.style_table_mut().replace(new);
+                    wb.own_mut()?.doc_mut().style_table_mut().replace(new);
                 }
                 Ok(Variant::Bool(true))
             }
@@ -3812,8 +3901,8 @@ impl Application<'_> {
                     ..ns.style.clone()
                 };
                 let wb = &mut self.book_mut(b)?.wb;
-                wb.style_table_mut().remove(name);
-                wb.reset_named_style(&old);
+                wb.own_mut()?.doc_mut().style_table_mut().remove(name);
+                wb.own_mut()?.formats_edit(|e| e.reset_named_style(&old));
                 Ok(Variant::Bool(true))
             }
             ("Delete", Func) => Err(OmError::app_defined_with(
@@ -3824,10 +3913,10 @@ impl Application<'_> {
                 let wb = &self.book(b)?.wb;
                 let code = &ns.style.number_format;
                 Ok(Variant::Bstr(
-                    if ns.style.custom_code && crate::range::host_spelled(wb, code) {
+                    if ns.style.custom_code && crate::range::host_spelled(wb.read(), code) {
                         code.to_string()
                     } else {
-                        crate::range::com_format(wb, code, a.lcid)
+                        crate::range::com_format(wb.read(), code, a.lcid)
                     },
                 ))
             }
@@ -3842,7 +3931,7 @@ impl Application<'_> {
             ("NumberFormatLocal", Get) => {
                 let wb = &self.book(b)?.wb;
                 Ok(Variant::Bstr(crate::range::engine_format(
-                    wb,
+                    wb.read(),
                     &ns.style.number_format,
                 )))
             }
@@ -3878,7 +3967,7 @@ impl Application<'_> {
                     }
                 };
                 let wb = &mut self.book_mut(b)?.wb;
-                let tbl = wb.style_table_mut();
+                let tbl = wb.own_mut()?.doc_mut().style_table_mut();
                 if let Some(st) = tbl.position(name).map(|i| &mut tbl.named[i]) {
                     match m.name {
                         "IncludeNumber" => st.include_number = on,
@@ -3903,17 +3992,20 @@ impl Application<'_> {
                 }
                 let lcid = if m.name == "NumberFormat" { a.lcid } else { 0 };
                 let fmt = self.put_string(a)?.replace("\"$\"", "$");
-                if xlcalc::number_format_refused(&fmt) {
+                if xlcalc_model::cellfmt::number_format_refused(&fmt) {
                     return Err(OmError::unable_to_set(m.name, "Style"));
                 }
                 let code = if lcid == xlcalc_variant::Locale::EN_US.0 {
-                    crate::range::engine_format(&self.book(b)?.wb, &fmt)
+                    crate::range::engine_format(self.book(b)?.wb.read(), &fmt)
                 } else {
                     fmt
                 };
                 let code: Arc<str> = Arc::from(code);
 
-                self.book_mut(b)?.wb.register_number_format(&code);
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .formats_edit(|e| e.register_number_format(&code));
                 self.edit_style(&owner, &|s: &mut Style| s.number_format = code.clone())?;
                 let key = (b, Arc::from(name.as_ref()));
                 if m.name == "NumberFormatLocal" {
@@ -3968,20 +4060,20 @@ impl Application<'_> {
     }
 }
 
-fn neighbour(at: Rect, e: Edge) -> Option<Rect> {
+fn neighbour(grid: crate::addr::Grid, at: Rect, e: Edge) -> Option<Rect> {
     Some(match e {
         Edge::Left => Rect::new(at.r0, at.c0.checked_sub(1)?, at.r1, at.c0.checked_sub(1)?),
-        Edge::Right if at.c1 + 1 < max_cols() => Rect::new(at.r0, at.c1 + 1, at.r1, at.c1 + 1),
+        Edge::Right if at.c1 + 1 < grid.cols() => Rect::new(at.r0, at.c1 + 1, at.r1, at.c1 + 1),
         Edge::Top => Rect::new(at.r0.checked_sub(1)?, at.c0, at.r0.checked_sub(1)?, at.c1),
-        Edge::Bottom if at.r1 + 1 < max_rows() => Rect::new(at.r1 + 1, at.c0, at.r1 + 1, at.c1),
+        Edge::Bottom if at.r1 + 1 < grid.rows() => Rect::new(at.r1 + 1, at.c0, at.r1 + 1, at.c1),
         _ => return None,
     })
 }
 
-fn style_xf_eq(wb: &Workbook, dest: &NamedStyle, src: &NamedStyle) -> bool {
+fn style_xf_eq(wb: xlcalc_calc::host::BookRef<'_>, dest: &NamedStyle, src: &NamedStyle) -> bool {
     let (d, s) = (&dest.style, &src.style);
     wb.format_in_table(&s.number_format)
-        && wb.fill_in_table(&s.fill)
+        && wb.model.fill_in_table(&s.fill)
         && dest.include_number == src.include_number
         && dest.include_font == src.include_font
         && dest.include_alignment == src.include_alignment
@@ -4030,7 +4122,7 @@ fn dxf_probe(f: &dyn Fn(&mut Style)) -> (Style, Style) {
     (a, b)
 }
 
-fn merge_dxf(dxf: &mut xlcalc::cfv::Dxf, a: &Style, b: &Style) {
+fn merge_dxf(dxf: &mut xlcalc_model::cfv::Dxf, a: &Style, b: &Style) {
     let (m, s) = (&mut dxf.mask, &mut dxf.style);
     if a.number_format == b.number_format {
         m.number_format = true;
@@ -4143,7 +4235,7 @@ impl Application<'_> {
         let edit = border_put(self, prop, a)?;
         let (sheet, rect) = self.resolve(r)?;
         let wb = &mut self.book_mut(r.book)?.wb;
-        wb.set_style_with(sheet, rect, &|s: &Style| {
+        wb.own_mut()?.set_style_with(sheet, rect, &|s: &Style| {
             let mut s = s.clone();
             if !s.borders.diagonal_down && !s.borders.diagonal_up {
                 s.borders.diagonal = edit(Border {
@@ -4286,6 +4378,33 @@ mod tests {
             edit(&mut st);
             assert_eq!(st.font.color, start);
         }
+    }
+
+    #[test]
+    fn colour_index_reads_differ_for_borders_and_fills() {
+        let mut theme = Theme::default();
+
+        assert_eq!(border_index_of(&theme, CellColor::Indexed(65)), NONE);
+        assert_eq!(index_of(&theme, CellColor::Indexed(65), 0), AUTOMATIC);
+        assert_eq!(border_index_of(&theme, CellColor::Indexed(64)), AUTOMATIC);
+        assert_eq!(index_of(&theme, CellColor::Indexed(64), 0), AUTOMATIC);
+        assert_eq!(border_index_of(&theme, CellColor::Indexed(0)), NONE);
+        assert_eq!(index_of(&theme, CellColor::Indexed(0), 0), -7);
+        assert_eq!(border_index_of(&theme, CellColor::Rgb(0)), 1);
+
+        theme.palette[0] = 0x12_3456;
+        assert_eq!(border_index_of(&theme, CellColor::Rgb(0)), NONE);
+        assert_eq!(index_of(&theme, CellColor::Rgb(0), 0), -7);
+    }
+
+    #[test]
+    fn font_size_twips_are_truncated_into_20_to_8191() {
+        assert_eq!(font_size_twips(0.975), Some(20));
+        assert_eq!(font_size_twips(0.97), None);
+        assert_eq!(font_size_twips(409.55), Some(8191));
+        assert_eq!(font_size_twips(409.574), Some(8191));
+        assert_eq!(font_size_twips(409.575), None);
+        assert_eq!(font_size_twips(f64::NAN), None);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use xlcalc::XlError;
+use xlcalc_core::XlError;
 
 #[derive(Default)]
 pub(crate) struct RichErrors {

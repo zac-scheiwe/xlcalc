@@ -1,4 +1,7 @@
-use xlcalc::{EndDir, FindSpec, LookIn, Rect, SheetId, SpecialKind};
+use xlcalc_commands::{
+    findcells::EndDir, findcells::FindSpec, findcells::LookIn, findcells::SpecialKind,
+};
+use xlcalc_core::address::{Rect, SheetId};
 use xlcalc_variant::{HResult, Variant};
 
 use crate::app::{Application, BookId, Mode};
@@ -107,7 +110,8 @@ impl Application<'_> {
                 let value = self
                     .book(book)?
                     .wb
-                    .value(xlcalc::CellAddr::new(sheet, rect.r0, rect.c0));
+                    .read()
+                    .value(xlcalc_core::address::CellAddr::new(sheet, rect.r0, rect.c0));
                 let v = crate::conv::cell_variant(
                     &value,
                     "General",
@@ -155,10 +159,13 @@ impl Application<'_> {
                     Some(-4161) => EndDir::Right,
                     _ => return Err(OmError::app_defined()),
                 };
-                let (r, c) = self
-                    .book(book)?
-                    .wb
-                    .range_end(sheet, first.r0, first.c0, dir);
+                let (r, c) = xlcalc_commands::findcells::range_end(
+                    self.book(book)?.wb.own()?,
+                    sheet,
+                    first.r0,
+                    first.c0,
+                    dir,
+                );
                 self.new_range(book, sheet, Rect::cell(r, c), Mode::Cells)
             }
             "Find" | "FindNext" | "FindPrevious" => {
@@ -220,7 +227,13 @@ impl Application<'_> {
                     in_macro: self.in_vba,
                     cell_only: !find,
                 };
-                let found = self.book(book)?.wb.find_cell(sheet, rects, after, &spec);
+                let found = xlcalc_commands::findcells::find_cell(
+                    self.book(book)?.wb.own()?,
+                    sheet,
+                    rects,
+                    after,
+                    &spec,
+                );
                 match found {
                     Some((r, c)) => self.new_range(book, sheet, Rect::cell(r, c), Mode::Cells),
                     None => Ok(Variant::Dispatch(None)),
@@ -246,14 +259,20 @@ impl Application<'_> {
         let lcid = a.lcid;
         if operands.given == 1 {
             let wb = &self.book(book)?.wb;
-            operands.read_by_executor(Reader { wb, lcid }, 0);
+            operands.read_by_executor(
+                Reader {
+                    wb: wb.read(),
+                    lcid,
+                },
+                0,
+            );
         }
         let filtered = a.get(1).is_some_and(|v| !matches!(v, Variant::Empty));
         let array = operands.has_array(lcid)?;
         let mut found = rects.to_vec();
         self.each_call(lcid, operands, |app, mut operands| {
             let reader = Reader {
-                wb: &app.book(book)?.wb,
+                wb: app.book(book)?.wb.read(),
                 lcid,
             };
             operands
@@ -296,17 +315,25 @@ impl Application<'_> {
         }
         let wb = &self.book(book)?.wb;
         let mask = value.map_or(23, |v| v as u32);
-        let search = |kind| wb.special_cells(sheet, rects, kind);
+        let search = |kind| {
+            xlcalc_commands::findcells::special_cells(
+                wb.own()
+                    .expect("a read-only view book is never borrowed mutably"),
+                sheet,
+                rects,
+                kind,
+            )
+        };
         let found = match ty {
-            -4175..=-4172 => wb.cfv_special_cells(sheet, rects, ty),
-            14 => wb.cfv_special_cells(sheet, rects, -4172),
-            15 => wb.cfv_special_cells(sheet, rects, -4174),
+            -4175..=-4172 => wb.read().cfv_special_cells(sheet, rects, ty),
+            14 => wb.read().cfv_special_cells(sheet, rects, -4172),
+            15 => wb.read().cfv_special_cells(sheet, rects, -4174),
             5 => rects
                 .first()
-                .map(|f| vec![wb.current_region(sheet, Rect::cell(f.r0, f.c0))])
+                .map(|f| vec![wb.read().current_region(sheet, Rect::cell(f.r0, f.c0))])
                 .unwrap_or_default(),
-            9 => wb.trace_precedents(sheet, rects, true),
-            10 => wb.trace_dependents(sheet, rects, true),
+            9 => xlcalc::edit::trace::trace_precedents(wb.own()?, sheet, rects, true),
+            10 => xlcalc::edit::trace::trace_dependents(wb.own()?, sheet, rects, true),
             13 => {
                 let mut e = OmError::app_defined_with("No objects found.");
                 e.error_info = true;

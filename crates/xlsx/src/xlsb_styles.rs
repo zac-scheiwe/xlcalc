@@ -350,12 +350,12 @@ fn font_record(p: &mut P, f: &Node) {
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(11.0);
     let bold = on("b");
-    let mut grbit = 0u16;
+    let mut flags = 0u16;
     if bold {
-        grbit |= 1;
+        flags |= 1;
     }
     if on("i") {
-        grbit |= 2;
+        flags |= 2;
     }
     for (element, bit) in [
         ("strike", 8),
@@ -365,7 +365,7 @@ fn font_record(p: &mut P, f: &Node) {
         ("extend", 0x80),
     ] {
         if on(element) {
-            grbit |= bit;
+            flags |= bit;
         }
     }
     let uls: u8 = match f.child("u") {
@@ -390,7 +390,7 @@ fn font_record(p: &mut P, f: &Node) {
         _ => 0,
     };
     p.u16((sz * 20.0).round() as u16)
-        .u16(grbit)
+        .u16(flags)
         .u16(if bold { 700 } else { 400 })
         .u16(sss)
         .u8(uls)
@@ -443,7 +443,7 @@ impl Rd<'_> {
             .iter()
             .map(|c| u16::from_le_bytes(*c))
             .collect();
-        Ok(xlcalc::wide::from_units(&units))
+        Ok(xlcalc_core::text::wide::from_units(&units))
     }
     fn color(&mut self) -> Result<[u8; 8], String> {
         let mut c = [0u8; 8];
@@ -498,7 +498,7 @@ pub(crate) fn run_fonts(records: impl Iterator<Item = (u32, Vec<u8>)>) -> Vec<St
 fn font_xml(d: &[u8]) -> Result<String, String> {
     let mut rd = Rd { b: d, p: 0 };
     let dy = rd.u16()?;
-    let grbit = rd.u16()?;
+    let flags = rd.u16()?;
     let bls = rd.u16()?;
     let sss = rd.u16()?;
     let uls = rd.u8()?;
@@ -512,7 +512,7 @@ fn font_xml(d: &[u8]) -> Result<String, String> {
     if bls >= 700 {
         s.push_str("<b/>");
     }
-    if grbit & 2 != 0 {
+    if flags & 2 != 0 {
         s.push_str("<i/>");
     }
     for (bit, element) in [
@@ -522,7 +522,7 @@ fn font_xml(d: &[u8]) -> Result<String, String> {
         (0x10, "<outline/>"),
         (0x20, "<shadow/>"),
     ] {
-        if grbit & bit != 0 {
+        if flags & bit != 0 {
             s.push_str(element);
         }
     }

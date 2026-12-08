@@ -3,7 +3,7 @@ use xlcalc::Workbook;
 use xlcalc_om::flags;
 use xlcalc_variant::Variant;
 
-use super::omsteps::{self, Arg, OmSession};
+use super::omsteps::{self, Arg, OmSlot};
 use super::Tally;
 
 fn opt(v: Option<Variant>) -> Arg {
@@ -11,7 +11,7 @@ fn opt(v: Option<Variant>) -> Arg {
 }
 
 pub fn run(
-    om: &mut Option<OmSession>,
+    om: &mut OmSlot<'_>,
     wb: &mut Workbook,
     op: &str,
     step: &J,
@@ -166,7 +166,7 @@ pub fn run(
     true
 }
 
-fn sort_step(om: &mut Option<OmSession>, wb: &mut Workbook, step: &J) -> Result<(), String> {
+fn sort_step(om: &mut OmSlot<'_>, wb: &mut Workbook, step: &J) -> Result<(), String> {
     let range = omsteps::ref_path(step["range"].as_str().unwrap());
     let sort = format!("{range}.Worksheet.Sort");
     let fields = format!("{sort}.SortFields");

@@ -1,5 +1,6 @@
-use xlcalc::xlm::{Operand, XlmError};
-use xlcalc::{Value, XlError};
+use xlcalc_calc::xlm::XlmError;
+use xlcalc_core::{Value, XlError};
+use xlcalc_fnlib::types::Operand;
 use xlcalc_variant::{ObjectId, Variant};
 
 use super::fmt::A;

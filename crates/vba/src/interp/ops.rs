@@ -74,7 +74,9 @@ pub fn var_cmp(
     locale: Locale,
 ) -> Result<Option<Ordering>, VbaError> {
     if let (Variant::Bstr(x), Variant::Bstr(y), false) = (a, b, text) {
-        return Ok(Some(xlcalc::wide::units(x).cmp(xlcalc::wide::units(y))));
+        return Ok(Some(
+            xlcalc_core::text::wide::units(x).cmp(xlcalc_core::text::wide::units(y)),
+        ));
     }
     let flags = if text { var::NORM_IGNORECASE } else { 0 };
     Ok(

@@ -215,7 +215,7 @@ pub(crate) fn cache_def_bin(def: &Node, rid: &str, warnings: &mut Vec<String>) -
             if rect.is_none() {
                 warnings.push("pivot cache: source range not understood".into());
             }
-            let rc = rect.unwrap_or(xlcalc::Rect::new(0, 0, 0, 0));
+            let rc = rect.unwrap_or(xlcalc_core::address::Rect::new(0, 0, 0, 0));
             r.with(R_SHEETSRC, |p| {
                 p.u8(0).u8(0).u8(2).wstr(ws.attr("sheet").unwrap_or(""));
                 p.u32(rc.r0).u32(rc.r1).u32(rc.c0).u32(rc.c1);
@@ -617,7 +617,7 @@ pub(crate) fn table_bin(t: &Node, cache_id: u32, warnings: &mut Vec<String>) -> 
         let rc = l
             .attr("ref")
             .and_then(crate::parse_rect)
-            .unwrap_or(xlcalc::Rect::new(0, 0, 0, 0));
+            .unwrap_or(xlcalc_core::address::Rect::new(0, 0, 0, 0));
         r.with(T_LOC, |p| {
             p.u32(rc.r0)
                 .u32(rc.r1)

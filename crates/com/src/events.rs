@@ -1,5 +1,4 @@
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -18,14 +17,10 @@ use xlcalc_om::typelib::Ty;
 use xlcalc_om::{Application, Event, EventSink, EventSource, SinkFailed};
 use xlcalc_variant::Variant;
 
+use crate::abi_state::SINKS;
 use crate::dispatch::{self, hr};
 use crate::marshal::{self, RawVariant};
 use crate::server;
-
-thread_local! {
-
-    static SINKS: RefCell<HashMap<u32, IDispatch>> = RefCell::new(HashMap::new());
-}
 
 pub(crate) fn iid(source: EventSource) -> GUID {
     GUID::from_u128(source.interface().iid.0)

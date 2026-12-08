@@ -1,0 +1,17 @@
+[package]
+name = "xlcalc-pivot"
+description = "PivotTables and slicers over the xlcalc document and calculation crates: layout engine, cache, refresh, grouping, Show Values As, GETPIVOTDATA and slicer items (no Workbook)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+xlcalc-model.workspace = true
+xlcalc-calc.workspace = true
+xlcalc-core.workspace = true
+xlcalc-numfmt.workspace = true
+xlcalc-formula.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+chrono.workspace = true

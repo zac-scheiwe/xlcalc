@@ -2,7 +2,8 @@ use super::dates::{self, parts, Parts};
 use super::util::{double, is_null, long_or, missing, text, text_out, text_out_null, R};
 use super::RtContext;
 use crate::VbaError;
-use xlcalc::{Locale as EngineLocale, NumberFormat};
+use xlcalc_core::locale::Locale as EngineLocale;
+use xlcalc_numfmt::NumberFormat;
 use xlcalc_variant::{Locale, Variant};
 
 fn engine_locale(ctx: &RtContext) -> EngineLocale {

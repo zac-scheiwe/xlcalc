@@ -2,8 +2,8 @@ use crate::package::{dir_of, relative, resolve, Package, Rel};
 use crate::rawxml::{self, escape_attr, escape_text, unescape, Tag};
 use crate::xml;
 use std::collections::BTreeSet;
-use xlcalc::drawing::Anchor;
-use xlcalc::SheetId;
+use xlcalc_core::address::SheetId;
+use xlcalc_model::drawing::Anchor;
 
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
 const NS_CTRL: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
@@ -607,7 +607,7 @@ fn moved(c: &Control, src: &Control) -> bool {
 }
 
 fn stored(text: &str) -> String {
-    xlcalc::stored_formula_text(text)
+    xlcalc_parser::print::stored_formula_text(text)
 }
 
 fn owned_attrs(c: &Control) -> Vec<(&'static str, Option<String>)> {

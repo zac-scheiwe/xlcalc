@@ -1,6 +1,6 @@
 use crate::ftext;
 use crate::xml::Node;
-use xlcalc::rich::{FontExtra, PhoneticRun};
+use xlcalc_model::rich::{FontExtra, PhoneticRun};
 
 const KINDS: [&str; 4] = [
     "halfwidthKatakana",
@@ -48,7 +48,7 @@ impl PhRef {
         for r in &self.runs {
             let at = text.len() as u16;
             runs.push([at, r.from as u16, r.to.saturating_sub(r.from) as u16]);
-            text.extend(xlcalc::wide::units(&r.text));
+            text.extend(xlcalc_core::text::wide::units(&r.text));
         }
         if matches!(&self.runs[..], [r] if r.from == 0 && r.to as usize == len) {
             runs.clear();
@@ -78,7 +78,7 @@ impl PhRef {
                 let end = end.min(text.len());
                 let at = usize::from(at).min(end);
                 PhoneticRun {
-                    text: xlcalc::wide::from_units(&text[at..end]).into(),
+                    text: xlcalc_core::text::wide::from_units(&text[at..end]).into(),
                     from: u32::from(from),
                     to: u32::from(from) + u32::from(len),
                 }
@@ -133,7 +133,7 @@ pub(crate) fn binary_runs(si: &Node) -> Vec<(u16, Option<&Node>)> {
             runs.push((at as u16, rpr));
         }
         let text = r.child("t").map_or("", |t| t.text.as_str());
-        at += xlcalc::wide::units(&ftext::unescape_xstring(text)).count();
+        at += xlcalc_core::text::wide::units(&ftext::unescape_xstring(text)).count();
     }
     runs
 }

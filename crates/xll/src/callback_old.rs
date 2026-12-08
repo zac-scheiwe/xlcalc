@@ -32,9 +32,9 @@ pub unsafe extern "system" fn MdCallBack(
             ..Args::default()
         };
         let ptrs: Vec<*mut Xloper12> = olds.iter().map(|&p| args.add(p)).collect();
-        crate::callback::OLD_CALL.with(|o| o.set(true));
+        crate::abi_state::OLD_CALL.with(|o| o.set(true));
         let r = dispatch(xlfn, &ptrs);
-        crate::callback::OLD_CALL.with(|o| o.set(false));
+        crate::abi_state::OLD_CALL.with(|o| o.set(false));
         r
     });
     let (mut code, reply) = outcome.unwrap_or((RET_FAILED, Reply::Error(ERR_VALUE)));
@@ -115,7 +115,7 @@ impl Args {
     }
 }
 
-fn rect12(r: xlcalc::Rect) -> Xlref12 {
+fn rect12(r: xlcalc_core::address::Rect) -> Xlref12 {
     Xlref12 {
         row_first: r.r0 as i32,
         row_last: r.r1 as i32,
@@ -124,8 +124,8 @@ fn rect12(r: xlcalc::Rect) -> Xlref12 {
     }
 }
 
-fn rect_of(r: Xlref12) -> xlcalc::Rect {
-    xlcalc::Rect {
+fn rect_of(r: Xlref12) -> xlcalc_core::address::Rect {
+    xlcalc_core::address::Rect {
         r0: r.row_first as u32,
         r1: r.row_last as u32,
         c0: r.col_first as u32,
@@ -149,7 +149,8 @@ unsafe fn from_reply(reply: Reply, alloc: &mut OldAlloc) -> Xloper {
                 } else {
                     let n = usize::from((*m.refs).count);
                     let table = std::ptr::addr_of!((*m.refs).table).cast::<Xlref12>();
-                    let rects: Vec<xlcalc::Rect> = (0..n).map(|i| rect_of(*table.add(i))).collect();
+                    let rects: Vec<xlcalc_core::address::Rect> =
+                        (0..n).map(|i| rect_of(*table.add(i))).collect();
                     alloc.mref(&rects, m.sheet as u32)
                 }
             }

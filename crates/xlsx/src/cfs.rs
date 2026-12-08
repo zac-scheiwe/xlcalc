@@ -1,10 +1,12 @@
 use crate::rawxml::{escape_attr, escape_text};
 use crate::styles::{dxf_read, StyleWriter};
 use crate::xml::Node;
-use xlcalc::cfv::{
-    BarColor, CfKind, CfRule, CondValue, DataBarSpec, IconCrit, IconSetSpec, Placed, ScaleCrit,
+use xlcalc_core::address::{CellAddr, Rect, SheetId};
+use xlcalc_model::{
+    cfblock::Placed, cfv::BarColor, cfv::CfKind, cfv::CfRule, cfv::CondValue, cfv::DataBarSpec,
+    cfv::IconCrit, cfv::IconSetSpec, cfv::ScaleCrit,
 };
-use xlcalc::{CellAddr, Rect, SheetId, Workbook};
+use xlcalc_model::{workbook::Model, ModelBuilder};
 
 const OPERATORS: [&str; 8] = [
     "between",
@@ -115,8 +117,13 @@ fn value_of(v: &Node) -> (i32, f64, Option<String>) {
     (ty, val.trim().parse().unwrap_or(0.0), None)
 }
 
-fn convert(wb: &Workbook, sheet: SheetId, defs: &[CfDef]) -> Vec<Placed> {
-    let dxfs = &wb.style_table().dxfs;
+fn convert(
+    md: &Model,
+    rel: &dyn Fn(&str, CellAddr) -> Result<String, String>,
+    sheet: SheetId,
+    defs: &[CfDef],
+) -> Vec<Placed> {
+    let dxfs = &md.doc().style_table().dxfs;
     let mut out: Vec<Placed> = Vec::new();
     for d in defs {
         let n = &d.rule;
@@ -126,10 +133,9 @@ fn convert(wb: &Workbook, sheet: SheetId, defs: &[CfDef]) -> Vec<Placed> {
             d.applies.iter().map(|r| r.c0).min().unwrap_or(0),
         );
         let formula = |i: usize| {
-            n.children("formula").nth(i).map(|f| {
-                wb.cfv_to_relative(&f.text, anchor)
-                    .unwrap_or_else(|_| format!("={}", f.text.trim()))
-            })
+            n.children("formula")
+                .nth(i)
+                .map(|f| rel(&f.text, anchor).unwrap_or_else(|_| format!("={}", f.text.trim())))
         };
         let num = |k: &str| n.attr(k).and_then(|v| v.parse::<u32>().ok());
         let (mut f1, mut f2) = (None, None);
@@ -305,37 +311,20 @@ fn convert(wb: &Workbook, sheet: SheetId, defs: &[CfDef]) -> Vec<Placed> {
         top = top.max(p.rule.prio);
     }
     out.sort_by_key(|p| p.rule.prio);
-    xlcalc::cfv::load_order(&mut out);
+    xlcalc_model::cfv::load_order(&mut out);
     out
 }
 
-pub(crate) fn apply(wb: &mut Workbook, sheet: SheetId, defs: &[CfDef]) {
-    let mut rules = convert(wb, sheet, defs);
+pub(crate) fn apply(b: &mut ModelBuilder, sheet: SheetId, defs: &[CfDef]) {
+    let model = b.model();
+    let rules = convert(
+        model,
+        &|t, a| model.cfv_to_relative(t, a, xlcalc_model::workbook::CompileEnv::default(), None),
+        sheet,
+        defs,
+    );
 
-    let mut made: Vec<_> = rules.iter_mut().map(|p| &mut p.rule.dxf).collect();
-    made.sort_by_key(|d| d.made.stamp);
-    wb.cfv_formats_loaded(made.into_iter());
-    let sh = wb.cfv_sheet_mut(sheet);
-    let mut placed = sh.placed();
-    let mut seq = placed.iter().map(|p| p.seq).max().unwrap_or(0);
-    for mut p in rules {
-        seq += 1;
-        p.seq = seq;
-        sh.next_id += 1;
-        p.rule.id = sh.next_id;
-        placed.push(p);
-    }
-    sh.set_placed(placed);
-}
-
-fn same(a: &[Placed], b: &[Placed]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
-            let (mut x, mut y) = (x.clone(), y.clone());
-            (x.rule.id, x.seq, y.rule.id, y.seq) = (0, 0, 0, 0);
-            (x.block, y.block) = (0, 0);
-            x == y
-        })
+    b.conditional_formats(sheet, rules);
 }
 
 fn cfvo_xml(ty: i32, value: f64, formula: Option<&str>, gte: Option<bool>) -> String {
@@ -351,7 +340,9 @@ fn cfvo_xml(ty: i32, value: f64, formula: Option<&str>, gte: Option<bool>) -> St
     match (ty, formula) {
         (4, Some(f)) => s.push_str(&format!(
             " val=\"{}\"",
-            escape_attr(&xlcalc::stored_formula_text(f.trim_start_matches('=')))
+            escape_attr(&xlcalc_parser::print::stored_formula_text(
+                f.trim_start_matches('=')
+            ))
         )),
         (0 | 3 | 5, _) => s.push_str(&format!(" val=\"{value}\"")),
         _ => {}
@@ -389,7 +380,7 @@ fn rule_xml(r: &CfRule, cell: &str, styles: &mut StyleWriter) -> String {
     let mut body = String::new();
     let ty: &str;
     let fml = |s: &str| {
-        let s = xlcalc::stored_formula_text(s);
+        let s = xlcalc_parser::print::stored_formula_text(s);
         format!("<formula>{}</formula>", escape_text(&s))
     };
     let strip = |f: &Option<String>| f.as_deref().map(|f| f.trim_start_matches('=').to_string());
@@ -548,15 +539,15 @@ fn rule_xml(r: &CfRule, cell: &str, styles: &mut StyleWriter) -> String {
 }
 
 pub(crate) fn write(
-    wb: &Workbook,
+    md: &Model,
     sheet: SheetId,
     source: &[Node],
     styles: &mut StyleWriter,
 ) -> Option<Option<String>> {
-    let sh = wb.cfv_sheet(sheet);
+    let sh = md.doc().cfv_sheet(sheet);
     let rules = sh.map_or_else(Vec::new, |s| s.placed());
-    let src: Vec<&Node> = source.iter().collect();
-    if same(&convert(wb, sheet, &read_nodes(&src)), &rules) {
+    let loaded = sh.and_then(|s| s.loaded.as_deref()).unwrap_or(&[]);
+    if (!source.is_empty() || rules.is_empty()) && rules == loaded {
         return None;
     }
     let Some(sh) = sh.filter(|s| !s.rules.is_empty()) else {

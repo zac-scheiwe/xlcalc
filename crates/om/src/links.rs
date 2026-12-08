@@ -1,7 +1,8 @@
 use crate::app::{Application, BookId, BookWb};
 use crate::conv::Args;
 use crate::error::OmError;
-use xlcalc::{ExtLink, ExtName, ExtSheetData, SheetId};
+use xlcalc_core::address::SheetId;
+use xlcalc_model::workbook::ext::{ExtLink, ExtName, ExtSheetData};
 use xlcalc_variant::{SafeArray, VarType, Variant};
 
 fn same_path(a: &str, b: &str) -> bool {
@@ -39,7 +40,12 @@ impl Application<'_> {
         insert: bool,
     ) {
         let bi = self.book_index(book);
-        let Some(name) = self.books[bi].wb.sheet(sheet).map(|s| s.name.to_string()) else {
+        let Some(name) = self.books[bi]
+            .wb
+            .model()
+            .sheet(sheet)
+            .map(|s| s.name.to_string())
+        else {
             return;
         };
         self.for_dependents(bi, &mut |w, li| {
@@ -74,7 +80,7 @@ impl Application<'_> {
                 continue;
             }
             let links = match &self.books[i].wb {
-                BookWb::Own(w) => w.ext_links(),
+                BookWb::Own(w) => w.model().ext_links(),
                 _ => continue,
             };
             for (li, l) in links.iter().enumerate() {
@@ -119,7 +125,7 @@ impl Application<'_> {
                 let key = format!("{dir}{name}");
                 if self.fs.exists(&key) {
                     if let BookWb::Own(w) = &mut self.books[bi].wb {
-                        let li = w.ext_link(&key);
+                        let li = w.ext_edit(|e| e.link(&key));
                         let marks = w.notices().len();
                         if self.read_link_file(b, li, true) {
                             if let BookWb::Own(w) = &mut self.books[bi].wb {
@@ -134,7 +140,7 @@ impl Application<'_> {
                 continue;
             }
             if let BookWb::Own(w) = &mut self.books[bi].wb {
-                w.ext_link(name);
+                w.ext_edit(|e| e.link(name));
                 any = true;
             }
         }
@@ -150,7 +156,7 @@ impl Application<'_> {
                 continue;
             }
             if let BookWb::Own(w) = &mut self.books[bi].wb {
-                let li = w.ext_link(&key);
+                let li = w.ext_edit(|e| e.link(&key));
                 let marks = w.notices().len();
                 if self.read_link_file(b, li, true) {
                     if let BookWb::Own(w) = &mut self.books[bi].wb {
@@ -181,11 +187,12 @@ impl Application<'_> {
         let BookWb::Own(w) = &self.books.get(i)?.wb else {
             return None;
         };
-        if !w.has_ext_links() {
+        if !w.model().has_ext_links() {
             return None;
         }
         Some(
-            w.ext_links()
+            w.model()
+                .ext_links()
                 .iter()
                 .filter_map(|l| self.link_source(l, i))
                 .collect(),
@@ -199,18 +206,26 @@ impl Application<'_> {
     pub(crate) fn sync_links(&mut self) -> bool {
         let mut changed = false;
         self.refresh_chains();
-        let open: Vec<(usize, xlcalc::OpenBook)> = self
+        let open: Vec<(usize, xlcalc_model::workbook::ext::OpenBook)> = self
             .books
             .iter()
             .enumerate()
             .map(|(i, b)| {
-                let sheets = b.wb.sheet_names();
+                let sheets = b.wb.model().sheet_names();
                 let path = if b.path.is_empty() {
                     b.name.clone()
                 } else {
                     b.path.clone()
                 };
-                (i, xlcalc::OpenBook { path, sheets })
+                let names = b.wb.model().name_scopes();
+                (
+                    i,
+                    xlcalc_model::workbook::ext::OpenBook {
+                        path,
+                        sheets,
+                        names,
+                    },
+                )
             })
             .collect();
         let docs: Vec<String> = self
@@ -227,7 +242,7 @@ impl Application<'_> {
             .collect();
         for (i, b) in self.books.iter().enumerate() {
             if let BookWb::Own(w) = &b.wb {
-                w.set_session_books(docs.clone(), windows.clone());
+                w.model().set_session_books(docs.clone(), windows.clone());
             }
             let others = open
                 .iter()
@@ -235,20 +250,26 @@ impl Application<'_> {
                 .map(|(_, o)| o.clone())
                 .collect();
             if let BookWb::Own(w) = &b.wb {
-                w.ext_set_open_books(others);
+                w.model().ext_set_open_books(others);
             }
         }
-        if !self.books.iter().any(|b| b.wb.has_ext_links()) {
+        if !self.books.iter().any(|b| b.wb.model().has_ext_links()) {
             return false;
         }
         let mut snaps: Vec<Option<(Vec<ExtSheetData>, Vec<ExtName>)>> =
             vec![None; self.books.len()];
         for bi in 0..self.books.len() {
-            if !self.books[bi].wb.has_ext_links() {
+            if !self.books[bi].wb.model().has_ext_links() {
                 continue;
             }
-            let used = self.books[bi].wb.ext_used_links();
-            for (li, l) in self.books[bi].wb.ext_links().into_iter().enumerate() {
+            let used = self.books[bi].wb.model().ext_used_links();
+            for (li, l) in self.books[bi]
+                .wb
+                .model()
+                .ext_links()
+                .into_iter()
+                .enumerate()
+            {
                 if l.broken {
                     continue;
                 }
@@ -262,7 +283,7 @@ impl Application<'_> {
                         let data = snaps[si]
                             .get_or_insert_with(|| {
                                 let wb = &self.books[si].wb;
-                                (wb.values_snapshot(), wb.names_snapshot())
+                                (wb.read().values_snapshot(), wb.model().names_snapshot())
                             })
                             .clone();
                         Some((path, true, Some(data)))
@@ -274,11 +295,11 @@ impl Application<'_> {
                     continue;
                 };
                 if let BookWb::Own(w) = &mut self.books[bi].wb {
-                    let was_open = w.ext_links().get(li).is_some_and(|l| l.open);
-                    let mut touched = w.ext_set_link(li, &path, open);
+                    let was_open = w.model().ext_links().get(li).is_some_and(|l| l.open);
+                    let mut touched = w.ext_edit(|e| e.set_link(li, &path, open));
 
                     if was_open && !open {
-                        w.ext_set_fresh(li, false);
+                        w.ext_edit(|e| e.set_fresh(li, false));
                     }
                     if let Some(d) = data {
                         touched |= !w.ext_set_data(li, d.0).changed.is_empty();
@@ -320,8 +341,15 @@ impl Application<'_> {
                 fl.absolute.clone().unwrap_or_default()
             };
             if let Ok(bk) = self.book_mut(b) {
-                let li = bk.wb.ext_link(&fl.key());
-                bk.wb.ext_set_link(li, &path, false);
+                let li = bk
+                    .wb
+                    .own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .ext_edit(|e| e.link(&fl.key()));
+                bk.wb
+                    .own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .ext_edit(|e| e.set_link(li, &path, false));
             }
         }
     }
@@ -334,7 +362,7 @@ impl Application<'_> {
         let Ok(bk) = self.book(b) else {
             return false;
         };
-        let Some(l) = bk.wb.ext_links().get(li).cloned() else {
+        let Some(l) = bk.wb.model().ext_links().get(li).cloned() else {
             return false;
         };
         if l.dir().is_empty() || !self.fs.exists(&l.path) {
@@ -343,21 +371,36 @@ impl Application<'_> {
         let Ok(bytes) = self.fs.read(&l.path) else {
             return false;
         };
-        let Ok(imp) = xlcalc_xlsx::import_bytes(bytes) else {
+        let Ok(imp) = crate::load::import_bytes(bytes) else {
             return false;
         };
-        let data = imp.workbook.values_snapshot();
+        let data = imp.workbook.book().values_snapshot();
 
-        let names = imp.workbook.names_snapshot();
+        let names = imp.workbook.model().names_snapshot();
         if let Ok(bk) = self.book_mut(b) {
             if quiet {
-                bk.wb.ext_set_data_quiet(li, data);
-                bk.wb.ext_set_names_quiet(li, names);
+                bk.wb
+                    .own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .ext_edit(|e| e.store_data_quiet(li, data));
+                bk.wb
+                    .own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .ext_edit(|e| e.set_names_quiet(li, names));
             } else {
-                bk.wb.ext_set_data(li, data);
-                bk.wb.ext_set_names(li, names);
+                bk.wb
+                    .own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .ext_set_data(li, data);
+                bk.wb
+                    .own_mut()
+                    .expect("a read-only view book is never borrowed mutably")
+                    .ext_set_names(li, names);
             }
-            bk.wb.ext_set_fresh(li, true);
+            bk.wb
+                .own_mut()
+                .expect("a read-only view book is never borrowed mutably")
+                .ext_edit(|e| e.set_fresh(li, true));
             bk.saved = false;
         }
         true
@@ -371,8 +414,8 @@ impl Application<'_> {
         let Ok(bk) = self.book(b) else {
             return;
         };
-        let links = bk.wb.ext_links();
-        let used = bk.wb.ext_used_links();
+        let links = bk.wb.model().ext_links();
+        let used = bk.wb.model().ext_used_links();
         let bi = self.book_index(b);
         let mut linked = false;
         for (li, l) in links.iter().enumerate() {
@@ -390,7 +433,7 @@ impl Application<'_> {
                     continue;
                 }
                 if let BookWb::Own(w) = &mut other.wb {
-                    if w.settings().mode == xlcalc::CalcMode::Automatic {
+                    if w.model().settings().mode == xlcalc_model::workbook::CalcMode::Automatic {
                         w.recalc();
                     }
                 }
@@ -400,8 +443,8 @@ impl Application<'_> {
 
     fn named_link(&self, b: BookId, name: &str) -> Option<usize> {
         let bk = self.book(b).ok()?;
-        let links = bk.wb.ext_links();
-        bk.wb.ext_used_links().into_iter().find(|&i| {
+        let links = bk.wb.model().ext_links();
+        bk.wb.model().ext_used_links().into_iter().find(|&i| {
             let l = &links[i];
             same_path(&l.path, name)
                 || (!name.contains(['\\', '/']) && l.name().eq_ignore_ascii_case(name))
@@ -419,8 +462,9 @@ impl Application<'_> {
                 let excel_links = a.i32(0)?.is_none_or(|t| t == 1);
 
                 let wb = &self.book(b)?.wb;
-                let links = wb.ext_links();
+                let links = wb.model().ext_links();
                 let paths: Vec<Variant> = wb
+                    .read()
                     .ext_link_order()
                     .into_iter()
                     .filter(|_| excel_links)
@@ -450,7 +494,7 @@ impl Application<'_> {
             "UpdateLink" => {
                 let n = a.string(0)?.ok_or_else(|| unable("UpdateLink"))?;
                 let li = self.named_link(b, &n).ok_or_else(|| unable("UpdateLink"))?;
-                let l = self.book(b)?.wb.ext_links()[li].clone();
+                let l = self.book(b)?.wb.model().ext_links()[li].clone();
 
                 if self.link_source(&l, self.book_index(b)).is_some() {
                     return Err(unable("UpdateLink"));
@@ -464,7 +508,7 @@ impl Application<'_> {
                 };
                 let li = self.named_link(b, &n).ok_or_else(|| unable("ChangeLink"))?;
                 let full = self.fs.full_path(&new).unwrap_or(new);
-                let links = self.book(b)?.wb.ext_links();
+                let links = self.book(b)?.wb.model().ext_links();
                 let old = links[li].path.clone();
 
                 let same = same_path(&old, &full);
@@ -472,7 +516,10 @@ impl Application<'_> {
                 let all: Vec<usize> = (0..links.len())
                     .filter(|&i| i == li || (!links[i].broken && same_path(&links[i].path, &old)))
                     .collect();
-                self.book_mut(b)?.wb.ext_change_links(&all, &full);
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .ext_change_links(&all, &full);
                 for i in all {
                     if !same {
                         self.update_link_from_file(b, i);
@@ -486,29 +533,29 @@ impl Application<'_> {
             "BreakLink" => {
                 let n = a.string(0)?.ok_or_else(OmError::app_defined)?;
                 let li = self.named_link(b, &n).ok_or_else(OmError::app_defined)?;
-                let path = self.book(b)?.wb.ext_links()[li].path.clone();
+                let path = self.book(b)?.wb.model().ext_links()[li].path.clone();
 
                 if let Some(act) = self.active.filter(|&x| x != b) {
                     if self.named_link(act, &path).is_none() {
                         return Err(OmError::app_defined());
                     }
                 }
-                let same: Vec<usize> = (0..self.book(b)?.wb.ext_links().len())
+                let same: Vec<usize> = (0..self.book(b)?.wb.model().ext_links().len())
                     .filter(|&i| {
                         same_path(
                             &self
                                 .book(b)
-                                .map(|x| x.wb.ext_links()[i].path.clone())
+                                .map(|x| x.wb.model().ext_links()[i].path.clone())
                                 .unwrap_or_default(),
                             &path,
                         )
                     })
                     .collect();
                 for i in same {
-                    self.book_mut(b)?.wb.ext_break(i);
+                    self.book_mut(b)?.wb.own_mut()?.ext_break(i);
                 }
 
-                self.book_mut(b)?.wb.take_notices();
+                self.book_mut(b)?.wb.own_mut()?.take_notices();
                 Ok(Variant::Empty)
             }
 
@@ -521,7 +568,7 @@ impl Application<'_> {
                 let Some(li) = self.named_link(b, &n) else {
                     return Ok(Variant::Error(crate::error::vba_scode(2015)));
                 };
-                let l = self.book(b)?.wb.ext_links()[li].clone();
+                let l = self.book(b)?.wb.model().ext_links()[li].clone();
                 let status = if self.link_source(&l, self.book_index(b)).is_some() {
                     9
                 } else if l.fresh {
@@ -534,7 +581,7 @@ impl Application<'_> {
             "OpenLinks" => {
                 let n = a.string(0)?.ok_or_else(OmError::app_defined)?;
                 let li = self.named_link(b, &n).ok_or_else(OmError::app_defined)?;
-                let l = self.book(b)?.wb.ext_links()[li].clone();
+                let l = self.book(b)?.wb.model().ext_links()[li].clone();
                 if self.link_source(&l, self.book_index(b)).is_none() {
                     let read_only = a.bool(1)?.unwrap_or(false);
 

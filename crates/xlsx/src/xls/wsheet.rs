@@ -5,7 +5,7 @@ use crate::xlsb_enc::{self as enc, State, TableEnt};
 use crate::xml::Node;
 use crate::{parse_cell, parse_rect, si_text};
 use std::collections::HashMap;
-use xlcalc::FormulaContext;
+use xlcalc_model::token_classes::FormulaContext;
 
 pub(super) struct SheetIn {
     pub name: String,
@@ -172,7 +172,7 @@ fn tab_color(o: &mut Out, cx: &Cx<'_>, c: &Node) {
 }
 
 fn xl_string16(d: &mut Vec<u8>, s: &str) {
-    d.extend((xlcalc::wide::units(s).count().min(32767) as u16).to_le_bytes());
+    d.extend((xlcalc_core::text::wide::units(s).count().min(32767) as u16).to_le_bytes());
     put_chars(d, s);
 }
 
@@ -364,9 +364,9 @@ pub(super) fn write_sheet(cx: &mut Cx<'_>, sh: &SheetIn, idx: u32) -> Result<She
         .map_or(8, |v| v as u16);
     o.rec(0x55, &dcw.to_le_bytes());
 
-    let std_width = fmt
-        .and_then(|f| num(f, "defaultColWidth"))
-        .map(|w| xlcalc::px_to_coldx(xlcalc::file_width_to_px(w)) as u16);
+    let std_width = fmt.and_then(|f| num(f, "defaultColWidth")).map(|w| {
+        xlcalc_model::colwidth::px_to_coldx(xlcalc_model::colwidth::file_width_to_px(w)) as u16
+    });
 
     let mut infos: Vec<[u16; 5]> = Vec::new();
     if let Some(cols) = root.child("cols") {
@@ -454,7 +454,25 @@ pub(super) fn write_sheet(cx: &mut Cx<'_>, sh: &SheetIn, idx: u32) -> Result<She
         idx,
         members: HashMap::new(),
         kept: std::collections::HashSet::new(),
+        ahead: HashMap::new(),
     };
+    {
+        let items: Vec<(usize, u32, u32, &str)> = rows
+            .iter()
+            .flat_map(|(rw, _, cells)| cells.iter().map(move |(col, c)| (*rw, *col, *c)))
+            .filter_map(|(rw, col, c)| {
+                let f = c.child("f")?;
+                let text = f.text.trim();
+                (f.attr("t").unwrap_or("normal") == "normal" && !text.is_empty()).then_some((
+                    c as *const Node as usize,
+                    rw,
+                    col,
+                    text,
+                ))
+            })
+            .collect();
+        walk.ahead = enc::encode_ahead(cx.names, cx.tables, cx.st, Some(idx), &items);
+    }
     let mut i = 0;
     while i < rows.len() {
         let block = rows[i].0 / 32;
@@ -665,7 +683,7 @@ pub(super) fn write_sheet(cx: &mut Cx<'_>, sh: &SheetIn, idx: u32) -> Result<She
                 .attr("activeCell")
                 .and_then(parse_cell)
                 .unwrap_or((0, 0));
-            let mut areas: Vec<xlcalc::Rect> = sel
+            let mut areas: Vec<xlcalc_core::address::Rect> = sel
                 .attr("sqref")
                 .into_iter()
                 .flat_map(|q| q.split(' '))
@@ -674,7 +692,7 @@ pub(super) fn write_sheet(cx: &mut Cx<'_>, sh: &SheetIn, idx: u32) -> Result<She
                 .take(1369)
                 .collect();
             if areas.is_empty() {
-                areas.push(xlcalc::Rect::new(act.0, act.1, act.0, act.1));
+                areas.push(xlcalc_core::address::Rect::new(act.0, act.1, act.0, act.1));
             }
             let holder = num(sel, "activeCellId").map_or(0, |i| i as usize);
             let mut d = vec![pnn];
@@ -741,6 +759,8 @@ struct Walk<'a> {
     members: HashMap<(u32, u32), (u8, u32, u32)>,
 
     kept: std::collections::HashSet<(u32, u32)>,
+
+    ahead: HashMap<usize, Result<enc::Rgce, String>>,
 }
 
 fn write_cell(o: &mut Out, cx: &mut Cx<'_>, w: &mut Walk<'_>, c: &Node, row: u32, col: u32) {
@@ -748,7 +768,7 @@ fn write_cell(o: &mut Out, cx: &mut Cx<'_>, w: &mut Walk<'_>, c: &Node, row: u32
     let xf =
         (cx.styles.xf_base + c.attr("s").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0)) as u16;
     let val = cell_value(c, cx.dates);
-    let here = format!("{}{}", xlcalc::col_to_letters(col), row + 1);
+    let here = crate::xlsb::CellName(row, col);
     (cx.st.row, cx.st.col) = (row, col);
     let mut head = Vec::new();
     head.extend((row as u16).to_le_bytes());
@@ -884,14 +904,18 @@ fn write_cell(o: &mut Out, cx: &mut Cx<'_>, w: &mut Walk<'_>, c: &Node, row: u32
                 }
             }
             "normal" if !text.is_empty() => {
-                match enc::encode(
-                    cx.names,
-                    cx.tables,
-                    cx.st,
-                    Some(idx),
-                    text,
-                    FormulaContext::Cell,
-                ) {
+                let encoded = match w.ahead.remove(&(c as *const Node as usize)) {
+                    Some(r) => r,
+                    None => enc::encode(
+                        cx.names,
+                        cx.tables,
+                        cx.st,
+                        Some(idx),
+                        text,
+                        FormulaContext::Cell,
+                    ),
+                };
+                match encoded {
                     Ok(x) => formula = Some(x),
 
                     Err(e) if e.starts_with("LET is") || e.starts_with("LAMBDA is") => {

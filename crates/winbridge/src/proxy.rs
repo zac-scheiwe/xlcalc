@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use windows::core::{implement, IUnknown, Interface, GUID, HRESULT, PCWSTR};
@@ -30,24 +30,20 @@ pub trait Callback {
     }
 }
 
-thread_local! {
-    static CURRENT: Cell<Option<*mut (dyn Callback + 'static)>> = const { Cell::new(None) };
-}
-
 pub fn with_callback<R>(cb: &mut dyn Callback, f: impl FnOnce() -> R) -> R {
     let ptr: *mut (dyn Callback + 'static) = unsafe { std::mem::transmute(cb) };
     struct Restore(Option<*mut (dyn Callback + 'static)>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            CURRENT.with(|c| c.set(self.0));
+            crate::abi_state::CURRENT.with(|c| c.set(self.0));
         }
     }
-    let _restore = Restore(CURRENT.with(|c| c.replace(Some(ptr))));
+    let _restore = Restore(crate::abi_state::CURRENT.with(|c| c.replace(Some(ptr))));
     f()
 }
 
 fn current<R>(f: impl FnOnce(&mut dyn Callback) -> R) -> Option<R> {
-    let p = CURRENT.with(Cell::get)?;
+    let p = crate::abi_state::CURRENT.with(std::cell::Cell::get)?;
 
     Some(f(unsafe { &mut *p }))
 }
@@ -55,10 +51,16 @@ fn current<R>(f: impl FnOnce(&mut dyn Callback) -> R) -> Option<R> {
 #[implement(IDispatch)]
 pub(crate) struct Proxy {
     pub(crate) id: ObjectId,
+
+    infos: RefCell<HashMap<String, ITypeInfo>>,
 }
 
 pub fn make(id: ObjectId) -> IUnknown {
-    Proxy { id }.into()
+    Proxy {
+        id,
+        infos: RefCell::default(),
+    }
+    .into()
 }
 
 pub(crate) fn id_of(unk: &IUnknown) -> Option<ObjectId> {
@@ -69,14 +71,7 @@ fn err(code: i32) -> windows::core::Error {
     windows::core::Error::from_hresult(HRESULT(code))
 }
 
-thread_local! {
-    static TYPE_INFOS: RefCell<HashMap<String, ITypeInfo>> = RefCell::new(HashMap::new());
-}
-
-fn type_info(name: &str) -> windows::core::Result<ITypeInfo> {
-    if let Some(t) = TYPE_INFOS.with(|m| m.borrow().get(name).cloned()) {
-        return Ok(t);
-    }
+fn make_type_info(name: &str) -> windows::core::Result<ITypeInfo> {
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let file: Vec<u16> = "xlcalc.tlb".encode_utf16().chain(Some(0)).collect();
 
@@ -93,7 +88,6 @@ fn type_info(name: &str) -> windows::core::Result<ITypeInfo> {
         std::mem::forget(lib);
         info
     };
-    TYPE_INFOS.with(|m| m.borrow_mut().insert(name.to_owned(), info.clone()));
     Ok(info)
 }
 
@@ -111,7 +105,14 @@ impl IDispatch_Impl for Proxy_Impl {
             return Err(err(TYPE_E_ELEMENTNOTFOUND.0));
         }
         match current(|cb| cb.type_name(self.id)).flatten() {
-            Some(name) => type_info(&name),
+            Some(name) => {
+                if let Some(t) = self.infos.borrow().get(&name) {
+                    return Ok(t.clone());
+                }
+                let info = make_type_info(&name)?;
+                self.infos.borrow_mut().insert(name, info.clone());
+                Ok(info)
+            }
             None => Err(err(E_NOTIMPL.0)),
         }
     }

@@ -1,6 +1,8 @@
 use crate::macro_table::{Code, MACRO_ANSWERS};
 use crate::xlfn_ftab::{CETAB, FTAB};
-use xlcalc::{CellAddr, Value, Workbook, XlError};
+use xlcalc_calc::host::BookRef;
+use xlcalc_core::address::CellAddr;
+use xlcalc_core::{Value, XlError};
 
 const XLF_USER: i32 = 255;
 
@@ -81,7 +83,7 @@ fn coerces_to(v: &Value) -> u32 {
 }
 
 fn eval_one(
-    wb: &Workbook,
+    wb: BookRef<'_>,
     caller: CellAddr,
     id: u16,
     name: &str,
@@ -126,7 +128,7 @@ fn id_of(xlfn: i32) -> Option<u16> {
 }
 
 fn eval(
-    wb: &Workbook,
+    wb: BookRef<'_>,
     caller: CellAddr,
     name: &str,
     args: &[Option<Value>],
@@ -158,7 +160,7 @@ fn eval(
 }
 
 fn macro_call(
-    wb: &Workbook,
+    wb: BookRef<'_>,
     caller: CellAddr,
     xlfn: i32,
     args: &[Option<Value>],
@@ -206,8 +208,8 @@ fn macro_call(
         }
     }
     text.push(')');
-    let mut env = xlcalc::xlm::ReadOnlyEnv::new(wb);
-    match xlcalc::xlm::eval_text(&mut env, &text, caller) {
+    let mut env = xlcalc_calc::xlm::ReadOnlyEnv::new(wb);
+    match xlcalc_calc::xlm::eval_text(&mut env, &text, caller) {
         Err(_) => Outcome::BadCount,
         Ok(Err(_)) => Outcome::Failed(15),
         Ok(Ok(v)) => Outcome::Value(v),
@@ -215,18 +217,18 @@ fn macro_call(
 }
 
 fn macro_value(
-    wb: &Workbook,
+    wb: BookRef<'_>,
     caller: CellAddr,
     xlfn: i32,
     args: &[Option<Value>],
     kinds: &str,
 ) -> Option<Value> {
-    let sheet = wb.sheet(caller.sheet).map(|s| s.name.to_string())?;
-    let book = wb.book_name();
+    let sheet = wb.model.sheet(caller.sheet).map(|s| s.name.to_string())?;
+    let book = wb.model.doc().book_name();
     let full = format!("[{book}]{sheet}");
     let text = |s: String| Value::Text(s.into());
     let list = |items: &[&str]| {
-        xlcalc::Array::new(
+        xlcalc_core::Array::new(
             1,
             items.len() as u32,
             items.iter().map(|s| text((*s).to_string())).collect(),
@@ -235,7 +237,7 @@ fn macro_value(
     };
     match (xlfn, kinds) {
         (91 | 93, "" | "1" | "3") => {
-            let (docs, windows) = wb.session_books();
+            let (docs, windows) = wb.model.session_books();
             let names = if xlfn == 91 { windows } else { docs };
             Some(list(&names.iter().map(String::as_str).collect::<Vec<_>>()))
         }
@@ -278,12 +280,13 @@ fn macro_value(
             };
             Some(text(first))
         }
-        (268, "4") => Some(Value::Number(wb.sheet_count() as f64)),
+        (268, "4") => Some(Value::Number(wb.model.sheet_count() as f64)),
         (268, "1") => Some(
-            xlcalc::Array::new(
+            xlcalc_core::Array::new(
                 1,
-                wb.sheet_count() as u32,
-                wb.sheet_names()
+                wb.model.sheet_count() as u32,
+                wb.model
+                    .sheet_names()
                     .into_iter()
                     .map(|s| text(format!("[{book}]{s}")))
                     .collect(),
@@ -334,7 +337,7 @@ fn gate(ifunc: u16, macro_sheet: bool) -> Option<&'static (u16, u16, u8, u8)> {
 }
 
 pub fn call(
-    wb: &Workbook,
+    wb: BookRef<'_>,
     caller: CellAddr,
     xlfn: i32,
     args: &[Option<Value>],
@@ -473,14 +476,14 @@ pub fn call(
                 });
             }
         }
-        xlcalc::Array::new(rows, cols, data).into_value()
+        xlcalc_core::Array::new(rows, cols, data).into_value()
     } else {
         match eval_one(wb, caller, id, name, args, refs) {
             Value::Array(a) if id == 1 => a.data.first().cloned().unwrap_or(Value::Blank),
             Value::Error(XlError::VALUE)
                 if id == 1 && matches!(args.first(), Some(Some(Value::Text(_)))) =>
             {
-                xlcalc::Array::new(1, 1, vec![Value::Error(XlError::VALUE)]).into_value()
+                xlcalc_core::Array::new(1, 1, vec![Value::Error(XlError::VALUE)]).into_value()
             }
             v => v,
         }
@@ -488,7 +491,7 @@ pub fn call(
     match v {
         v @ Value::Array(_) => Outcome::Value(v),
         v if ARRAY_RESULT.contains(&id) && !matches!(v, Value::Error(_)) => {
-            Outcome::Value(xlcalc::Array::new(1, 1, vec![v]).into_value())
+            Outcome::Value(xlcalc_core::Array::new(1, 1, vec![v]).into_value())
         }
         v => Outcome::Value(v),
     }

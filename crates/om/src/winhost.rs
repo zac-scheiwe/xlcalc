@@ -68,11 +68,11 @@ impl ComBridge for WindowsBridge {
         kind: InvokeKind,
         args: &[Variant],
     ) -> Result<Variant, VbaError> {
-        wb::on_thread_stack(|| self.invoke_here(handle, member, kind, args))
+        xlcalc_stack::on_thread_stack(|| self.invoke_here(handle, member, kind, args))
     }
 
     fn extensibility(&mut self, handle: u64, call: ExtCall) -> Result<bool, VbaError> {
-        wb::on_thread_stack(|| self.extensibility_here(handle, call))
+        xlcalc_stack::on_thread_stack(|| self.extensibility_here(handle, call))
     }
 
     fn automation_servers(&mut self) -> Vec<AutomationServer> {
@@ -97,7 +97,7 @@ impl ComBridge for WindowsBridge {
         args: &[Variant],
         cb: &mut dyn crate::comaddin::ObjectCallback,
     ) -> Result<Variant, crate::comaddin::CallFailure> {
-        wb::on_thread_stack(|| self.call_function_here(handle, name, args, cb))
+        xlcalc_stack::on_thread_stack(|| self.call_function_here(handle, name, args, cb))
     }
 
     fn release(&mut self, handle: u64) {

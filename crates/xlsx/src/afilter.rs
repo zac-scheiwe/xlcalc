@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use xlcalc::{Attrs, FileColumn, FileCrit, FileSort, RangeFilterFile};
+use xlcalc_model::view::filterfile::{Attrs, FileColumn, FileCrit, FileSort, RangeFilterFile};
 
 use crate::ftext::unescape_xstring;
 use crate::rawxml::{escape_attr, xstring};

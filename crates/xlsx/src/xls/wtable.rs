@@ -5,10 +5,10 @@ use super::wsheet::{Cx, SheetIn};
 use crate::parse_rect;
 use crate::xlsb_enc as enc;
 use crate::xml::Node;
-use xlcalc::FormulaContext;
+use xlcalc_model::token_classes::FormulaContext;
 
 fn long_str(d: &mut Vec<u8>, s: &str) {
-    d.extend((xlcalc::wide::units(s).count().min(32767) as u16).to_le_bytes());
+    d.extend((xlcalc_core::text::wide::units(s).count().min(32767) as u16).to_le_bytes());
     put_chars(d, s);
 }
 
@@ -18,9 +18,9 @@ fn ref8u(d: &mut Vec<u8>, r: (u32, u32, u32, u32)) {
     }
 }
 
-fn frt(d: &mut Vec<u8>, rt: u16, grbit: u16) {
+fn frt(d: &mut Vec<u8>, rt: u16, flags: u16) {
     d.extend(rt.to_le_bytes());
-    d.extend(grbit.to_le_bytes());
+    d.extend(flags.to_le_bytes());
 }
 
 pub(super) fn next_id(tables: &[crate::xlsb_enc::TableEnt]) -> u32 {

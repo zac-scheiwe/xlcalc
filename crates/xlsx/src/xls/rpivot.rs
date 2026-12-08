@@ -79,7 +79,7 @@ impl<'a> Rd<'a> {
                 u16::from(self.u8())
             });
         }
-        xlcalc::wide::from_units(&u)
+        xlcalc_core::text::wide::from_units(&u)
     }
     fn st(&mut self) -> String {
         let n = usize::from(self.u16());
@@ -118,9 +118,9 @@ fn civil(serial: i64) -> (i64, i64, i64) {
     let doe = z.rem_euclid(146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let arith = (5 * doy + 2) / 153;
+    let d = doy - (153 * arith + 2) / 5 + 1;
+    let m = if arith < 10 { arith + 3 } else { arith - 9 };
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
@@ -199,12 +199,13 @@ pub(super) fn read_caches(
                     if wide {
                         c.external = d.u16() != 2;
                         let u: Vec<u16> = (1..n).map(|_| d.u16()).collect();
-                        c.sheet = xlcalc::wide::from_units(&u);
+                        c.sheet = xlcalc_core::text::wide::from_units(&u);
                     } else {
                         c.external = d.u8() != 2;
                         c.sheet = (1..n).map(|_| char::from(d.u8())).collect();
                     }
-                    c.range = crate::write::rect_text(&xlcalc::Rect::new(r0, c0, r1, c1));
+                    c.range =
+                        crate::write::rect_text(&xlcalc_core::address::Rect::new(r0, c0, r1, c1));
                 }
             }
             _ => {}
@@ -711,7 +712,7 @@ fn view(recs: &[Rec<'_>], caches: &[RCache]) -> Option<View> {
         usize::from(c.u16()),
     );
     let (_c_rw, _c_col) = (c.u16(), c.u16());
-    let grbit = c.u16();
+    let flags = c.u16();
     c.u16();
     let (n_tbl, n_dc) = (usize::from(c.u16()), usize::from(c.u16()));
     let name = c.chars(n_tbl);
@@ -866,7 +867,7 @@ fn view(recs: &[Rec<'_>], caches: &[RCache]) -> Option<View> {
                 c.u16();
                 let n = usize::from(c.u16());
                 let s: Vec<u16> = (0..n).map(|_| c.u16()).collect();
-                style = xlcalc::wide::from_units(&s);
+                style = xlcalc_core::text::wide::from_units(&s);
             }
             _ => {}
         }
@@ -926,20 +927,20 @@ fn view(recs: &[Rec<'_>], caches: &[RCache]) -> Option<View> {
     if axis4 == 1 {
         x.push_str(" dataOnRows=\"1\"");
     }
-    if grbit & 1 == 0 {
+    if flags & 1 == 0 {
         x.push_str(" rowGrandTotals=\"0\"");
     }
-    if grbit & 2 == 0 {
+    if flags & 2 == 0 {
         x.push_str(" colGrandTotals=\"0\"");
     }
-    if grbit & 8 != 0 {
+    if flags & 8 != 0 {
         x.push_str(" useAutoFormatting=\"1\"");
     }
     x.push_str(" itemPrintTitles=\"1\" createdVersion=\"8\" indent=\"0\" outline=\"1\" outlineData=\"1\" multipleFieldFilters=\"0\">");
     let _ = write!(
         x,
         "<location ref=\"{}\" firstHeaderRow=\"{}\" firstDataRow=\"{}\" firstDataCol=\"{}\"",
-        crate::write::rect_text(&xlcalc::Rect::new(
+        crate::write::rect_text(&xlcalc_core::address::Rect::new(
             u32::from(r0),
             u32::from(c0),
             u32::from(r1),

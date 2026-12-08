@@ -1,8 +1,9 @@
-use xlcalc::pivot::{
-    display_order, Ax, DataField, Filter, Form, Func, Orient, PivotCache, PivotTable, Sort,
-    OPT_BOOLS,
+use xlcalc_core::address::{Rect, SheetId};
+use xlcalc_core::Value;
+use xlcalc_model::workbook::pivot_data::{
+    Ax, DataField, Filter, Form, Func, Orient, PivotCache, PivotLayout, PivotTable, Sort, OPT_BOOLS,
 };
-use xlcalc::{Rect, SheetId, Value, Workbook};
+use xlcalc_model::workbook::pivot_query::display_order;
 use xlcalc_variant::Variant;
 
 use crate::app::{unsupported, Application, BookId, Mode, Object};
@@ -89,8 +90,12 @@ impl PivotRef {
     }
 }
 
-fn remap_table_fields(t: &mut xlcalc::pivot::PivotTable, map: &[Option<usize>], nnew: usize) {
-    let mut fields = vec![xlcalc::pivot::PtField::default(); nnew];
+fn remap_table_fields(
+    t: &mut xlcalc_model::workbook::pivot_data::PivotTable,
+    map: &[Option<usize>],
+    nnew: usize,
+) {
+    let mut fields = vec![xlcalc_model::workbook::pivot_data::PtField::default(); nnew];
     for (o, n) in map.iter().enumerate() {
         if let (Some(n), Some(f)) = (n, t.fields.get(o)) {
             fields[*n] = f.clone();
@@ -133,12 +138,16 @@ fn invalid_arg() -> OmError {
     OmError::exception(0x8007_0057_u32 as i32, None)
 }
 
-pub(crate) fn parse_r1c1(wb: &Workbook, default: SheetId, text: &str) -> Option<(SheetId, Rect)> {
+pub(crate) fn parse_r1c1(
+    wb: xlcalc_calc::host::BookRef<'_>,
+    default: SheetId,
+    text: &str,
+) -> Option<(SheetId, Rect)> {
     let text = text.trim();
     let (sheet, body) = match text.rfind('!') {
         Some(i) => {
             let name = text[..i].trim_matches('\'').replace("''", "'");
-            (wb.sheet_by_name(&name)?.id, &text[i + 1..])
+            (wb.model.sheet_by_name(&name)?.id, &text[i + 1..])
         }
         None => (default, text),
     };
@@ -161,12 +170,12 @@ pub(crate) fn parse_r1c1(wb: &Workbook, default: SheetId, text: &str) -> Option<
 }
 
 pub(crate) fn resolve_source(
-    wb: &Workbook,
+    wb: xlcalc_calc::host::BookRef<'_>,
     default: SheetId,
     s: &str,
 ) -> Option<(String, SheetId, Rect, bool)> {
     let t = s.trim();
-    if let Some(tb) = wb.table_by_name(t) {
+    if let Some(tb) = wb.model.table_by_name(t) {
         let mut rect = tb.rect;
         if tb.totals && rect.r1 > rect.r0 {
             rect.r1 -= 1;
@@ -176,19 +185,22 @@ pub(crate) fn resolve_source(
     let (sheet, body) = match t.rfind('!') {
         Some(i) => {
             let name = t[..i].trim_matches('\'').replace("''", "'");
-            (wb.sheet_by_name(&name)?.id, &t[i + 1..])
+            (wb.model.sheet_by_name(&name)?.id, &t[i + 1..])
         }
         None => (default, t),
     };
     if !body.contains(':') {
-        if let Some(def) = wb.names().lookup(&body.to_uppercase(), sheet) {
+        if let Some(def) = wb.model.names().lookup(&body.to_uppercase(), sheet) {
             let target = def.refers_to.trim_start_matches('=').to_string();
             let (sh, rect) = parse_r1c1(wb, sheet, &target)?;
             return Some((t.to_string(), sh, rect, true));
         }
     }
     let (sh, rect) = parse_r1c1(wb, default, t)?;
-    let name = wb.sheet(sh).map(|x| crate::addr::quote_sheet(&x.name))?;
+    let name = wb
+        .model
+        .sheet(sh)
+        .map(|x| crate::addr::quote_sheet(&x.name))?;
     let text = if rect.is_full_columns() {
         format!("{name}!C{}:C{}", rect.c0 + 1, rect.c1 + 1)
     } else if (rect.r0, rect.c0) == (rect.r1, rect.c1) {
@@ -213,7 +225,8 @@ impl Application<'_> {
     fn table_idx(&self, b: BookId, name: &str) -> Result<usize, OmError> {
         self.book(b)?
             .wb
-            .pivots()
+            .doc()
+            .pivots
             .tables
             .iter()
             .position(|t| t.name.eq_ignore_ascii_case(name))
@@ -222,13 +235,14 @@ impl Application<'_> {
 
     fn pt(&self, b: BookId, name: &str) -> Result<PivotTable, OmError> {
         let i = self.table_idx(b, name)?;
-        Ok(self.book(b)?.wb.pivots().tables[i].clone())
+        Ok(self.book(b)?.wb.doc().pivots.tables[i].clone())
     }
 
     fn cache_of(&self, b: BookId, t: &PivotTable) -> Result<PivotCache, OmError> {
         self.book(b)?
             .wb
-            .pivots()
+            .doc()
+            .pivots
             .caches
             .get(t.cache)
             .map(|c| {
@@ -243,17 +257,17 @@ impl Application<'_> {
 
     fn pt_commit(&mut self, b: BookId, i: usize, t: PivotTable) -> Result<(), OmError> {
         let wb = &mut self.book_mut(b)?.wb;
-        wb.pivots_mut().tables[i] = t;
-        wb.pivot_update(i).map_err(crate::objects::edit_error)
+        wb.own_mut()?.doc_mut().pivots.tables[i] = t;
+        xlcalc_commands::pivot::pivot_update(wb.own_mut()?, i).map_err(crate::objects::edit_error)
     }
 
     fn pt_commit_typed(&mut self, b: BookId, i: usize, t: PivotTable) -> Result<(), OmError> {
         let wb = &mut self.book_mut(b)?.wb;
-        wb.pivots_mut().tables[i] = t;
+        wb.own_mut()?.doc_mut().pivots.tables[i] = t;
 
-        let loads = wb.slicer_loads();
-        let r = wb.pivot_update_with(i, false);
-        wb.restore_slicer_loads(loads);
+        let loads = wb.doc().slicer_loads();
+        let r = xlcalc_commands::pivot::pivot_update_with(wb.own_mut()?, i, false);
+        wb.own_mut()?.doc_mut().restore_slicer_loads(loads);
         r.map_err(crate::objects::edit_error)
     }
 
@@ -280,13 +294,14 @@ impl Application<'_> {
                 let first = rs.first()?;
                 let (sheet, rect) = self.resolve(first).ok()?;
                 let wb = &self.book(first.book).ok()?.wb;
-                wb.pivot_meeting(sheet, &rect)?;
-                let addr = xlcalc::CellAddr::new(sheet, rect.r0, rect.c0);
-                let ok = wb
-                    .pivot_label_at(addr)
+                wb.model().pivot_meeting(sheet, &rect)?;
+                let addr = xlcalc_core::address::CellAddr::new(sheet, rect.r0, rect.c0);
+                let ok = xlcalc_pivot::pivot::pivot_label_at(wb.model(), addr)
                     .or_else(|| {
-                        wb.pivot_label_above(addr)
-                            .or_else(|| wb.pivot_header_field(addr).map(|(ti, f)| (ti, f, Some(0))))
+                        xlcalc_pivot::pivot::pivot_label_above(wb.model(), addr).or_else(|| {
+                            xlcalc_pivot::pivot::pivot_header_field(wb.model(), addr)
+                                .map(|(ti, f)| (ti, f, Some(0)))
+                        })
                     })
                     .is_some_and(|l| l.2.is_some());
                 if !ok {
@@ -333,25 +348,28 @@ impl Application<'_> {
         r: &crate::app::RangeRef,
         a: &Args,
     ) -> Option<Result<Variant, OmError>> {
-        use xlcalc::pivot::CellRole;
+        use xlcalc_pivot::pivot::CellRole;
         let (sheet, rect) = self.resolve(r).ok()?;
         if rect.r0 != rect.r1 || rect.c0 != rect.c1 {
             return None;
         }
         let b = r.book;
         let wb = &self.book(b).ok()?.wb;
-        let role = wb.pivot_cell_role(xlcalc::CellAddr::new(sheet, rect.r0, rect.c0))?;
+        let role = xlcalc_pivot::pivot::pivot_cell_role(
+            wb.model(),
+            xlcalc_core::address::CellAddr::new(sheet, rect.r0, rect.c0),
+        )?;
         let new = match &a.put {
             Some(Variant::Bstr(s)) if !s.starts_with('=') => s.clone(),
-            Some(Variant::R8(v)) => xlcalc::pivot::number_label(*v),
+            Some(Variant::R8(v)) => xlcalc_model::workbook::pivot_query::number_label(*v),
             Some(Variant::I4(v)) => v.to_string(),
             _ => return None,
         };
         let ti = match &role {
             CellRole::Label(ti, ..) | CellRole::Header(ti, _) => *ti,
         };
-        let mut t = wb.pivots().tables[ti].clone();
-        let c = wb.pivots().caches[t.cache].grouped(&t);
+        let mut t = wb.doc().pivots.tables[ti].clone();
+        let c = wb.doc().pivots.caches[t.cache].grouped(&t);
         let done: Result<(), OmError> = match role {
             CellRole::Label(_, f, Some(it)) => {
                 let total = c.fields[f].items.len() + t.fields[f].calc_items.len();
@@ -398,7 +416,7 @@ impl Application<'_> {
     }
 
     fn pivot_range_insert(&mut self, r: &crate::app::RangeRef) -> Option<Result<Variant, OmError>> {
-        use xlcalc::pivot::CellRole;
+        use xlcalc_pivot::pivot::CellRole;
         let (sheet, rect) = self.resolve(r).ok()?;
         if rect.r0 == 0 || rect.c0 == 0 {
             return None;
@@ -408,11 +426,16 @@ impl Application<'_> {
 
         let mut row = rect.r0;
         let role = loop {
-            let at = xlcalc::CellAddr::new(sheet, row, rect.c0);
-            if let Some(role) = wb.pivot_cell_role(at) {
+            let at = xlcalc_core::address::CellAddr::new(sheet, row, rect.c0);
+            if let Some(role) = xlcalc_pivot::pivot::pivot_cell_role(wb.model(), at) {
                 break role;
             }
-            if row == 0 || wb.pivot_meeting(sheet, &Rect::cell(row, rect.c0)).is_none() {
+            if row == 0
+                || wb
+                    .model()
+                    .pivot_meeting(sheet, &Rect::cell(row, rect.c0))
+                    .is_none()
+            {
                 return None;
             }
             row -= 1;
@@ -420,8 +443,8 @@ impl Application<'_> {
         let CellRole::Label(ti, f, item) = role else {
             return None;
         };
-        let mut t = wb.pivots().tables[ti].clone();
-        let c = wb.pivots().caches[t.cache].grouped(&t);
+        let mut t = wb.doc().pivots.tables[ti].clone();
+        let c = wb.doc().pivots.caches[t.cache].grouped(&t);
         let mut order = display_order(&t, &c, f);
         let at = item
             .and_then(|it| order.iter().position(|x| *x == it))
@@ -452,14 +475,15 @@ impl Application<'_> {
         let (sheet, rect) = self.resolve(r).ok()?;
         let b = r.book;
         let wb = &self.book(b).ok()?.wb;
-        wb.pivot_meeting(sheet, &rect)?;
-        let addr = xlcalc::CellAddr::new(sheet, rect.r0, rect.c0);
+        wb.model().pivot_meeting(sheet, &rect)?;
+        let addr = xlcalc_core::address::CellAddr::new(sheet, rect.r0, rect.c0);
         let desc = matches!(a.get(1), Some(Variant::I4(2)));
-        let Some((ti, f, order)) = wb.pivot_sort_order(addr, desc) else {
+        let Some((ti, f, order)) = xlcalc_pivot::pivot::pivot_sort_order(wb.model(), addr, desc)
+        else {
             return Some(Err(OmError::app_defined()));
         };
-        let mut t = wb.pivots().tables[ti].clone();
-        t.fields[f].sort = xlcalc::pivot::Sort::Manual;
+        let mut t = wb.doc().pivots.tables[ti].clone();
+        t.fields[f].sort = xlcalc_model::workbook::pivot_data::Sort::Manual;
         t.fields[f].manual = Some(order);
         Some(self.pt_commit(b, ti, t).map(|()| Variant::Bool(true)))
     }
@@ -483,24 +507,26 @@ impl Application<'_> {
             }
             areas.push(r2);
         }
-        let addr = xlcalc::CellAddr::new(sheet, rect.r0, rect.c0);
+        let addr = xlcalc_core::address::CellAddr::new(sheet, rect.r0, rect.c0);
         let wb = &self.book(b).ok()?.wb;
-        wb.pivot_meeting(sheet, &rect)?;
-        let label = match wb.pivot_label_at(addr) {
-            None if which == "Ungroup" => wb
-                .pivot_label_above(addr)
-                .or_else(|| wb.pivot_header_field(addr).map(|(ti, f)| (ti, f, Some(0)))),
+        wb.model().pivot_meeting(sheet, &rect)?;
+        let label = match xlcalc_pivot::pivot::pivot_label_at(wb.model(), addr) {
+            None if which == "Ungroup" => xlcalc_pivot::pivot::pivot_label_above(wb.model(), addr)
+                .or_else(|| {
+                    xlcalc_pivot::pivot::pivot_header_field(wb.model(), addr)
+                        .map(|(ti, f)| (ti, f, Some(0)))
+                }),
             l => l,
         };
         let Some((ti, f, Some(_))) = label else {
             return Some(Err(OmError::app_defined()));
         };
-        let mut t = wb.pivots().tables[ti].clone();
-        let c = wb.pivots().caches[t.cache].grouped(&t);
+        let mut t = wb.doc().pivots.tables[ti].clone();
+        let c = wb.doc().pivots.caches[t.cache].grouped(&t);
         if which == "Ungroup" {
             let grouped_from = t.fields.iter().any(|pf| {
                 matches!(&pf.group,
-                    Some(xlcalc::pivot::Group::Manual { src, .. } | xlcalc::pivot::Group::Derived { src, .. })
+                    Some(xlcalc_model::workbook::pivot_data::Group::Manual { src, .. } | xlcalc_model::workbook::pivot_data::Group::Derived { src, .. })
                         if *src == f)
             });
             if t.fields[f].group.is_none() && !grouped_from {
@@ -510,18 +536,21 @@ impl Application<'_> {
             let manual = (0..t.fields.len()).find(|&g| {
                 t.fields[f].group.is_none()
                     && matches!(&t.fields[g].group,
-                        Some(xlcalc::pivot::Group::Manual { src, .. }) if *src == f)
+                        Some(xlcalc_model::workbook::pivot_data::Group::Manual { src, .. }) if *src == f)
             });
 
-            if let (Some(_), Some(xlcalc::pivot::Group::Manual { groups, .. })) =
-                (label.and_then(|l| l.2), t.fields[f].group.clone())
+            if let (
+                Some(_),
+                Some(xlcalc_model::workbook::pivot_data::Group::Manual { groups, .. }),
+            ) = (label.and_then(|l| l.2), t.fields[f].group.clone())
             {
                 let mut names: Vec<&str> = Vec::new();
                 for row in rect.r0..=rect.r1 {
                     for col in rect.c0..=rect.c1 {
-                        if let Some((_, g, Some(k))) =
-                            wb.pivot_label_at(xlcalc::CellAddr::new(sheet, row, col))
-                        {
+                        if let Some((_, g, Some(k))) = xlcalc_pivot::pivot::pivot_label_at(
+                            wb.model(),
+                            xlcalc_core::address::CellAddr::new(sheet, row, col),
+                        ) {
                             if g == f {
                                 names.push(&c.fields[f].items[k as usize].label);
                             }
@@ -536,8 +565,10 @@ impl Application<'_> {
                         return Some(Ok(Variant::Bool(true)));
                     }
                     if left.iter().any(|g| g.1.len() > 1) {
-                        if let Some(xlcalc::pivot::Group::Manual { groups, .. }) =
-                            &mut t.fields[f].group
+                        if let Some(xlcalc_model::workbook::pivot_data::Group::Manual {
+                            groups,
+                            ..
+                        }) = &mut t.fields[f].group
                         {
                             *groups = left;
                         }
@@ -547,16 +578,19 @@ impl Application<'_> {
             }
             let target = manual.unwrap_or(f);
             let dated = match &t.fields[target].group {
-                Some(xlcalc::pivot::Group::Derived { src, .. }) => Some(*src),
+                Some(xlcalc_model::workbook::pivot_data::Group::Derived { src, .. }) => Some(*src),
                 _ => None,
             };
             t.remove_group(target);
 
             if let Some(src) = dated {
-                let items = &wb.pivots().caches[t.cache].fields[src].items;
+                let items = &wb.doc().pivots.caches[t.cache].fields[src].items;
                 let mut order: Vec<u32> = (0..items.len() as u32).collect();
                 order.sort_by(|&x, &y| {
-                    xlcalc::pivot::item_order(&items[x as usize], &items[y as usize])
+                    xlcalc_model::workbook::pivot_query::item_order(
+                        &items[x as usize],
+                        &items[y as usize],
+                    )
                 });
                 t.fields[src].manual = Some(order);
             }
@@ -564,7 +598,10 @@ impl Application<'_> {
             if rect.r0 != rect.r1 || rect.c0 != rect.c1 || !more.is_empty() {
                 if matches!(
                     t.fields[f].group,
-                    Some(xlcalc::pivot::Group::Num { .. } | xlcalc::pivot::Group::Derived { .. })
+                    Some(
+                        xlcalc_model::workbook::pivot_data::Group::Num { .. }
+                            | xlcalc_model::workbook::pivot_data::Group::Derived { .. }
+                    )
                 ) {
                     return Some(Ok(Variant::Bool(true)));
                 }
@@ -573,7 +610,10 @@ impl Application<'_> {
                 for ar in &areas {
                     for row in ar.r0..=ar.r1 {
                         for col in ar.c0..=ar.c1 {
-                            match wb.pivot_label_at(xlcalc::CellAddr::new(sheet, row, col)) {
+                            match xlcalc_pivot::pivot::pivot_label_at(
+                                wb.model(),
+                                xlcalc_core::address::CellAddr::new(sheet, row, col),
+                            ) {
                                 Some((_, g, Some(i))) if g == f => {
                                     members.push(c.fields[f].items[i as usize].label.clone())
                                 }
@@ -589,7 +629,7 @@ impl Application<'_> {
                 let mut k = 1;
                 let used = |k: usize, t: &PivotTable| {
                     t.fields.iter().any(|pf| {
-                        matches!(&pf.group, Some(xlcalc::pivot::Group::Manual { groups, .. })
+                        matches!(&pf.group, Some(xlcalc_model::workbook::pivot_data::Group::Manual { groups, .. })
                             if groups.iter().any(|g| g.0 == format!("Group{k}")))
                     })
                 };
@@ -600,11 +640,12 @@ impl Application<'_> {
                 let host = (0..t.fields.len()).find(|&g| {
                     t.fields[f].group.is_none()
                         && matches!(&t.fields[g].group,
-                            Some(xlcalc::pivot::Group::Manual { src, .. }) if *src == f)
+                            Some(xlcalc_model::workbook::pivot_data::Group::Manual { src, .. }) if *src == f)
                 });
                 if let Some(g) = host {
-                    if let Some(xlcalc::pivot::Group::Manual { groups, .. }) =
-                        &mut t.fields[g].group
+                    if let Some(xlcalc_model::workbook::pivot_data::Group::Manual {
+                        groups, ..
+                    }) = &mut t.fields[g].group
                     {
                         for gr in groups.iter_mut() {
                             gr.1.retain(|m| !members.iter().any(|x| x.eq_ignore_ascii_case(m)));
@@ -619,7 +660,7 @@ impl Application<'_> {
             }
             if let (Some(Variant::Array(arr)), true) = (
                 a.get(3),
-                t.fields[f].group.is_some() || wb.pivot_field_is_date(t.cache, f),
+                t.fields[f].group.is_some() || wb.model().pivot_field_is_date(t.cache, f),
             ) {
                 let flags: Vec<bool> = arr
                     .data
@@ -634,13 +675,15 @@ impl Application<'_> {
                     Some(Variant::Date(v)) => Some(*v),
                     _ => None,
                 };
-                use xlcalc::pivot::DateUnit;
+                use xlcalc_model::workbook::pivot_data::DateUnit;
                 if let Err(e) = date_group_slots(a) {
                     return Some(Err(e));
                 }
 
                 let mut f = f;
-                if let Some(xlcalc::pivot::Group::Derived { src, .. }) = t.fields[f].group {
+                if let Some(xlcalc_model::workbook::pivot_data::Group::Derived { src, .. }) =
+                    t.fields[f].group
+                {
                     t.remove_group(f);
                     f = src;
                 }
@@ -665,7 +708,7 @@ impl Application<'_> {
                 return Some(self.pt_commit(b, ti, t).map(|()| Variant::Bool(true)));
             }
 
-            if t.fields[f].group.is_none() && wb.pivot_field_is_date(t.cache, f) {
+            if t.fields[f].group.is_none() && wb.model().pivot_field_is_date(t.cache, f) {
                 if !matches!(a.get(3), None | Some(Variant::Error(_))) {
                     return Some(Err(OmError::app_defined()));
                 }
@@ -680,10 +723,15 @@ impl Application<'_> {
                     Some(Variant::Date(v)) => Some(*v),
                     _ => None,
                 };
-                t.add_date_levels(f, &[xlcalc::pivot::DateUnit::Month], bound(0), bound(1));
+                t.add_date_levels(
+                    f,
+                    &[xlcalc_model::workbook::pivot_data::DateUnit::Month],
+                    bound(0),
+                    bound(1),
+                );
                 return Some(self.pt_commit(b, ti, t).map(|()| Variant::Bool(true)));
             }
-            let nums: Vec<f64> = wb.pivots().caches[t.cache].fields[f]
+            let nums: Vec<f64> = wb.doc().pivots.caches[t.cache].fields[f]
                 .items
                 .iter()
                 .filter_map(|i| match &i.value {
@@ -695,7 +743,7 @@ impl Application<'_> {
                 return Some(Err(OmError::app_defined()));
             }
 
-            if wb.pivots().caches[t.cache].fields[f]
+            if wb.doc().pivots.caches[t.cache].fields[f]
                 .items
                 .iter()
                 .any(|i| matches!(i.value, Value::Text(_)))
@@ -708,17 +756,25 @@ impl Application<'_> {
             let max = nums.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
 
             let (d_start, d_end, d_by) = match t.fields[f].group {
-                Some(xlcalc::pivot::Group::Num { .. }) if (0..3).all(|k| a.get(k).is_none()) => {
+                Some(xlcalc_model::workbook::pivot_data::Group::Num { .. })
+                    if (0..3).all(|k| a.get(k).is_none()) =>
+                {
                     return Some(Ok(Variant::Bool(true)));
                 }
-                Some(xlcalc::pivot::Group::Num { start, end, by }) => (start, end, by),
+                Some(xlcalc_model::workbook::pivot_data::Group::Num { start, end, by }) => {
+                    (start, end, by)
+                }
 
                 _ if min == max => (
                     None,
                     Some(max + 1.0),
-                    xlcalc::pivot::default_group_step(min, max + 1.0),
+                    xlcalc_pivot::pivot::default_group_step(min, max + 1.0),
                 ),
-                _ => (None, None, xlcalc::pivot::default_group_step(min, max)),
+                _ => (
+                    None,
+                    None,
+                    xlcalc_pivot::pivot::default_group_step(min, max),
+                ),
             };
 
             let bound = |k: usize, auto_value: f64, dflt: Option<f64>| match a.get(k) {
@@ -750,7 +806,8 @@ impl Application<'_> {
             if by <= 0.0 || hi < lo || count > 1_048_576.0 || count.is_nan() {
                 return Some(Err(OmError::app_defined()));
             }
-            t.fields[f].group = Some(xlcalc::pivot::Group::Num { start, end, by });
+            t.fields[f].group =
+                Some(xlcalc_model::workbook::pivot_data::Group::Num { start, end, by });
         }
         Some(self.pt_commit(b, ti, t).map(|()| Variant::Bool(true)))
     }
@@ -759,21 +816,23 @@ impl Application<'_> {
         let (sheet, rect) = self.resolve(r)?;
         let wb = &self.book(r.book)?.wb;
         let name = wb
-            .pivot_meeting(sheet, &xlcalc::Rect::cell(rect.r0, rect.c0))
-            .map(|i| wb.pivots().tables[i].name.clone())
+            .model()
+            .pivot_meeting(sheet, &xlcalc_core::address::Rect::cell(rect.r0, rect.c0))
+            .map(|i| wb.doc().pivots.tables[i].name.clone())
             .ok_or_else(OmError::app_defined)?;
         Ok(self.alloc(Object::Pivot(PivotRef::Table(r.book, name))))
     }
 
     fn pv_tables_on(&self, b: BookId, s: SheetId) -> Result<Vec<String>, OmError> {
-        Ok(self
-            .book(b)?
-            .wb
-            .pivots()
+        let wb = &self.book(b)?.wb;
+        Ok(wb
+            .doc()
+            .pivots
             .tables
             .iter()
-            .filter(|t| t.sheet == s)
-            .map(|t| t.name.clone())
+            .zip(&wb.model().pivot_layouts)
+            .filter(|(_, l)| l.sheet == s)
+            .map(|(t, _)| t.name.clone())
             .collect())
     }
 
@@ -825,13 +884,17 @@ impl Application<'_> {
         let wb = &self.book(b)?.wb;
         match v {
             Some(Variant::Bstr(s)) => {
-                let (text, sh, rect, _) =
-                    resolve_source(wb, wb.active_sheet(), s).ok_or_else(invalid_arg)?;
+                let (text, sh, rect, _) = resolve_source(wb.read(), wb.model().active_sheet(), s)
+                    .ok_or_else(invalid_arg)?;
                 Ok((text, sh, rect))
             }
             Some(Variant::Dispatch(Some(_))) => {
                 let (sh, rect) = self.range_arg(v)?;
-                let name = wb.sheet(sh).map(|s| s.name.clone()).unwrap_or_default();
+                let name = wb
+                    .model()
+                    .sheet(sh)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
                 let text = format!(
                     "{name}!R{}C{}:R{}C{}",
                     rect.r0 + 1,
@@ -852,9 +915,11 @@ impl Application<'_> {
         a: &Args,
     ) -> Result<Variant, OmError> {
         match m.name {
-            "Count" => Ok(Variant::I4(self.book(b)?.wb.pivots().caches.len() as i32)),
+            "Count" => Ok(Variant::I4(
+                self.book(b)?.wb.doc().pivots.caches.len() as i32
+            )),
             "Item" | "_Default" => {
-                let n = self.book(b)?.wb.pivots().caches.len();
+                let n = self.book(b)?.wb.doc().pivots.caches.len();
                 match a.i32(0)? {
                     Some(i) if i >= 1 && (i as usize) <= n => {
                         Ok(self.alloc(Object::Pivot(PivotRef::Cache(b, i as usize - 1))))
@@ -869,9 +934,10 @@ impl Application<'_> {
                 let (text, sheet, rect) = self.source_arg(b, a.get(1))?;
                 let cache = {
                     let wb = &self.book(b)?.wb;
-                    PivotCache::read(wb, &text, sheet, rect).ok_or_else(invalid_arg)?
+                    PivotCache::read(wb.own()?.model(), &text, sheet, rect)
+                        .ok_or_else(invalid_arg)?
                 };
-                let pv = self.book_mut(b)?.wb.pivots_mut();
+                let pv = &mut self.book_mut(b)?.wb.own_mut()?.doc_mut().pivots;
                 pv.caches.push(cache);
                 let i = pv.caches.len() - 1;
                 Ok(self.alloc(Object::Pivot(PivotRef::Cache(b, i))))
@@ -890,7 +956,7 @@ impl Application<'_> {
         let (sheet, rect) = match dest {
             Some(Variant::Bstr(s)) => {
                 let wb = &self.book(b)?.wb;
-                parse_r1c1(wb, wb.active_sheet(), s).ok_or_else(invalid_arg)?
+                parse_r1c1(wb.read(), wb.model().active_sheet(), s).ok_or_else(invalid_arg)?
             }
             Some(Variant::Dispatch(Some(_))) => self.range_arg(dest)?,
             _ => return Err(invalid_arg()),
@@ -898,16 +964,16 @@ impl Application<'_> {
         {
             let wb = &self.book(b)?.wb;
             let at = Rect::new(rect.r0, rect.c0, rect.r0, rect.c0);
-            if let Some(k) = wb.pivot_meeting(sheet, &at) {
-                let other = &wb.pivots().tables[k].name;
+            if let Some(k) = wb.model().pivot_meeting(sheet, &at) {
+                let other = &wb.doc().pivots.tables[k].name;
                 return Err(OmError::app_defined_with(&format!(
                     "We couldn't insert your PivotTable at the selected location in the sheet \"{}\" because there's already a PivotTable \"{other}\" there. Make space and try again.",
-                    wb.sheet(sheet).map(|s| s.name.to_string()).unwrap_or_default()
+                    wb.model().sheet(sheet).map(|s| s.name.to_string()).unwrap_or_default()
                 )));
             }
         }
         let (nfields, taken): (usize, Vec<String>) = {
-            let pv = self.book(b)?.wb.pivots();
+            let pv = &self.book(b)?.wb.doc().pivots;
             (
                 pv.caches[cache].fields.len(),
                 pv.tables.iter().map(|t| t.name.clone()).collect(),
@@ -931,11 +997,13 @@ impl Application<'_> {
                 }
             }
         };
-        let t = PivotTable::new(&name, cache, nfields, sheet, rect.r0, rect.c0);
+        let t = PivotTable::create(&name, cache, nfields);
         let wb = &mut self.book_mut(b)?.wb;
-        wb.pivots_mut().tables.push(t);
-        let i = wb.pivots().tables.len() - 1;
-        wb.pivot_update(i).map_err(crate::objects::edit_error)?;
+        let i = wb
+            .own_mut()?
+            .pivot_add(t, PivotLayout::at(sheet, rect.r0, rect.c0));
+        xlcalc_commands::pivot::pivot_update(wb.own_mut()?, i)
+            .map_err(crate::objects::edit_error)?;
         Ok(name)
     }
 
@@ -950,7 +1018,8 @@ impl Application<'_> {
         if self
             .book(b)?
             .wb
-            .pivots()
+            .doc()
+            .pivots
             .caches
             .get(i)
             .is_none_or(|c| c.orphaned)
@@ -965,7 +1034,7 @@ impl Application<'_> {
             }
             ("Index", Get) => Ok(Variant::I4(i as i32 + 1)),
             ("SourceData", Get) => {
-                let pv = self.book(b)?.wb.pivots();
+                let pv = &self.book(b)?.wb.doc().pivots;
                 Ok(Variant::Bstr(pv.caches[i].source.clone()))
             }
             ("SourceData", Put) => {
@@ -973,28 +1042,28 @@ impl Application<'_> {
                 Ok(Variant::Empty)
             }
             ("MissingItemsLimit", Get) => Ok(Variant::I4(
-                self.book(b)?.wb.pivots().caches[i].missing_limit,
+                self.book(b)?.wb.doc().pivots.caches[i].missing_limit,
             )),
             ("MissingItemsLimit", Put) => {
                 let v = self.put_i32(a)?;
                 if !(-1..=32500).contains(&v) {
                     return Err(invalid_arg());
                 }
-                self.book_mut(b)?.wb.pivots_mut().caches[i].missing_limit = v;
+                self.book_mut(b)?.wb.own_mut()?.doc_mut().pivots.caches[i].missing_limit = v;
                 Ok(Variant::Empty)
             }
             ("RefreshOnFileOpen", Get) => Ok(Variant::Bool(
-                self.book(b)?.wb.pivots().caches[i].refresh_open,
+                self.book(b)?.wb.doc().pivots.caches[i].refresh_open,
             )),
             ("RefreshOnFileOpen", Put) => {
                 let v = self.put_bool(a)?;
-                self.book_mut(b)?.wb.pivots_mut().caches[i].refresh_open = v;
+                self.book_mut(b)?.wb.own_mut()?.doc_mut().pivots.caches[i].refresh_open = v;
                 Ok(Variant::Empty)
             }
             ("SourceType", Get) => Ok(Variant::I4(1)),
             ("Version", Get) => Ok(Variant::I4(8)),
             ("RecordCount", Get) => {
-                let pv = self.book(b)?.wb.pivots();
+                let pv = &self.book(b)?.wb.doc().pivots;
                 Ok(Variant::I4(pv.caches[i].records.len() as i32))
             }
             ("Refresh", _) => {
@@ -1013,7 +1082,7 @@ impl Application<'_> {
     ) -> Result<(), OmError> {
         let (text, sheet, rect) = self.source_arg(b, v)?;
         {
-            let c = &mut self.book_mut(b)?.wb.pivots_mut().caches[i];
+            let c = &mut self.book_mut(b)?.wb.own_mut()?.doc_mut().pivots.caches[i];
             c.source = text;
             c.sheet = sheet;
             c.rect = rect;
@@ -1023,7 +1092,7 @@ impl Application<'_> {
 
     fn change_cache(&mut self, b: BookId, ti: usize, new: usize) -> Result<(), OmError> {
         let wb = &mut self.book_mut(b)?.wb;
-        let pv = wb.pivots_mut();
+        let pv = &mut wb.own_mut()?.doc_mut().pivots;
         let old = pv.tables[ti].cache;
         if old != new {
             let map: Vec<Option<usize>> = pv.caches[old]
@@ -1044,24 +1113,26 @@ impl Application<'_> {
                 pv.caches[old].orphaned = true;
             }
         }
-        wb.pivot_update(ti).map_err(crate::objects::edit_error)?;
+        xlcalc_commands::pivot::pivot_update(wb.own_mut()?, ti)
+            .map_err(crate::objects::edit_error)?;
         self.refresh_cache(b, new)
     }
 
     fn refresh_cache(&mut self, b: BookId, i: usize) -> Result<(), OmError> {
         let new = {
             let wb = &self.book(b)?.wb;
-            let c = &wb.pivots().caches[i];
+            let c = &wb.doc().pivots.caches[i];
 
-            let (sheet, rect) = match resolve_source(wb, c.sheet, &c.source) {
+            let (sheet, rect) = match resolve_source(wb.read(), c.sheet, &c.source) {
                 Some((_, sh, r, true)) => (sh, r),
                 _ => (c.sheet, c.rect),
             };
-            let mut new =
-                PivotCache::read(wb, &c.source, sheet, rect).ok_or_else(OmError::app_defined)?;
+            let mut new = PivotCache::read(wb.own()?.model(), &c.source, sheet, rect)
+                .ok_or_else(OmError::app_defined)?;
 
             let ranged: Vec<usize> = wb
-                .pivots()
+                .doc()
+                .pivots
                 .tables
                 .iter()
                 .filter(|t| t.cache == i)
@@ -1070,8 +1141,11 @@ impl Application<'_> {
                         .iter()
                         .enumerate()
                         .filter_map(|(f, pf)| match pf.group {
-                            Some(xlcalc::pivot::Group::Num { .. }) => Some(f),
-                            Some(xlcalc::pivot::Group::Derived { src, .. }) => Some(src),
+                            Some(xlcalc_model::workbook::pivot_data::Group::Num { .. }) => Some(f),
+                            Some(xlcalc_model::workbook::pivot_data::Group::Derived {
+                                src,
+                                ..
+                            }) => Some(src),
                             _ => None,
                         })
                 })
@@ -1083,15 +1157,15 @@ impl Application<'_> {
         let wb = &mut self.book_mut(b)?.wb;
 
         let orders: Vec<(usize, usize, Vec<String>)> = {
-            let pv = wb.pivots();
+            let pv = &wb.doc().pivots;
             let mut v = Vec::new();
             for (k, t) in pv.tables.iter().enumerate().filter(|(_, t)| t.cache == i) {
                 let og = pv.caches[i].grouped(t);
                 for (f, pf) in t.fields.iter().enumerate() {
                     let year = matches!(
                         pf.group,
-                        Some(xlcalc::pivot::Group::Derived {
-                            unit: xlcalc::pivot::DateUnit::Year,
+                        Some(xlcalc_model::workbook::pivot_data::Group::Derived {
+                            unit: xlcalc_model::workbook::pivot_data::DateUnit::Year,
                             ..
                         })
                     );
@@ -1103,11 +1177,11 @@ impl Application<'_> {
             v
         };
         for (k, f, o) in orders {
-            wb.pivots_mut().tables[k].fields[f].group_order = o;
+            wb.own_mut()?.doc_mut().pivots.tables[k].fields[f].group_order = o;
         }
 
         {
-            let pv = wb.pivots_mut();
+            let pv = &mut wb.own_mut()?.doc_mut().pivots;
             let old = &pv.caches[i];
             let map: Vec<Option<usize>> = old
                 .fields
@@ -1129,9 +1203,10 @@ impl Application<'_> {
                 }
             }
         }
-        wb.pivots_mut().caches[i] = new;
+        wb.own_mut()?.doc_mut().pivots.caches[i] = new;
         let tables: Vec<usize> = wb
-            .pivots()
+            .doc()
+            .pivots
             .tables
             .iter()
             .enumerate()
@@ -1139,16 +1214,20 @@ impl Application<'_> {
             .map(|(k, _)| k)
             .collect();
         for k in tables {
-            let t = &mut wb.pivots_mut().tables[k];
+            let t = &mut wb.own_mut()?.doc_mut().pivots.tables[k];
             for f in 0..t.fields.len() {
-                let on = t.rows.contains(&xlcalc::pivot::Ax::Field(f))
-                    || t.cols.contains(&xlcalc::pivot::Ax::Field(f))
+                let on = t
+                    .rows
+                    .contains(&xlcalc_model::workbook::pivot_data::Ax::Field(f))
+                    || t.cols
+                        .contains(&xlcalc_model::workbook::pivot_data::Ax::Field(f))
                     || t.pages.contains(&f);
                 if !on {
                     t.fields[f].hidden.clear();
                 }
             }
-            wb.pivot_update(k).map_err(crate::objects::edit_error)?;
+            xlcalc_commands::pivot::pivot_update(wb.own_mut()?, k)
+                .map_err(crate::objects::edit_error)?;
         }
         Ok(())
     }
@@ -1217,6 +1296,7 @@ impl Application<'_> {
         use InvokeKind::*;
         let i = self.table_idx(b, n)?;
         let mut t = self.pt(b, n)?;
+        let lay = self.book(b)?.wb.model().pivot_layouts[i].clone();
         let cache = self.cache_of(b, &t)?;
         match (m.name, m.kind) {
             ("Name", Get) => Ok(Variant::Bstr(t.name.clone())),
@@ -1228,7 +1308,8 @@ impl Application<'_> {
                 let clash = self
                     .book(b)?
                     .wb
-                    .pivots()
+                    .doc()
+                    .pivots
                     .tables
                     .iter()
                     .enumerate()
@@ -1238,7 +1319,7 @@ impl Application<'_> {
                 }
                 let old = t.name.clone();
                 t.name = new.clone();
-                self.book_mut(b)?.wb.pivots_mut().tables[i] = t;
+                self.book_mut(b)?.wb.own_mut()?.doc_mut().pivots.tables[i] = t;
                 self.arena.for_each_mut(|o| {
                     if let Object::Pivot(
                         PivotRef::Table(ob, nm)
@@ -1262,31 +1343,31 @@ impl Application<'_> {
             }
             ("TableRange1", Get) => {
                 let r = t.ranges.table1;
-                self.opt_range(b, t.sheet, r, m.name)
+                self.opt_range(b, lay.sheet, r, m.name)
             }
             ("TableRange2", Get) => {
                 let r = t.ranges.table2;
-                self.opt_range(b, t.sheet, r, m.name)
+                self.opt_range(b, lay.sheet, r, m.name)
             }
             ("RowRange", Get) => {
                 let r = t.ranges.row;
-                self.opt_range(b, t.sheet, r, m.name)
+                self.opt_range(b, lay.sheet, r, m.name)
             }
             ("ColumnRange", Get) => {
                 let r = t.ranges.column;
-                self.opt_range(b, t.sheet, r, m.name)
+                self.opt_range(b, lay.sheet, r, m.name)
             }
             ("DataBodyRange", Get) => {
                 let r = t.ranges.data_body;
-                self.opt_range(b, t.sheet, r, m.name)
+                self.opt_range(b, lay.sheet, r, m.name)
             }
             ("DataLabelRange", Get) => {
                 let r = t.ranges.data_label;
-                self.opt_range(b, t.sheet, r, m.name)
+                self.opt_range(b, lay.sheet, r, m.name)
             }
             ("PageRange", Get) => {
                 let r = t.ranges.page;
-                self.opt_range(b, t.sheet, r, m.name)
+                self.opt_range(b, lay.sheet, r, m.name)
             }
             ("PivotFields", _)
             | ("RowFields", _)
@@ -1347,7 +1428,7 @@ impl Application<'_> {
                 let func = match a.get(2) {
                     Some(Variant::I2(_) | Variant::I4(_)) => a
                         .i32(2)?
-                        .and_then(xlcalc::pivot::Func::from_code)
+                        .and_then(xlcalc_model::workbook::pivot_data::Func::from_code)
                         .ok_or_else(OmError::bad_index)?,
                     Some(Variant::Error(_)) => default_func(&cache, field),
                     Some(_) => return Err(invalid_arg()),
@@ -1575,7 +1656,7 @@ impl Application<'_> {
                 Ok(Variant::Empty)
             }
             ("CacheIndex", Get) => {
-                let pv = self.book(b)?.wb.pivots();
+                let pv = &self.book(b)?.wb.doc().pivots;
                 let k = pv.caches[..t.cache].iter().filter(|c| !c.orphaned).count();
                 Ok(Variant::I4(k as i32 + 1))
             }
@@ -1589,20 +1670,23 @@ impl Application<'_> {
                 };
                 let (sheet, rect) = {
                     let wb = &self.book(b)?.wb;
-                    parse_r1c1(wb, t.sheet, &text).ok_or_else(OmError::app_defined)?
+                    parse_r1c1(wb.read(), lay.sheet, &text).ok_or_else(OmError::app_defined)?
                 };
                 let (r, c) = (rect.r0, rect.c0);
                 {
-                    let cc = &self.book(b)?.wb.pivots().caches[t.cache];
+                    let cc = &self.book(b)?.wb.doc().pivots.caches[t.cache];
                     if cc.sheet == sheet && cc.rect.contains(r, c) {
                         return Err(OmError::app_defined());
                     }
                 }
-                let moved = self
-                    .book_mut(b)?
-                    .wb
-                    .pivot_move(i, sheet, r, c)
-                    .map_err(crate::objects::edit_error)?;
+                let moved = xlcalc_commands::pivot::pivot_move(
+                    self.book_mut(b)?.wb.own_mut()?,
+                    i,
+                    sheet,
+                    r,
+                    c,
+                )
+                .map_err(crate::objects::edit_error)?;
                 if !moved {
                     return Err(OmError::app_defined());
                 }
@@ -1614,7 +1698,7 @@ impl Application<'_> {
                 t.pages.clear();
                 t.data.clear();
                 for f in &mut t.fields {
-                    *f = xlcalc::pivot::PtField {
+                    *f = xlcalc_model::workbook::pivot_data::PtField {
                         group: f.group.take(),
                         calc_items: std::mem::take(&mut f.calc_items),
                         ..Default::default()
@@ -1624,7 +1708,7 @@ impl Application<'_> {
                 Ok(Variant::Empty)
             }
             ("SourceData", Get) => {
-                let pv = self.book(b)?.wb.pivots();
+                let pv = &self.book(b)?.wb.doc().pivots;
                 Ok(Variant::Bstr(pv.caches[t.cache].source.clone()))
             }
             ("SourceData", Put) => {
@@ -1702,7 +1786,7 @@ impl Application<'_> {
                     let Some(r) = t.ranges.table1 else {
                         return Err(OmError::app_defined());
                     };
-                    return self.new_range(b, t.sheet, Rect::cell(r.r1, r.c1), Mode::Cells);
+                    return self.new_range(b, lay.sheet, Rect::cell(r.r1, r.c1), Mode::Cells);
                 };
                 let data = crate::vba::variant_value(dv)?;
                 let mut pairs = Vec::new();
@@ -1718,10 +1802,10 @@ impl Application<'_> {
                     k += 2;
                 }
                 let ti = self.table_idx(b, &t.name)?;
-                let hit = self.book(b)?.wb.pivot_data_cell(ti, &data, &pairs);
+                let hit = self.book(b)?.wb.model().pivot_data_cell(ti, &data, &pairs);
                 match hit {
                     Some(at) => {
-                        self.new_range(b, at.sheet, Rect::cell(at.row, at.col), Mode::Cells)
+                        self.new_range(b, lay.sheet, Rect::cell(at.row, at.col), Mode::Cells)
                     }
                     None => Err(OmError::app_defined()),
                 }
@@ -1752,7 +1836,7 @@ impl Application<'_> {
                 Some(Variant::Bool(_)) => Err(OmError::app_defined()),
                 _ => Ok(Variant::Empty),
             },
-            ("ShowPages", _) => self.show_pages(b, &t, &cache, a.get(0)),
+            ("ShowPages", _) => self.show_pages(b, &t, lay.sheet, &cache, a.get(0)),
             ("PageFieldOrder", Get) => Ok(Variant::I4(if t.page_over { 2 } else { 1 })),
             ("PageFieldOrder", Put) => {
                 t.page_over = match self.put_i32(a)? {
@@ -1773,7 +1857,7 @@ impl Application<'_> {
                 Ok(Variant::Empty)
             }
             ("PivotCache", _) => Ok(self.alloc(Object::Pivot(PivotRef::Cache(b, t.cache)))),
-            ("Parent", Get) => Ok(self.sheet_object(b, t.sheet)),
+            ("Parent", Get) => Ok(self.sheet_object(b, lay.sheet)),
             ("Application", Get) => Ok(Variant::Dispatch(Some(self.handle()))),
             _ => Err(unsupported("PivotTable", m)),
         }
@@ -1783,6 +1867,7 @@ impl Application<'_> {
         &mut self,
         b: BookId,
         t: &PivotTable,
+        table_sheet: SheetId,
         c: &PivotCache,
         field: Option<&Variant>,
     ) -> Result<Variant, OmError> {
@@ -1805,37 +1890,44 @@ impl Application<'_> {
             .collect();
         let wb = &mut self.book_mut(b)?.wb;
         let pos = wb
-            .sheet_position(t.sheet)
+            .model()
+            .sheet_position(table_sheet)
             .ok_or_else(OmError::app_defined)?;
-        let before = (pos + 1 < wb.sheet_count()).then(|| wb.sheet_at(pos + 1).id);
+        let before = (pos + 1 < wb.model().sheet_count()).then(|| wb.model().sheet_at(pos + 1).id);
         let mut sheets = Vec::new();
         for name in &names {
             sheets.push(
-                wb.add_sheet_before(name, before)
+                wb.own_mut()?
+                    .add_sheet_before(name, before)
                     .map_err(crate::objects::edit_error)?,
             );
         }
         for (k, &item) in items.iter().enumerate().rev() {
-            let taken: Vec<String> = wb.pivots().tables.iter().map(|x| x.name.clone()).collect();
+            let taken: Vec<String> = wb
+                .doc()
+                .pivots
+                .tables
+                .iter()
+                .map(|x| x.name.clone())
+                .collect();
             let name = (1..)
                 .map(|n| format!("PivotTable{n}"))
                 .find(|n| !taken.iter().any(|x| x.eq_ignore_ascii_case(n)))
                 .unwrap_or_default();
             let mut nt = t.clone();
             nt.name = name;
-            nt.sheet = sheets[k];
-            nt.row0 = 2;
-            nt.col0 = 0;
-            nt.written = None;
-            nt.ranges = xlcalc::pivot::Ranges::default();
+            nt.ranges = xlcalc_model::workbook::pivot_data::Ranges::default();
             nt.fields[f].page_item = Some(item);
             nt.fields[f].multi_page = false;
-            wb.pivots_mut().tables.push(nt);
-            let i = wb.pivots().tables.len() - 1;
-            wb.pivot_update(i).map_err(crate::objects::edit_error)?;
+            let i = wb
+                .own_mut()?
+                .pivot_add(nt, PivotLayout::at(sheets[k], 2, 0));
+            xlcalc_commands::pivot::pivot_update(wb.own_mut()?, i)
+                .map_err(crate::objects::edit_error)?;
         }
         if let Some(&first) = sheets.first() {
-            wb.set_active_sheet(first)
+            wb.own_mut()?
+                .set_active_sheet(first)
                 .map_err(crate::objects::edit_error)?;
         }
         Ok(Variant::Bool(true))
@@ -1861,7 +1953,7 @@ impl Application<'_> {
 
                 if rows.iter().any(|a| {
                     matches!(a, Ax::Field(f) if t.fields[*f].group.as_ref().is_some_and(|g|
-                        matches!(g, xlcalc::pivot::Group::Derived { .. } | xlcalc::pivot::Group::Manual { .. })))
+                        matches!(g, xlcalc_model::workbook::pivot_data::Group::Derived { .. } | xlcalc_model::workbook::pivot_data::Group::Manual { .. })))
                 }) {
                     rows.sort_by_key(|a| match a {
                         Ax::Field(f) => *f,
@@ -2053,11 +2145,12 @@ impl Application<'_> {
                     _ => return Err(OmError::unable_to_set("Formula", "PivotField")),
                 };
                 let body = text.trim_start_matches('=').to_string();
-                if !xlcalc::pivot::calc_formula_valid(&c, &body) {
+                if !xlcalc_pivot::pivot::calc_formula_valid(&c, &body) {
                     return Err(OmError::unable_to_set("Formula", "PivotField"));
                 }
                 let ci = t.cache;
-                self.book_mut(b)?.wb.pivots_mut().caches[ci].fields[s].formula = Some(body);
+                self.book_mut(b)?.wb.own_mut()?.doc_mut().pivots.caches[ci].fields[s].formula =
+                    Some(body);
                 self.pt_commit(b, i, t)?;
                 self.refresh_tables_of(b, ci)?;
                 Ok(Variant::Empty)
@@ -2082,7 +2175,10 @@ impl Application<'_> {
                         t.set_orient(s, Orient::Hidden);
                     }
                     4 => {
-                        let base = func_name_default(&c.fields[s].name, xlcalc::pivot::Func::Sum);
+                        let base = func_name_default(
+                            &c.fields[s].name,
+                            xlcalc_model::workbook::pivot_data::Func::Sum,
+                        );
                         let taken = |x: &str| {
                             c.fields.iter().any(|f| f.name.eq_ignore_ascii_case(x))
                                 || t.data.iter().any(|d| d.caption.eq_ignore_ascii_case(x))
@@ -2096,7 +2192,7 @@ impl Application<'_> {
                         t.add_data(DataField {
                             src: s,
                             caption: cap,
-                            func: xlcalc::pivot::Func::Sum,
+                            func: xlcalc_model::workbook::pivot_data::Func::Sum,
                             numfmt: None,
                             show: Default::default(),
                         });
@@ -2136,7 +2232,7 @@ impl Application<'_> {
                 }
 
                 if t.fields.iter().any(|pf| {
-                    matches!(&pf.group, Some(xlcalc::pivot::Group::Derived { src, .. }) if *src == s)
+                    matches!(&pf.group, Some(xlcalc_model::workbook::pivot_data::Group::Derived { src, .. }) if *src == s)
                 }) {
                     return Err(OmError::unable_to_set("Orientation", "PivotField"));
                 }
@@ -2272,7 +2368,7 @@ impl Application<'_> {
             }
             ("NumberFormat", Get, FieldRef::Data(d)) => {
                 let wb = &self.book(b)?.wb;
-                Ok(Variant::Bstr(wb.pivot_data_format(&t, &c, d)))
+                Ok(Variant::Bstr(wb.model().pivot_data_format(&t, &c, d)))
             }
             ("NumberFormat", Put, FieldRef::Data(d)) => {
                 t.data[d].numfmt = a.string(0)?.or_else(|| match &a.put {
@@ -2292,10 +2388,10 @@ impl Application<'_> {
                 };
 
                 let func = match code {
-                    0 => Some(xlcalc::pivot::Func::Sum),
-                    1 => Some(xlcalc::pivot::Func::Count),
-                    2 => Some(xlcalc::pivot::Func::Average),
-                    c => xlcalc::pivot::Func::from_code(c),
+                    0 => Some(xlcalc_model::workbook::pivot_data::Func::Sum),
+                    1 => Some(xlcalc_model::workbook::pivot_data::Func::Count),
+                    2 => Some(xlcalc_model::workbook::pivot_data::Func::Average),
+                    c => xlcalc_model::workbook::pivot_data::Func::from_code(c),
                 };
                 let Some(func) = func else {
                     return Err(OmError::unable_to_set("Function", "PivotField"));
@@ -2328,7 +2424,7 @@ impl Application<'_> {
                 let it = match pf.page_item {
                     Some(i) => i,
                     None => {
-                        let txt = xlcalc::pivot::page_text(&t, &c, s);
+                        let txt = xlcalc_pivot::pivot::page_text(&t, &c, s);
                         if txt == "(Multiple Items)" {
                             u32::MAX - 1
                         } else if txt == "(All)" {
@@ -2475,10 +2571,10 @@ impl Application<'_> {
             }
 
             ("LayoutForm", Get, FieldRef::Src(s)) => Ok(Variant::I4(i32::from(
-                t.eff_form(s) != xlcalc::pivot::Form::Tabular,
+                t.eff_form(s) != xlcalc_model::workbook::pivot_data::Form::Tabular,
             ))),
             ("LayoutForm", Put, FieldRef::Src(s)) => {
-                use xlcalc::pivot::Form;
+                use xlcalc_model::workbook::pivot_data::Form;
                 t.fields[s].form = Some(match self.put_i32(a)? {
                     0 => Form::Tabular,
                     1 if t.eff_form(s) == Form::Compact => Form::Compact,
@@ -2488,11 +2584,11 @@ impl Application<'_> {
                 self.pt_commit(b, i, t)?;
                 Ok(Variant::Empty)
             }
-            ("LayoutCompactRow", Get, FieldRef::Src(s)) => {
-                Ok(Variant::Bool(t.eff_form(s) == xlcalc::pivot::Form::Compact))
-            }
+            ("LayoutCompactRow", Get, FieldRef::Src(s)) => Ok(Variant::Bool(
+                t.eff_form(s) == xlcalc_model::workbook::pivot_data::Form::Compact,
+            )),
             ("LayoutCompactRow", Put, FieldRef::Src(s)) => {
-                use xlcalc::pivot::Form;
+                use xlcalc_model::workbook::pivot_data::Form;
                 let on = self.put_bool(a)?;
                 t.fields[s].form = Some(match (on, t.eff_form(s)) {
                     (true, _) => Form::Compact,
@@ -2655,7 +2751,7 @@ impl Application<'_> {
                     return Err(invalid_arg());
                 }
                 let frozen = (order == -4135 && t.fields[s].sort != Sort::Manual)
-                    .then(|| xlcalc::pivot::shown_order(&t, &c, s));
+                    .then(|| xlcalc_pivot::pivot::shown_order(&t, &c, s));
                 t.fields[s].sort = match (order, data_key) {
                     (-4135, _) => Sort::Manual,
                     (_, Some(d)) => Sort::Data(desc, d),
@@ -2749,9 +2845,9 @@ impl Application<'_> {
                 };
                 if let Some(Variant::Bstr(s)) = &a.put {
                     let it = if s.eq_ignore_ascii_case("(previous)") {
-                        Some(xlcalc::pivot::BASE_PREVIOUS)
+                        Some(xlcalc_model::workbook::pivot_data::BASE_PREVIOUS)
                     } else if s.eq_ignore_ascii_case("(next)") {
-                        Some(xlcalc::pivot::BASE_NEXT)
+                        Some(xlcalc_model::workbook::pivot_data::BASE_NEXT)
                     } else {
                         Self::item_arg(&t, &c, f, &Variant::Bstr(s.clone()))
                     };
@@ -2783,7 +2879,7 @@ impl Application<'_> {
             t.data[d]
                 .show
                 .base_field
-                .unwrap_or(xlcalc::pivot::DEFAULT_BASE),
+                .unwrap_or(xlcalc_pivot::pivot::DEFAULT_BASE),
         )
     }
 
@@ -2803,7 +2899,8 @@ impl Application<'_> {
     fn refresh_tables_of(&mut self, b: BookId, ci: usize) -> Result<(), OmError> {
         let wb = &mut self.book_mut(b)?.wb;
         let tables: Vec<usize> = wb
-            .pivots()
+            .doc()
+            .pivots
             .tables
             .iter()
             .enumerate()
@@ -2811,15 +2908,23 @@ impl Application<'_> {
             .map(|(k, _)| k)
             .collect();
         for k in tables {
-            wb.pivot_update(k).map_err(crate::objects::edit_error)?;
+            xlcalc_commands::pivot::pivot_update(wb.own_mut()?, k)
+                .map_err(crate::objects::edit_error)?;
         }
         Ok(())
     }
 
     fn delete_calc(&mut self, b: BookId, ci: usize, f: usize) -> Result<(), OmError> {
         let wb = &mut self.book_mut(b)?.wb;
-        wb.pivots_mut().caches[ci].del_calc(f);
-        for t in wb.pivots_mut().tables.iter_mut().filter(|t| t.cache == ci) {
+        wb.own_mut()?.doc_mut().pivots.caches[ci].del_calc(f);
+        for t in wb
+            .own_mut()?
+            .doc_mut()
+            .pivots
+            .tables
+            .iter_mut()
+            .filter(|t| t.cache == ci)
+        {
             t.remove_field(f);
         }
         self.refresh_tables_of(b, ci)
@@ -2888,13 +2993,20 @@ impl Application<'_> {
                     return Err(OmError::app_defined());
                 }
                 let body = formula.trim().trim_start_matches('=').to_string();
-                if !xlcalc::pivot::calc_formula_valid(&c, &body) {
+                if !xlcalc_pivot::pivot::calc_formula_valid(&c, &body) {
                     return Ok(Variant::Dispatch(None));
                 }
                 let ci = t.cache;
                 let wb = &mut self.book_mut(b)?.wb;
-                wb.pivots_mut().caches[ci].add_calc(name, &body);
-                for t in wb.pivots_mut().tables.iter_mut().filter(|t| t.cache == ci) {
+                wb.own_mut()?.doc_mut().pivots.caches[ci].add_calc(name, &body);
+                for t in wb
+                    .own_mut()?
+                    .doc_mut()
+                    .pivots
+                    .tables
+                    .iter_mut()
+                    .filter(|t| t.cache == ci)
+                {
                     t.add_field_slot();
                 }
                 let f = c.fields.len();
@@ -2972,7 +3084,9 @@ impl Application<'_> {
                     }
                 }
 
-                if (15..=28).contains(&kind) && self.book(b)?.wb.pivot_field_is_date(t.cache, s) {
+                if (15..=28).contains(&kind)
+                    && self.book(b)?.wb.model().pivot_field_is_date(t.cache, s)
+                {
                     return Err(OmError::app_defined());
                 }
 
@@ -3011,7 +3125,9 @@ impl Application<'_> {
         };
         let to_variant = |v: &Value| match v {
             Value::Text(x) => Variant::Bstr(x.to_string()),
-            Value::Number(x) => Variant::Bstr(xlcalc::pivot::number_label(*x)),
+            Value::Number(x) => {
+                Variant::Bstr(xlcalc_model::workbook::pivot_query::number_label(*x))
+            }
             _ => Variant::Bstr(String::new()),
         };
         match (m.name, m.kind) {
@@ -3094,7 +3210,7 @@ impl Application<'_> {
             as u32)
             .map(|i| Self::item_label(t, c, s, i))
             .collect();
-        let ok = xlcalc::pivot::item_formula_names(body, |name| {
+        let ok = xlcalc_pivot::pivot::item_formula_names(body, |name| {
             if !names.iter().any(|x| x.eq_ignore_ascii_case(name)) {
                 known = false;
             }
@@ -3185,7 +3301,7 @@ impl Application<'_> {
                     ));
                 }
 
-                use xlcalc::pivot::Func;
+                use xlcalc_model::workbook::pivot_data::Func;
                 if t.data.iter().any(|d| {
                     matches!(
                         d.func,
@@ -3269,9 +3385,13 @@ impl Application<'_> {
                 }
                 Self::rename_item(&mut t, &c, s, it, new)?;
 
-                let loads = self.book(b)?.wb.slicer_loads();
+                let loads = self.book(b)?.wb.doc().slicer_loads();
                 self.pt_commit(b, i, t)?;
-                self.book_mut(b)?.wb.restore_slicer_loads(loads);
+                self.book_mut(b)?
+                    .wb
+                    .own_mut()?
+                    .doc_mut()
+                    .restore_slicer_loads(loads);
                 Ok(Variant::Empty)
             }
             ("Name" | "Caption" | "Value" | "SourceName", Get) => Ok(Variant::Bstr(match it {
@@ -3414,16 +3534,16 @@ impl Application<'_> {
             return Ok(());
         };
         let wb = &bk.wb;
-        if wb.pivots().tables.is_empty() {
+        if wb.doc().pivots.tables.is_empty() {
             return Ok(());
         }
         let affects = || OmError::app_defined_with(AFFECTS);
         match (m.name, m.kind) {
             ("Value" | "Value2" | "_Default" | "Formula" | "Formula2", Put) => {
-                let Some(ti) = wb.pivot_meeting(sheet, &rect) else {
+                let Some(ti) = wb.model().pivot_meeting(sheet, &rect) else {
                     return Ok(());
                 };
-                let t = &wb.pivots().tables[ti];
+                let t = &wb.doc().pivots.tables[ti];
                 if t.ranges.data_body.is_some_and(|d| d.intersects(&rect)) {
                     return Err(OmError::app_defined_with(
                         "We can't change this part of the PivotTable.",
@@ -3436,18 +3556,21 @@ impl Application<'_> {
                 }
             }
             ("ClearContents" | "Clear", Func) => {
-                if let Some(ti) = wb.pivot_meeting(sheet, &rect) {
-                    let w = wb.pivots().tables[ti].written.unwrap_or(rect);
+                if let Some(ti) = wb.model().pivot_meeting(sheet, &rect) {
+                    let w = wb.model().pivot_layouts[ti].written.unwrap_or(rect);
                     if !covers(&rect, &w) {
                         return Err(affects());
                     }
-                    self.book_mut(book)?.wb.pivot_forget(ti, m.name == "Clear");
+                    self.book_mut(book)?
+                        .wb
+                        .own_mut()?
+                        .pivot_forget(ti, m.name == "Clear");
                 }
             }
             ("Insert" | "Delete", Func) => {
-                let Some(ti) = wb.pivot_meeting(sheet, &rect) else {
+                let Some(ti) = wb.model().pivot_meeting(sheet, &rect) else {
                     let dir = a.i32(0).ok().flatten();
-                    let cut = wb.pivots().tables.iter().any(|t| {
+                    let cut = wb.model().pivot_layouts.iter().any(|t| {
                         let Some(w) = t.written.filter(|_| t.sheet == sheet) else {
                             return false;
                         };
@@ -3469,19 +3592,19 @@ impl Application<'_> {
                     });
                     return if cut { Err(affects()) } else { Ok(()) };
                 };
-                let w = wb.pivots().tables[ti].written.unwrap_or(rect);
+                let w = wb.model().pivot_layouts[ti].written.unwrap_or(rect);
                 let whole = rect.c0 == 0 || rect.r0 == 0;
                 if m.name == "Insert" && rect.r0 <= w.r0 && rect.c0 <= w.c0 {
                     return Ok(());
                 }
                 if m.name == "Delete" && !whole && covers(&rect, &w) {
-                    self.book_mut(book)?.wb.pivot_forget(ti, true);
+                    self.book_mut(book)?.wb.own_mut()?.pivot_forget(ti, true);
                     return Ok(());
                 }
                 return Err(affects());
             }
             ("AutoFilter", Func) => {
-                if wb.pivot_meeting(sheet, &rect).is_some() {
+                if wb.model().pivot_meeting(sheet, &rect).is_some() {
                     return Err(OmError::app_defined_with(
                         "AutoFilter method of Range class failed",
                     ));
@@ -3489,7 +3612,7 @@ impl Application<'_> {
             }
             ("Cut" | "Copy", Func) => {
                 if let Ok(Some((ds, dr))) = self.paste_destination(book, sheet, m, a) {
-                    if self.book(book)?.wb.pivot_meeting(ds, &dr).is_some() {
+                    if self.book(book)?.wb.model().pivot_meeting(ds, &dr).is_some() {
                         return Err(affects());
                     }
                 }

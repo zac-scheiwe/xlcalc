@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use xlcalc::style::Style;
-use xlcalc::{ColWidth, Rect, Selection, SheetId, Workbook};
+use xlcalc_core::address::{Rect, SheetId};
+use xlcalc_core::style::Style;
+use xlcalc_model::view::ColWidth;
+use xlcalc_model::workbook::Selection;
+use xlcalc_model::{workbook::Model, ModelBuilder};
 
 use crate::rawxml::{self, Split, Tag};
 use crate::styles::StyleWriter;
@@ -17,8 +20,8 @@ fn on(v: Option<&str>) -> bool {
 pub(crate) struct LineState {
     col_levels: Vec<(u32, u32, u32)>,
     col_tags: Vec<(u32, u32)>,
-    row_levels: Vec<(u32, u32)>,
-    row_tags: Vec<u32>,
+    pub(crate) row_levels: Vec<(u32, u32)>,
+    pub(crate) row_tags: Vec<u32>,
 
     outline: Option<(bool, bool, bool)>,
 
@@ -86,31 +89,39 @@ impl LineState {
         out
     }
 
-    pub(crate) fn apply(&self, wb: &mut Workbook, sheet: SheetId) {
+    pub(crate) fn push_row(&mut self, r: u32, level: u32) {
+        self.row_tags.push(r);
+        let l = level.min(7);
+        if l > 0 {
+            self.row_levels.push((r, l));
+        }
+    }
+
+    pub(crate) fn apply(&self, b: &mut ModelBuilder, sheet: SheetId) {
         if let Some((above, left, styles)) = self.outline {
-            wb.set_outline_settings(sheet, above, left, styles);
+            b.outline_settings(sheet, above, left, styles);
         }
         for &(c0, c1, l) in &self.col_levels {
-            wb.set_outline_levels(sheet, false, c0, c1 - c0 + 1, l + 1);
+            b.outline_levels(sheet, false, c0, c1 - c0 + 1, l + 1);
         }
         for &(r, l) in &self.row_levels {
-            wb.set_outline_levels(sheet, true, r, 1, l + 1);
+            b.outline_levels(sheet, true, r, 1, l + 1);
         }
         for &(c0, c1) in &self.col_tags {
             for c in c0..=c1 {
-                wb.set_line_origin(sheet, false, c, c);
+                b.line_origin(sheet, false, c);
             }
         }
         for &r in &self.row_tags {
-            wb.set_line_origin(sheet, true, r, r);
+            b.line_origin(sheet, true, r);
         }
         for (rows, list) in [(true, &self.breaks.0), (false, &self.breaks.1)] {
             for &at in list {
-                wb.add_page_break(sheet, rows, at);
+                b.page_break(sheet, rows, at);
             }
         }
         if let Some(s) = &self.selection {
-            let _ = wb.set_selection(sheet, s.clone());
+            let _ = b.selection(sheet, s.clone());
         }
     }
 }
@@ -159,7 +170,7 @@ struct Col {
 }
 
 pub(crate) fn cols_xml(
-    wb: &Workbook,
+    md: &Model,
     sheet: SheetId,
     src: Option<&str>,
     styles: &mut StyleWriter,
@@ -172,16 +183,16 @@ pub(crate) fn cols_xml(
         let i = source.partition_point(|c| c.c1 < orig);
         source.get(i).filter(|c| c.c0 <= orig)
     };
-    let std_px = wb.sheet_std_px(sheet);
-    let state: BTreeMap<u32, (ColWidth, bool)> = wb
+    let std_px = md.sheet_std_px(sheet);
+    let state: BTreeMap<u32, (ColWidth, bool)> = md
         .column_state(sheet)
         .into_iter()
         .map(|(c, w, hidden)| (c, (w, hidden)))
         .collect();
-    let origins: HashMap<u32, u32> = wb.line_origins(sheet, false).into_iter().collect();
-    let levels: HashMap<u32, u32> = wb.outlined_lines(sheet, false).into_iter().collect();
-    let collapsed: BTreeSet<u32> = wb.collapsed_lines(sheet, false).into_iter().collect();
-    let formats: BTreeMap<u32, Style> = wb.column_formats(sheet).into_iter().collect();
+    let origins: HashMap<u32, u32> = md.doc().line_origins(sheet, false).into_iter().collect();
+    let levels: HashMap<u32, u32> = md.doc().outlined_lines(sheet, false).into_iter().collect();
+    let collapsed: BTreeSet<u32> = md.collapsed_lines(sheet, false).into_iter().collect();
+    let formats: BTreeMap<u32, Style> = md.column_formats(sheet).into_iter().collect();
     let mut cols: BTreeSet<u32> = state.keys().copied().collect();
     cols.extend(origins.keys());
     cols.extend(levels.keys());
@@ -205,7 +216,7 @@ pub(crate) fn cols_xml(
         let attr = |k: &str| kept.and_then(|t| t.get(k));
         let src_width = attr("width").filter(|w| {
             w.parse::<f64>()
-                .is_ok_and(|w| xlcalc::file_width_to_px(w) == px)
+                .is_ok_and(|w| xlcalc_model::colwidth::file_width_to_px(w) == px)
         });
 
         let style = match formats.get(&c) {
@@ -216,7 +227,7 @@ pub(crate) fn cols_xml(
         let width = match src_width {
             Some(w) if own_width || !hidden => w.to_string(),
             _ if hidden && !own_width => "0".to_string(),
-            _ => xlcalc::px_to_file_width(px).to_string(),
+            _ => xlcalc_model::colwidth::px_to_file_width(px).to_string(),
         };
         let col = Col {
             width,
@@ -251,7 +262,7 @@ pub(crate) fn cols_xml(
     let mut out = String::from("<cols>");
     for (c0, c1, mut col) in runs {
         if c1 == MAX_COL && c1 > c0 && col.hidden && !col.own_width {
-            col.width = xlcalc::px_to_file_width(std_px).to_string();
+            col.width = xlcalc_model::colwidth::px_to_file_width(std_px).to_string();
             col.custom = false;
         }
         let mut t = Tag::new("col");
@@ -281,11 +292,17 @@ pub(crate) fn cols_xml(
 }
 
 pub(crate) fn outline_depths(
-    wb: &Workbook,
+    md: &Model,
     sheet: SheetId,
     raw: Option<&str>,
 ) -> Result<Option<String>, String> {
-    let depth = |rows: bool| wb.outlined_lines(sheet, rows).iter().map(|l| l.1 - 1).max();
+    let depth = |rows: bool| {
+        md.doc()
+            .outlined_lines(sheet, rows)
+            .iter()
+            .map(|l| l.1 - 1)
+            .max()
+    };
     let (rows, cols) = (depth(true), depth(false));
     let mut tag = match raw {
         Some(raw) => Tag::parse(raw)?,
@@ -341,16 +358,12 @@ fn selection(sheet: &Node) -> Option<Selection> {
 }
 
 fn a1(row: u32, col: u32) -> String {
-    format!("{}{}", xlcalc::col_to_letters(col), row + 1)
+    format!("{}{}", xlcalc_core::address::col_to_letters(col), row + 1)
 }
 
-pub(crate) fn changed_selection(
-    wb: &Workbook,
-    sheet: SheetId,
-    part: &Split,
-) -> Option<SelectionText> {
-    let now = wb.selection_of(sheet);
-    let was = crate::xml::parse(&part.write())
+pub(crate) fn changed_selection(md: &Model, sheet: SheetId, part: &Split) -> Option<SelectionText> {
+    let now = md.selection_of(sheet);
+    let was = crate::xml::parse(&part.write_without_data())
         .ok()
         .and_then(|n| selection(&n))
         .unwrap_or_else(|| Selection::cell(0, 0));
@@ -377,7 +390,7 @@ pub(crate) fn changed_selection(
 }
 
 pub(crate) fn write_breaks(
-    wb: &Workbook,
+    md: &Model,
     sheet: SheetId,
     split: &mut Split,
     order: &[&str],
@@ -399,7 +412,7 @@ pub(crate) fn write_breaks(
         }
         was.sort_unstable();
 
-        let now = wb.all_page_breaks(sheet, rows);
+        let now = md.doc().all_page_breaks(sheet, rows);
         if now == was {
             continue;
         }
@@ -416,12 +429,12 @@ pub(crate) fn write_breaks(
 }
 
 pub(crate) fn write_outline_pr(
-    wb: &Workbook,
+    md: &Model,
     sheet: SheetId,
     split: &mut Split,
     order: &[&str],
 ) -> Result<(), String> {
-    let (above, left, styles) = wb.outline_settings(sheet);
+    let (above, left, styles) = md.doc().outline_settings(sheet);
     let had = ui::sheet_pr_child(split, "outlinePr")?;
     let mut tag = had.clone().unwrap_or_else(|| Tag::new("outlinePr"));
     let off = |t: &Tag, k: &str| matches!(t.get(k), Some("0" | "false"));
